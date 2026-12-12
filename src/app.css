@@ -61,3 +61,9 @@ details>summary{cursor:pointer;padding:.3em 0}
 .dim,.hint,th{color:#b0b0b0}
 .bar{width:100px;height:16px}
 @media (max-width:700px){.bigcode{font-size:1.7em;letter-spacing:.04em}.words{font-size:1.3em}}
+.kvrow{display:grid;grid-template-columns:minmax(180px,30%) 1fr;gap:6px 14px;padding:6px 0;border-bottom:1px dotted #707070}
+.kvrow .k{color:#b0b0b0}.kvrow .v{word-break:break-word}
+@media (max-width:700px){.kvrow{grid-template-columns:1fr}}
+.scrollbox{max-height:240px;overflow:auto;border:2px solid #707070;padding:4px 10px;margin:8px 0}
+.steps .step{padding:4px 0}.steps .n{display:inline-block;width:1.6em;height:1.6em;line-height:1.5em;text-align:center;border:2px solid #fff;margin-right:6px}
+.steps .done{color:#b0b0b0}.steps .done .n{background:#fff;color:#000}
