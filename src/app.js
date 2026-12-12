@@ -120,10 +120,10 @@ function startPool(v) {
   const mode = h('select', {},
     h('option', { value: 'local' }, 'This machine only (try it out, nothing leaves this computer)'),
     h('option', { value: 'lan' }, 'LAN: machines on my network can join'),
-    h('option', { value: 'internet' }, 'Internet: members dial in over HTTPS from anywhere'));
+    h('option', { value: 'internet' }, 'Internet: machines dial in over HTTPS from anywhere'));
   const pub = h('input', { type: 'text', placeholder: 'https://pool.example.com:8740' });
   const port = h('input', { type: 'number', value: '8740', min: '1', max: '65535' });
-  const pubField = field('Public address members will use', pub, 'You must forward this port and have a name or address that points to it. Invites are signed to this pool\'s certificate fingerprint, so no public CA is needed.');
+  const pubField = field('Public address other machines will use', pub, 'You must forward this port and have a name or address that points to it. Invites are signed to this pool\'s certificate fingerprint, so no public CA is needed.');
   const sync = () => { pubField.style.display = mode.value === 'internet' ? '' : 'none'; };
   mode.addEventListener('change', sync); sync();
   v.append(h('h2', {}, 'Start a pool'),
@@ -143,12 +143,12 @@ function poolView(v) {
   const ktok = h('input', { type: 'number', value: '0', min: '0' });
   const kreq = h('input', { type: 'number', value: '0', min: '0' });
   const kconc = h('input', { type: 'number', value: '4', min: '1' });
-  const klocal = checkbox('Keep local: this key may only use my own machines', false);
+  const klocal = checkbox('Only my own machines may answer for this key', false);
   const mem = h('div'), models = h('div'), keys = h('div'), extra = h('div'), live = h('div'), today = h('div', { class: 'stats' });
   v.append(head,
-    h('h2', {}, 'API keys'),
+    h('h2', {}, 'Keys for apps'),
     h('div', { class: 'card' },
-      h('div', { class: 'grid2' }, field('Key name', kname), field('Max concurrent', kconc),
+      h('div', { class: 'grid2' }, field('Key name', kname), field('Most requests at once', kconc),
         field('Daily token quota (0 = none)', ktok), field('Daily request quota (0 = none)', kreq)),
       klocal.el,
       h('div', { class: 'row' }, btn('Create key', () => go(async () => {
@@ -165,44 +165,44 @@ function poolView(v) {
     head.textContent = '';
     head.append(h('div', {}, h('span', { class: 'on' }, p.pool), '  ', h('span', { class: 'dim' }, p.mode === 'local' ? 'this machine only' : p.mode)),
       h('div', {}, 'Address: ', h('span', { class: 'on' }, p.url + '/v1')),
-      h('div', {}, 'Certificate fingerprint: ', h('span', { class: 'fp' }, fpFmt(p.fingerprint))),
-      h('div', { class: 'row' }, btn('Stop pool', () => { if (confirm('Stop the pool? Members lose service until you start it again.')) go(() => call('pool-stop')); })));
+      h('details', {}, h('summary', {}, 'Details'), h('div', {}, 'Fingerprint (a machine joining checks this): ', h('span', { class: 'fp' }, fpFmt(p.fingerprint))), h('div', {}, 'Four check words: ', h('span', { class: 'on' }, S.pool.words || ''))),
+      h('div', { class: 'row' }, btn('Stop pool', () => { if (confirm('Stop the pool? Machines stop serving until you start it again.')) go(() => call('pool-stop')); })));
     const rq = p.keys.reduce((n, k) => n + k.requests_today, 0), tk = p.keys.reduce((n, k) => n + k.tokens_today, 0);
     today.textContent = '';
     today.append(h('span', {}, 'Today: '), h('b', {}, rq), ' requests, ', h('b', {}, tk), ' tokens');
     live.textContent = '';
     live.append(feed('pool', p.activity || [], a => `${clock(a.ts)}  ${a.key} \u2192 ${a.machine} \u00b7 ${a.tokens} tokens \u00b7 ${secs(a.ms)}`));
     mem.textContent = '';
-    mem.append(p.members.length ? table(['member', 'status', 'own', 'load', 'latency', 'served', 'models', ''],
+    mem.append(p.members.length ? table(['machine', 'state', 'yours?', 'busy now', 'reply time', 'work done', 'models', ''],
       p.members.map(m => [h('span', { class: m.accepting ? 'on' : 'off' }, m.name),
         m.accepting ? 'accepting' : (m.healthy ? 'refusing: ' + m.reason : 'down: ' + m.reason),
         m.own ? 'yes' : 'no', [bar(m.in_flight, m.max_concurrent), ` ${m.in_flight}/${m.max_concurrent}`],
-        m.latency_ms == null ? '-' : m.latency_ms + ' ms', `${m.served.requests} req / ${m.served.tokens} tok`,
+        m.latency_ms == null ? '-' : m.latency_ms + ' ms', `${m.served.requests} requests, ${m.served.tokens} tokens`,
         m.models.join(', '), btn('remove', () => { if (confirm('Remove ' + m.name + '?')) go(() => call('member-remove', { name: m.name })); })]))
-      : h('div', { class: 'dim' }, 'No members yet. Create an invite above.'));
+      : h('div', { class: 'dim' }, 'No machines yet.'));
     const by = {};
     p.members.forEach(m => m.models.forEach(x => { by[x] = by[x] || { n: 0, w: 0 }; if (m.accepting) by[x].n++; if (m.accepting && m.loaded.includes(x)) by[x].w++; }));
     models.textContent = '';
-    models.append(Object.keys(by).length ? table(['model', 'members', 'warm'], Object.keys(by).sort().map(k => [k, by[k].n, by[k].w])) : h('div', { class: 'dim' }, 'none'));
+    models.append(Object.keys(by).length ? table(['model', 'machines that have it', 'ready to answer now'], Object.keys(by).sort().map(k => [k, by[k].n, by[k].w])) : h('div', { class: 'dim' }, 'none'));
     keys.textContent = '';
-    keys.append(h('h2', {}, 'Keys and queue'), p.keys.length ? table(['key', 'tokens today', 'requests today', 'quota', 'keep local', 'all-time tokens', 'queued', 'oldest wait', ''],
+    keys.append(h('h2', {}, 'Keys'), p.keys.length ? table(['key', 'tokens today', 'requests today', 'daily limit', 'own machines only', 'tokens in total', 'waiting', 'longest wait', ''],
       p.keys.map(k => [k.name + (k.revoked ? ' (revoked)' : ''), k.tokens_today, k.requests_today,
-        (k.daily_tokens ? k.daily_tokens + ' tok' : 'no tok cap') + ' / ' + (k.daily_requests ? k.daily_requests + ' req' : 'no req cap'),
+        (k.daily_tokens ? k.daily_tokens + ' tokens' : 'no token limit') + ', ' + (k.daily_requests ? k.daily_requests + ' requests' : 'no request limit'),
         k.keep_local ? 'yes' : 'no', k.tokens_total, k.queued, k.queued ? (k.oldest_wait_ms / 1000).toFixed(1) + ' s' : '-',
         k.revoked ? '' : btn('revoke', () => { if (confirm('Revoke key ' + k.name + '?')) go(() => call('key-revoke', { name: k.name })); })]))
       : h('div', { class: 'dim' }, 'No keys yet.'),
-      h('div', { class: 'dim' }, `Queue: ${p.queue.depth} waiting; up to ${p.queue.cap_per_key} per key, ${p.queue.max_wait_s} s each.`));
+      h('div', { class: 'dim' }, `Waiting line: ${p.queue.depth} requests waiting now; each key can have ${p.queue.cap_per_key} waiting, each for up to ${p.queue.max_wait_s} s.`));
     extra.textContent = '';
     const sh = p.shard, sb = p.standby || {};
     const stand = sb.role === 'standby'
       ? `this pool is a standby of ${sb.primary}${sb.active ? ' and is serving now' : ' (waiting)'}`
       : (sb.approved && sb.approved.length ? `${sb.approved.length} approved standby pool(s)` : 'none');
     const seen = (S.lan && S.lan.agents) || [];
-    extra.append(h('h2', {}, 'Seen on your network, not joined'),
+    extra.append(h('h2', {}, 'Machines seen on your network that have not joined'),
       seen.length ? h('div', {}, seen.map(x => h('div', {}, `${x.name} at ${x.host}:${x.port}`))) : h('div', { class: 'dim' }, 'none'),
-      h('h2', {}, 'Shard group and standby'),
-      h('div', {}, 'Shard group: ', sh ? `${sh.model} on ${sh.members.join(', ')} (${sh.failed ? 'failed: ' + sh.failed : sh.ready ? 'ready' : 'starting'})` : 'none'),
-      h('div', {}, 'Standby pool: ', stand));
+      h('h2', {}, 'Advanced: split models and backup pool'),
+      h('div', {}, 'Split model across machines: ', sh ? `${sh.model} on ${sh.members.join(', ')} (${sh.failed ? 'failed: ' + sh.failed : sh.ready ? 'ready' : 'starting'})` : 'none'),
+      h('div', {}, 'Backup pool: ', stand));
   };
 }
 
@@ -255,7 +255,7 @@ function inviteView(v) {
 function memberPoolView(v) {
   const intro = h('div', { class: 'card' }), tot = h('div'), mach = h('div'), mods = h('div');
   const live = h('div');
-  v.append(intro, h('h2', {}, 'Today'), tot, h('h2', {}, 'Live activity'), live, h('h2', {}, 'Machines in this pool'), mach, h('h2', {}, 'Models you can use'), mods);
+  v.append(intro, h('h2', {}, 'Today'), tot, h('h2', {}, 'Live activity'), live, h('h2', {}, 'Machines in this pool'), mach, h('h2', {}, 'Models you can ask'), mods);
   return () => {
     const d = PV; if (!d || d.role !== 'member') return;
     intro.textContent = '';
@@ -263,11 +263,11 @@ function memberPoolView(v) {
     const o = d.overview;
     intro.append(h('div', {}, 'Pool ', h('b', {}, o.pool), '. You can look but not change anything here: the owner manages invites and keys.'));
     tot.textContent = '';
-    tot.append(table(['', 'requests', 'tokens'], [['whole pool today', o.today.requests, o.today.tokens], ['this machine today', o.mine.requests, o.mine.tokens]]));
+    tot.append(table(['', 'requests answered', 'tokens produced'], [['whole pool today', o.today.requests, o.today.tokens], ['this machine today', o.mine.requests, o.mine.tokens]]));
     live.textContent = '';
     live.append(feed('poolm', o.activity, a => `${clock(a.ts)}  a request \u2192 ${a.machine} \u00b7 ${a.tokens} tokens \u00b7 ${secs(a.ms)}`));
     mach.textContent = '';
-    mach.append(table(['machine', 'status', 'busy', 'models'], o.machines.map(m => [
+    mach.append(table(['machine', 'state', 'busy now', 'models'], o.machines.map(m => [
       h('span', { class: m.accepting ? 'on' : 'off' }, m.name + (m.name === d.you ? ' (you)' : '')),
       m.accepting ? 'ready' : m.reason, [bar(m.in_flight, m.max_concurrent), ` ${m.in_flight} of ${m.max_concurrent}`], m.models.join(', ')])));
     mods.textContent = '';
@@ -297,12 +297,12 @@ function machineView(v) {
     live.append(feed('machine', a.activity || [], r => `${clock(r.ts)}  request served \u00b7 ${r.tokens} tokens \u00b7 ${secs(r.ms)}`));
     stats.textContent = '';
     stats.append(table(['', ''], [
-      ['in flight', [bar(a.in_flight, a.max_concurrent), ` ${a.in_flight}/${a.max_concurrent}`]],
-      ['sharing', a.models.includes('*') ? 'all installed models' : a.models.join(', ')],
+      ['requests being answered now', [bar(a.in_flight, a.max_concurrent), ` ${a.in_flight}/${a.max_concurrent}`]],
+      ['models shared', a.models.includes('*') ? 'all installed models' : a.models.join(', ')],
       ['pool', `${a.pool_name || '?'} (${a.mode === 'tunnel' ? 'this machine dials out, no open port' : 'pool dials this machine'})`],
-      ['pool fingerprint', h('span', { class: 'fp' }, fpFmt(a.pool_fp))],
-      ['rules', [a.idle_only_s ? `only after ${Math.round(a.idle_only_s / 60)} idle min; ` : '', a.schedule ? `window ${a.schedule}; ` : '', a.allow_shard ? `sharding allowed${a.shard_mem ? ' up to ' + a.shard_mem + ' MB' : ''}` : 'no sharding']],
-      ['give versus get', S.pool ? 'You also own a pool: see the Pool tab for what each key used.' : 'Give is shown above. What you use from the pool is on the pool owner\'s dashboard.'],
+      ['pool certificate', h('details', {}, h('summary', {}, 'Details'), h('span', { class: 'fp' }, fpFmt(a.pool_fp)))],
+      ['when it serves', [a.idle_only_s ? `only after ${Math.round(a.idle_only_s / 60)} idle min; ` : '', a.schedule ? `window ${a.schedule}; ` : '', a.allow_shard ? `may hold part of a large model${a.shard_mem ? ' up to ' + a.shard_mem + ' MB' : ''}` : 'always whole models']],
+      ['what you give and get', S.pool ? 'You also own a pool: see the Pool tab for what each key used.' : 'Give is shown above. What you use from the pool is on the pool owner\'s dashboard.'],
     ]));
   };
 }
@@ -369,7 +369,7 @@ function joinView(v) {
       h('div', {}, 'Pool: ', h('span', { class: 'on' }, info.pool_name || '(unnamed)')),
       h('div', {}, 'Check these four words with the pool owner (say them out loud or message them):'),
       h('div', { class: 'words' }, info.words), hex, trust.el));
-    const warn = h('div', { class: 'warn' });
+    const warn = h('div', { class: 'note' });
     const more = h('details', {}, h('summary', {}, 'More options'),
       field('Name of this machine', name), field('Model program on this machine', burl), btn('Detect', () => go(async () => { touched = true; await scan(); warn.textContent = missing() || ''; })),
       allM.el, field('Most requests at once', conc),
@@ -550,7 +550,7 @@ async function poll() {
     PV = tab === 'pool' ? await get('/api/poolview') : null;
   } catch (e) { showError(e.message); return; }
   const bits = [];
-  if (S.pool) bits.push(`pool ${S.pool.pool}: ${S.pool.members.length} member(s)`);
+  if (S.pool) bits.push(`pool ${S.pool.pool}: ${S.pool.members.length} machine(s)`);
   if (S.agent) bits.push(`this machine: ${S.agent.status}`);
   $('sub').textContent = bits.join('   ') || 'private LLM pools';
   if (S.pool_error) showError('Pool: ' + S.pool_error);

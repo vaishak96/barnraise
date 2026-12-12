@@ -863,7 +863,7 @@ async fn pool_create(rt: &mut Rt, v: &Value) -> Result<Value, String> {
     start_pool(rt).await?;
     let p = rt.pool.as_ref().ok_or("pool did not start")?;
     Ok(
-        json!({"url": p.base_url, "fingerprint": p.pool.identity.fp, "mode": p.mode,
+        json!({"url": p.base_url, "fingerprint": p.pool.identity.fp, "words": fp_words(&p.pool.identity.fp), "mode": p.mode,
               "name": cfg["name"]}),
     )
 }

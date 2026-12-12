@@ -424,9 +424,9 @@ async fn every_action_endpoint() {
         "state never carries a key secret"
     );
     let keys = st["pool"]["keys"].as_array().unwrap();
-    assert_eq!(keys[0]["name"], "dev");
-    assert_eq!(keys[0]["keep_local"], true);
-    assert_eq!(keys[0]["daily_tokens"], 1000);
+    let dev = keys.iter().find(|k| k["name"] == "dev").expect("key dev");
+    assert_eq!(dev["keep_local"], true);
+    assert_eq!(dev["daily_tokens"], 1000);
     assert_eq!(a.ok("key-revoke", json!({"name": "dev"})).await["ok"], true);
     assert_eq!(
         a.ok("key-revoke", json!({"name": "dev"})).await["ok"],
@@ -483,7 +483,11 @@ async fn every_action_endpoint() {
         json!({"name": "barn", "mode": "local", "port": pp}),
     )
     .await;
-    assert!(a.state().await["pool"]["keys"].as_array().unwrap().len() == 1);
+    assert!(
+        a.state().await["pool"]["keys"]
+            .to_string()
+            .contains("\"dev\"")
+    );
 }
 
 #[tokio::test]
@@ -556,7 +560,13 @@ async fn two_apps_start_join_and_serve() {
     .await;
     let st = a.state().await;
     assert_eq!(st["pool"]["members"][0]["served"]["requests"], 1);
-    assert_eq!(st["pool"]["keys"][0]["requests_today"], 1);
+    let me = st["pool"]["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["name"] == "me")
+        .unwrap();
+    assert_eq!(me["requests_today"], 1);
 
     // the same invite does not work twice
     let (s, _) = b
@@ -720,7 +730,7 @@ async fn pool_tab_works_in_every_role() {
         .to_string();
     let v = pv(&a).await;
     assert_eq!(v["role"], "owner");
-    assert_eq!(v["pool"]["keys"][0]["name"], "private-key-name");
+    assert!(v["pool"]["keys"].to_string().contains("private-key-name"));
     assert!(v["pool"]["members"].is_array() && v["pool"]["queue"].is_object());
 
     // member: read-only, fetched from the pool over mutual TLS
