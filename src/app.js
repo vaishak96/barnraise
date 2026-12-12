@@ -179,7 +179,7 @@ function poolView(v) {
         m.own ? 'yes' : 'no', [bar(m.in_flight, m.max_concurrent), ` ${m.in_flight}/${m.max_concurrent}`],
         m.latency_ms == null ? '-' : m.latency_ms + ' ms', `${m.served.requests} requests, ${m.served.tokens} tokens`,
         m.models.join(', '), btn('remove', () => { if (confirm('Remove ' + m.name + '?')) go(() => call('member-remove', { name: m.name })); })]))
-      : h('div', { class: 'dim' }, 'No machines yet.'));
+      : h('div', { class: 'dim' }, 'No machines yet. Go to Invite and send the code to a friend.'));
     const by = {};
     p.members.forEach(m => m.models.forEach(x => { by[x] = by[x] || { n: 0, w: 0 }; if (m.accepting) by[x].n++; if (m.accepting && m.loaded.includes(x)) by[x].w++; }));
     models.textContent = '';
