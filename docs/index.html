@@ -9,30 +9,30 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#f7f7f5;--ink:#111111;--mute:#9a9a9a;--sub:#7b7b7b}
+:root{--bg:#04050a;--ink:#f2f2f2;--mute:#666b78;--sub:#8b909c}
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{height:100%}
-body{background:var(--bg);color:var(--ink);font-family:Inter,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+body{background:radial-gradient(ellipse at 50% 55%,#0d1222 0%,var(--bg) 65%) fixed,var(--bg);color:var(--ink);font-family:Inter,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
 .hero{position:relative;height:100vh;min-height:660px;overflow:hidden}
 #dots{position:absolute;inset:0;width:100%;height:100%;display:block}
 nav,.copy,.foot{z-index:3}
 nav{position:relative;display:flex;justify-content:center;align-items:center;gap:clamp(18px,2.6vw,40px);padding-top:36px;font-size:13.5px}
 .brand{display:flex;align-items:center;gap:8px;margin-right:10px;font-weight:600;font-size:15px;letter-spacing:-.01em;color:var(--ink);text-decoration:none}
-nav a{color:#3a3a3a;text-decoration:none;transition:color .2s}
-nav a:hover{color:#000}
-nav a.pill{background:#111;color:#fff;padding:10px 21px;border-radius:999px;font-weight:500;margin-left:10px;transition:transform .25s}
-nav a.pill:hover{transform:translateY(-1px);color:#fff}
+nav a{color:#b9bcc4;text-decoration:none;transition:color .2s}
+nav a:hover{color:#fff}
+nav a.pill{background:#f2f2f2;color:#0a0a0a;padding:10px 21px;border-radius:999px;font-weight:500;margin-left:10px;transition:transform .25s}
+nav a.pill:hover{transform:translateY(-1px);color:#0a0a0a}
 .copy{position:absolute;left:50%;top:24.5%;transform:translateX(-50%);text-align:center;width:min(92vw,720px)}
 h1{font-weight:500;letter-spacing:-.035em;line-height:1.04;font-size:clamp(38px,3.75vw,68px)}
 h1 span{display:block;color:var(--mute)}
 .copy p{margin:20px auto 0;max-width:360px;color:var(--sub);font-size:clamp(13px,1.02vw,15.5px);line-height:1.4}
 .cta{display:inline-block;position:relative;margin-top:clamp(34px,3.6vw,52px)}
 .cta::before{content:"";position:absolute;left:10%;right:10%;bottom:-6px;height:16px;border-radius:50%;background:linear-gradient(90deg,#ffcf5a,#7dffa8,#5ad7ff,#9b7bff,#ff6fd8,#ffb36b);filter:blur(9px);opacity:.85;transition:all .3s}
-.cta a{position:relative;display:inline-block;background:#111;color:#fff;font-size:13.5px;font-weight:500;padding:11px 20px;border-radius:999px;text-decoration:none;transition:transform .3s}
+.cta a{position:relative;display:inline-block;background:#f2f2f2;color:#0a0a0a;font-size:13.5px;font-weight:500;padding:11px 20px;border-radius:999px;text-decoration:none;transition:transform .3s}
 .cta:hover::before{opacity:1;filter:blur(12px);bottom:-9px}
 .cta:hover a{transform:translateY(-1px)}
-.cta a:focus-visible,nav a:focus-visible{outline:2px solid #111;outline-offset:3px}
-.foot{position:absolute;bottom:clamp(28px,6vh,64px);left:0;width:100%;display:flex;justify-content:center;flex-wrap:wrap;gap:clamp(26px,4.6vw,66px);padding:0 16px;color:#8d8d8d;font-size:clamp(14px,1.18vw,17px);font-weight:500;letter-spacing:-.01em;list-style:none}
+.cta a:focus-visible,nav a:focus-visible{outline:2px solid #fff;outline-offset:3px}
+.foot{position:absolute;bottom:clamp(28px,6vh,64px);left:0;width:100%;display:flex;justify-content:center;flex-wrap:wrap;gap:clamp(26px,4.6vw,66px);padding:0 16px;color:#6d717c;font-size:clamp(14px,1.18vw,17px);font-weight:500;letter-spacing:-.01em;list-style:none}
 .foot li{display:flex;align-items:center;gap:7px}
 .foot svg{width:17px;height:17px;fill:currentColor}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
@@ -88,7 +88,7 @@ h1 span{display:block;color:var(--mute)}
   function resize() {
     DPR = Math.min(2, devicePixelRatio || 1); W = innerWidth; H = cv.clientHeight;
     cv.width = W * DPR; cv.height = H * DPR;
-    step = Math.max(5, W / 205); rowStep = step * 2.05; R = step * .46;
+    step = Math.max(4, W / 250); rowStep = step * 1.2; R = step * .5;
     cols = Math.ceil(W / step); rows = Math.ceil(H / rowStep);
     fA.width = fB.width = cols; fA.height = fB.height = rows;
     seeds = new Float32Array(cols * rows);
@@ -120,29 +120,43 @@ h1 span{display:block;color:var(--mute)}
     const dA = field(cA, t, 0), dB = field(cB, t, .05);
     const mL = mixAt(t, 6.2, 14.6, 1.6), mR = mixAt(t, 2.4, 10.4, 1.6), tick = Math.floor(t * 7);
     const portrait = H > W, qw = portrait ? .44 : .2, qy = portrait ? .33 : .385;
-    ctx.fillStyle = '#0d0d0d'; ctx.beginPath();
+    // Stars: each dot is jittered off the grid and tinted; big ones get a soft halo.
+    const core = new Path2D(), warm = new Path2D(), cool = new Path2D(), halo = new Path2D(), dust = new Path2D();
     for (let j = 0; j < rows; j++) {
-      const shift = hash(j, tick) > .965 ? Math.round((hash(tick, j) - .5) * 8) : 0;
+      const shift = hash(j, tick) > .975 ? Math.round((hash(tick, j) - .5) * 8) : 0;
       const ey = ((j + .5) * rowStep / H - qy) / .085;
       for (let i = 0; i < cols; i++) {
         const seed = seeds[j * cols + i], m = i < cols / 2 ? mL : mR, useB = seed < m;
+        const x = (i + .5 + (hash(i, j + 9) - .5) * .7) * step, y = (j + .5 + (hash(j, i + 5) - .5) * .7) * rowStep;
         const si = Math.min(cols - 1, Math.max(0, i - shift)), lum = (useB ? dB : dA)[(j * cols + si) * 4] / 255;
         let v = Math.min(1, Math.max(0, (1 - lum - .16) / .42));
-        if (!v) continue;
+        if (!v) {
+          // background starfield, twinkling slowly
+          const h = hash(i * 1.7, j * 2.3);
+          if (h > .985) { const r = .35 + .5 * (h - .985) / .015 * (.6 + .4 * Math.sin(t * 1.3 + seed * 60)); dust.moveTo(x + r, y); dust.arc(x, y, r, 0, 6.2832); }
+          continue;
+        }
         if (m > .001 && m < .999 && Math.abs(seed - m) < .12) {
           v *= Math.abs(seed - m) / .12; if (hash(i + tick, j) <= .4) v *= .3;
         }
-        v *= .86 + .14 * Math.sin(t * 3.2 + seed * 40);
+        v *= .78 + .22 * Math.sin(t * 2.4 + seed * 40);
         const cx = Math.abs((i + .5) / cols - .5);
         v *= smooth(useB ? .01 : .035, useB ? .04 : .11, cx);
         v *= smooth(.85, 1.25, Math.hypot(cx / qw, ey));
         let lv = 0; for (let k = LEVELS.length - 1; k > 0; k--) if (v >= LEVELS[k] - .13) { lv = k; break; }
         if (!lv) continue;
-        const r = R * (lv === 1 ? .38 : LEVELS[lv]), x = (i + .5) * step, y = (j + .5) * rowStep;
-        ctx.moveTo(x + r, y); ctx.arc(x, y, r, 0, 2 * Math.PI);
+        const r = R * (lv === 1 ? .3 : LEVELS[lv] * .8), tint = hash(i + 3, j * 7);
+        const P = tint < .12 ? warm : tint < .3 ? cool : core;
+        P.moveTo(x + r, y); P.arc(x, y, r, 0, 6.2832);
+        if (lv >= 3 && hash(i, j * 3) > .55) { const g = r * 3.2; halo.moveTo(x + g, y); halo.arc(x, y, g, 0, 6.2832); }
       }
     }
-    ctx.fill();
+    ctx.globalAlpha = .07; ctx.fillStyle = '#9db8ff'; ctx.fill(halo);
+    ctx.globalAlpha = .55; ctx.fillStyle = '#cfd6ff'; ctx.fill(dust);
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = '#ffffff'; ctx.fill(core);
+    ctx.fillStyle = '#ffd9a8'; ctx.fill(warm);
+    ctx.fillStyle = '#a9c8ff'; ctx.fill(cool);
   }
   window.__render = render;
 
