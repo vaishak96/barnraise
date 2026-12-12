@@ -1,4 +1,4 @@
-# barnraise (Rust)
+# barnraise
 
 Pool the computers on your network, plus friends you invite, into **one OpenAI-compatible LLM endpoint**.
 One static binary, no Python, no runtime.
@@ -9,6 +9,8 @@ machine that has the model you asked for, with health checks, failover and strea
 ```
 your tools --(API key)--> POOL --(agent token)--> member agent --> Ollama / llama-server (localhost only)
 ```
+
+The Python v0.1 is kept on the [`python-v0.1`](https://github.com/vaishak96/barnraise/tree/python-v0.1) branch.
 
 ## Privacy warning (read this first)
 
@@ -58,7 +60,7 @@ Measurements: [docs/bench-python.md](docs/bench-python.md), [docs/bench-rust.md]
 From source (Rust 1.88 or newer):
 
 ```bash
-cargo install --path .            # puts `barnraise` in ~/.cargo/bin
+cargo install --git https://github.com/vaishak96/barnraise   # or, in a clone: cargo install --path .
 cargo install --path . --no-default-features   # without mDNS LAN discovery
 ```
 
