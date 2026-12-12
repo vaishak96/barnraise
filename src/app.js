@@ -37,6 +37,22 @@ function bar(n, d) {
   return h('span', { class: 'bar' }, i);
 }
 
+// ---- live activity: counts and times only, never any text ----
+const seenIds = {};
+const clock = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+function feed(name, rows, line) {
+  const box = h('div', { class: 'feed' });
+  const last = seenIds[name];
+  rows.slice(0, 50).forEach(r => box.append(h('div', { class: 'frow' + (last !== undefined && r.id > last ? ' flash' : '') }, line(r))));
+  if (!rows.length) box.append(h('div', { class: 'dim' }, 'Nothing yet. Answers will show up here as they are served.'));
+  seenIds[name] = rows.length ? Math.max(...rows.map(r => r.id)) : (last || 0);
+  return box;
+}
+const secs = ms => (ms / 1000).toFixed(1) + ' s';
+function bump(el, text) {
+  if (el.textContent !== text) { const had = el.textContent !== ''; el.textContent = text; if (had) { el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); } }
+}
+
 function showError(msg) {
   const e = $('err'); e.textContent = '';
   if (msg) e.append(h('div', { class: 'err' }, msg));
@@ -128,7 +144,7 @@ function poolView(v) {
   const kreq = h('input', { type: 'number', value: '0', min: '0' });
   const kconc = h('input', { type: 'number', value: '4', min: '1' });
   const klocal = checkbox('Keep local: this key may only use my own machines', false);
-  const mem = h('div'), models = h('div'), keys = h('div'), extra = h('div');
+  const mem = h('div'), models = h('div'), keys = h('div'), extra = h('div'), live = h('div'), today = h('div', { class: 'stats' });
   v.append(head,
     h('h2', {}, 'API keys'),
     h('div', { class: 'card' },
@@ -143,7 +159,7 @@ function poolView(v) {
         keyOut.append(h('div', { class: 'ok' }, `Key "${r.name}" (shown once, only its hash is stored). Base URL: ${r.url}`),
           h('div', { class: 'code' }, r.key), btn('Copy key', e => copy(r.key, e.target)));
       }))), keyOut),
-    keys, h('h2', {}, 'Members'), mem, h('h2', {}, 'Models'), models, extra);
+    h('h2', {}, 'Live activity'), today, live, keys, h('h2', {}, 'Machines'), mem, h('h2', {}, 'Models'), models, extra);
   return () => {
     const p = S.pool; if (!p) return;
     head.textContent = '';
@@ -151,6 +167,11 @@ function poolView(v) {
       h('div', {}, 'Address: ', h('span', { class: 'on' }, p.url + '/v1')),
       h('div', {}, 'Certificate fingerprint: ', h('span', { class: 'fp' }, fpFmt(p.fingerprint))),
       h('div', { class: 'row' }, btn('Stop pool', () => { if (confirm('Stop the pool? Members lose service until you start it again.')) go(() => call('pool-stop')); })));
+    const rq = p.keys.reduce((n, k) => n + k.requests_today, 0), tk = p.keys.reduce((n, k) => n + k.tokens_today, 0);
+    today.textContent = '';
+    today.append(h('span', {}, 'Today: '), h('b', {}, rq), ' requests, ', h('b', {}, tk), ' tokens');
+    live.textContent = '';
+    live.append(feed('pool', p.activity || [], a => `${clock(a.ts)}  ${a.key} \u2192 ${a.machine} \u00b7 ${a.tokens} tokens \u00b7 ${secs(a.ms)}`));
     mem.textContent = '';
     mem.append(p.members.length ? table(['member', 'status', 'own', 'load', 'latency', 'served', 'models', ''],
       p.members.map(m => [h('span', { class: m.accepting ? 'on' : 'off' }, m.name),
@@ -208,7 +229,8 @@ function inviteView(v) {
 
 function memberPoolView(v) {
   const intro = h('div', { class: 'card' }), tot = h('div'), mach = h('div'), mods = h('div');
-  v.append(intro, h('h2', {}, 'Today'), tot, h('h2', {}, 'Machines in this pool'), mach, h('h2', {}, 'Models you can use'), mods);
+  const live = h('div');
+  v.append(intro, h('h2', {}, 'Today'), tot, h('h2', {}, 'Live activity'), live, h('h2', {}, 'Machines in this pool'), mach, h('h2', {}, 'Models you can use'), mods);
   return () => {
     const d = PV; if (!d || d.role !== 'member') return;
     intro.textContent = '';
@@ -217,6 +239,8 @@ function memberPoolView(v) {
     intro.append(h('div', {}, 'Pool ', h('b', {}, o.pool), '. You can look but not change anything here: the owner manages invites and keys.'));
     tot.textContent = '';
     tot.append(table(['', 'requests', 'tokens'], [['whole pool today', o.today.requests, o.today.tokens], ['this machine today', o.mine.requests, o.mine.tokens]]));
+    live.textContent = '';
+    live.append(feed('poolm', o.activity, a => `${clock(a.ts)}  a request \u2192 ${a.machine} \u00b7 ${a.tokens} tokens \u00b7 ${secs(a.ms)}`));
     mach.textContent = '';
     mach.append(table(['machine', 'status', 'busy', 'models'], o.machines.map(m => [
       h('span', { class: m.accepting ? 'on' : 'off' }, m.name + (m.name === d.you ? ' (you)' : '')),
@@ -228,8 +252,9 @@ function memberPoolView(v) {
 
 function machineView(v) {
   const big = h('div', { class: 'big' }), why = h('div', { class: 'dim' });
-  const stats = h('div'), actions = h('div', { class: 'row' }), confirmBox = h('div');
-  v.append(big, why, actions, confirmBox, h('h2', {}, 'Today'), stats,
+  const stats = h('div'), actions = h('div', { class: 'row' }), confirmBox = h('div'), live = h('div');
+  const tokNum = h('div', { class: 'bignum' }), reqNum = h('span', { class: 'on' });
+  v.append(big, why, actions, confirmBox, h('h2', {}, 'Today'), tokNum, h('div', {}, 'tokens served today \u00b7 ', reqNum, ' requests'), h('h2', {}, 'Live activity'), live, stats,
     h('div', { class: 'warn' }, 'The pool owner can read every prompt this machine serves and every answer it gives.'));
   return () => {
     const a = S.agent; if (!a) return;
@@ -242,10 +267,11 @@ function machineView(v) {
         confirmBox.append(h('div', { class: 'err' }, 'Leave the pool? This machine stops serving at once and must use a new invite to join again. '),
           btn('Yes, leave', () => go(() => call('leave', { confirm: true }))), ' ', btn('Cancel', () => { confirmBox.textContent = ''; }));
       }));
+    bump(tokNum, String(a.served_tokens)); bump(reqNum, String(a.served_requests));
+    live.textContent = '';
+    live.append(feed('machine', a.activity || [], r => `${clock(r.ts)}  request served \u00b7 ${r.tokens} tokens \u00b7 ${secs(r.ms)}`));
     stats.textContent = '';
     stats.append(table(['', ''], [
-      ['requests served today', a.served_requests],
-      ['tokens served today', a.served_tokens ? a.served_tokens : '0 (counted when the backend reports usage)'],
       ['in flight', [bar(a.in_flight, a.max_concurrent), ` ${a.in_flight}/${a.max_concurrent}`]],
       ['sharing', a.models.includes('*') ? 'all installed models' : a.models.join(', ')],
       ['pool', `${a.pool_name || '?'} (${a.mode === 'tunnel' ? 'this machine dials out, no open port' : 'pool dials this machine'})`],
@@ -466,4 +492,4 @@ async function poll() {
   if (S.agent_error) showError('Agent: ' + S.agent_error);
   route(); drawTabs();
 }
-poll(); setInterval(poll, 2500);
+poll(); setInterval(poll, 1500);

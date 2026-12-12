@@ -144,6 +144,8 @@ pub struct Agent {
     pub shard: AgentShard,
     /// (start of today, requests, tokens) served by this machine; tokens only when the backend reports them.
     served: Mutex<(f64, u64, u64)>,
+    /// The last 50 requests this machine served: (id, time, tokens, ms). Never any text.
+    recent: Mutex<std::collections::VecDeque<(u64, f64, u64, u64)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -185,6 +187,7 @@ impl Agent {
             announcement: Mutex::new(None),
             shard: AgentShard::default(),
             served: Mutex::new((0.0, 0, 0)),
+            recent: Mutex::new(std::collections::VecDeque::new()),
         }))
     }
 
@@ -220,7 +223,24 @@ impl Agent {
         }
     }
 
-    fn count_served(&self, tokens: u64) {
+    /// Newest first: `{id, ts, tokens, ms}`.
+    pub fn recent_requests(&self) -> Vec<Value> {
+        lock(&self.recent)
+            .iter()
+            .rev()
+            .map(|(id, ts, tokens, ms)| json!({"id": id, "ts": ts, "tokens": tokens, "ms": ms}))
+            .collect()
+    }
+
+    fn count_served(&self, tokens: u64, ms: u64) {
+        {
+            let mut q = lock(&self.recent);
+            let id = q.back().map_or(1, |r| r.0 + 1);
+            if q.len() >= 50 {
+                q.pop_front();
+            }
+            q.push_back((id, now_ts(), tokens, ms));
+        }
         let today = crate::db::day_start(now_ts());
         let mut g = lock(&self.served);
         if g.0 != today {
@@ -781,6 +801,7 @@ async fn chat(State(a): S, req: Request) -> ApiResult {
 }
 
 async fn proxy(a: &Arc<Agent>, body: Bytes, slot: Slot) -> ApiResult {
+    let t0 = Instant::now();
     let r = a
         .backend
         .request(reqwest::Method::POST, CHAT)
@@ -822,25 +843,29 @@ async fn proxy(a: &Arc<Agent>, body: Bytes, slot: Slot) -> ApiResult {
                 }
             }
         }
-        a.count_served(tokens_in(&tail));
+        a.count_served(tokens_in(&tail), t0.elapsed().as_millis() as u64);
         drop(slot); // free the slot before the last bytes reach the pool
     });
     resp.body(Body::from_stream(ReceiverStream::new(rx)))
         .map_err(|e| ApiError::new(500, e.to_string()))
 }
 
-/// The last `"total_tokens":N` in the tail of a response (0 when the backend did not report one).
+/// Tokens a response reports: its last `total_tokens`, or prompt plus completion tokens
+/// (0 when the backend reported none). Looks at the tail of the body only.
 fn tokens_in(tail: &[u8]) -> u64 {
     let t = String::from_utf8_lossy(tail);
-    t.rfind("\"total_tokens\"")
-        .map(|i| &t[i + 14..])
-        .map(|r| {
-            r.trim_start_matches([':', ' '])
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .collect::<String>()
-        })
-        .and_then(|d| d.parse().ok())
+    let last = |key: &str| -> Option<u64> {
+        let i = t.rfind(&format!("\"{key}\""))? + key.len() + 2;
+        t[i..]
+            .trim_start_matches([':', ' '])
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .ok()
+    };
+    last("total_tokens")
+        .or_else(|| Some(last("prompt_tokens").unwrap_or(0) + last("completion_tokens")?))
         .unwrap_or(0)
 }
 

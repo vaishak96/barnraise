@@ -587,6 +587,7 @@ async fn agent_view(r: &AgentRun) -> Value {
            "models": cfg.models, "max_concurrent": cfg.max_concurrent, "in_flight": a.in_flight(),
            "idle_only_s": cfg.idle_only, "schedule": cfg.schedule, "allow_shard": cfg.allow_shard,
            "shard_mem": cfg.shard_mem, "served_requests": req, "served_tokens": tok,
+           "activity": a.recent_requests(),
            "on_backup": a.on_backup.load(SeqCst)})
 }
 

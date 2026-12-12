@@ -43,3 +43,10 @@ svg.qr{background:#fff;width:210px;height:210px;display:block;margin:8px 0;shape
 .msg{margin:8px 0;padding:8px 12px;border:2px solid #444}.msg.user{border-color:#777}
 .msg .who{color:#aaa}.msg .txt{white-space:pre-wrap;word-break:break-word}
 .msg .meta{margin-top:6px;color:#bbb;border-top:1px dashed #555;padding-top:4px}.msg.failed{border-color:#fff}
+.bignum{font-size:72px;color:#fff;line-height:1;margin:6px 0}
+.feed{border:2px solid #555;padding:6px 10px;margin:8px 0;max-height:320px;overflow:auto}
+.frow{padding:2px 0;border-bottom:1px dotted #444;white-space:pre-wrap}
+@keyframes fl{from{background:#fff;color:#000}to{background:transparent}}
+.flash{animation:fl 1.4s ease-out}
+.stats b{color:#fff}
+@media (prefers-reduced-motion:reduce){.flash{animation:none;outline:2px solid #fff}}

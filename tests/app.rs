@@ -979,3 +979,115 @@ async fn ask_streams_an_answer_with_who_and_how_many_tokens() {
     assert_eq!(s, 401, "{body}");
     drop(fb);
 }
+
+#[tokio::test]
+async fn activity_feed_counts_and_is_capped_without_any_text() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let a = AppProc::start(free_port()).await;
+    let b = AppProc::start(free_port()).await;
+    let pp = free_port();
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": pp}),
+    )
+    .await;
+    let code = a.ok("invite", json!({"own": false})).await["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    b.ok(
+        "join",
+        json!({"invite": code, "name": "laptop-b", "backend": fb.url(), "models": ["m1"]}),
+    )
+    .await;
+    until(20, "machine ready", async || {
+        a.state().await["pool"]["members"][0]["accepting"] == true
+    })
+    .await;
+    let q = |t: &str| json!({"model": "m1", "messages": [{"role": "user", "content": t}]});
+    assert!(
+        a.state().await["pool"]["activity"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    for i in 0..3 {
+        assert_eq!(
+            a.ask(q(&format!("the secret prompt number {i}"))).await.0,
+            200
+        );
+    }
+    until(10, "feed", async || {
+        a.state().await["pool"]["activity"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 3
+    })
+    .await;
+    let st = a.state().await;
+    let feed = st["pool"]["activity"].as_array().unwrap();
+    assert_eq!(
+        (
+            feed[0]["key"].as_str(),
+            feed[0]["machine"].as_str(),
+            feed[0]["tokens"].as_i64()
+        ),
+        (Some("app"), Some("laptop-b"), Some(11))
+    );
+    assert!(
+        feed[0]["id"].as_u64() > feed[1]["id"].as_u64(),
+        "newest first"
+    );
+    assert!(feed[0]["ms"].as_i64().unwrap() >= 0 && feed[0]["ts"].as_f64().unwrap() > 1.0e9);
+    assert!(
+        !st.to_string().contains("secret prompt"),
+        "no prompt text anywhere in the state"
+    );
+    // the machine's own feed and big number
+    until(10, "machine counters", async || {
+        b.state().await["agent"]["served_tokens"] == 33
+    })
+    .await;
+    let ag = b.state().await["agent"].clone();
+    assert_eq!(ag["served_requests"], 3);
+    assert_eq!(ag["activity"].as_array().unwrap().len(), 3);
+    assert_eq!(ag["activity"][0]["tokens"], 11);
+    assert!(
+        !ag.to_string().contains("secret prompt") && !ag.to_string().contains("\"app\""),
+        "no key name or text on a machine"
+    );
+    // a member's pool view has machine and counts, never a key name
+    let pv: Value =
+        b.c.get(b.url("/api/poolview"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(pv["overview"]["activity"][0]["machine"], "laptop-b");
+    assert!(pv["overview"]["activity"][0].get("key").is_none());
+    assert_eq!(pv["overview"]["today"]["tokens"], 33);
+    // only the last 50 are kept
+    for _ in 0..52 {
+        assert_eq!(a.ask(q("x")).await.0, 200);
+    }
+    until(10, "capped", async || {
+        a.state().await["pool"]["activity"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 50
+    })
+    .await;
+    assert_eq!(
+        b.state().await["agent"]["activity"]
+            .as_array()
+            .unwrap()
+            .len(),
+        50
+    );
+    drop(fb);
+}
