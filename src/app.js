@@ -44,7 +44,7 @@ function feed(name, rows, line) {
   const box = h('div', { class: 'feed' });
   const last = seenIds[name];
   rows.slice(0, 50).forEach(r => box.append(h('div', { class: 'frow' + (last !== undefined && r.id > last ? ' flash' : '') }, line(r))));
-  if (!rows.length) box.append(h('div', { class: 'dim' }, 'Nothing yet. Answers will show up here as they are served.'));
+  if (!rows.length) box.append(h('div', { class: 'dim' }, 'Nothing yet. Ask a question on the Ask tab and the answer shows up here.'));
   seenIds[name] = rows.length ? Math.max(...rows.map(r => r.id)) : (last || 0);
   return box;
 }
@@ -183,14 +183,14 @@ function poolView(v) {
     const by = {};
     p.members.forEach(m => m.models.forEach(x => { by[x] = by[x] || { n: 0, w: 0 }; if (m.accepting) by[x].n++; if (m.accepting && m.loaded.includes(x)) by[x].w++; }));
     models.textContent = '';
-    models.append(Object.keys(by).length ? table(['model', 'machines that have it', 'ready to answer now'], Object.keys(by).sort().map(k => [k, by[k].n, by[k].w])) : h('div', { class: 'dim' }, 'none'));
+    models.append(Object.keys(by).length ? table(['model', 'machines that have it', 'ready to answer now'], Object.keys(by).sort().map(k => [k, by[k].n, by[k].w])) : h('div', { class: 'dim' }, 'No models yet. They appear when a machine joins and shares one.'));
     keys.textContent = '';
     keys.append(h('h2', {}, 'Keys'), p.keys.length ? table(['key', 'tokens today', 'requests today', 'daily limit', 'own machines only', 'tokens in total', 'waiting', 'longest wait', ''],
       p.keys.map(k => [k.name + (k.revoked ? ' (revoked)' : ''), k.tokens_today, k.requests_today,
         (k.daily_tokens ? k.daily_tokens + ' tokens' : 'no token limit') + ', ' + (k.daily_requests ? k.daily_requests + ' requests' : 'no request limit'),
         k.keep_local ? 'yes' : 'no', k.tokens_total, k.queued, k.queued ? (k.oldest_wait_ms / 1000).toFixed(1) + ' s' : '-',
         k.revoked ? '' : btn('revoke', () => { if (confirm('Revoke key ' + k.name + '?')) go(() => call('key-revoke', { name: k.name })); })]))
-      : h('div', { class: 'dim' }, 'No keys yet.'),
+      : h('div', { class: 'dim' }, 'No keys yet. Make one under Keys for apps so a program can use this pool.'),
       h('div', { class: 'dim' }, `Waiting line: ${p.queue.depth} requests waiting now; each key can have ${p.queue.cap_per_key} waiting, each for up to ${p.queue.max_wait_s} s.`));
     extra.textContent = '';
     const sh = p.shard, sb = p.standby || {};
@@ -267,11 +267,11 @@ function memberPoolView(v) {
     live.textContent = '';
     live.append(feed('poolm', o.activity, a => `${clock(a.ts)}  a request \u2192 ${a.machine} \u00b7 ${a.tokens} tokens \u00b7 ${secs(a.ms)}`));
     mach.textContent = '';
-    mach.append(table(['machine', 'state', 'busy now', 'models'], o.machines.map(m => [
+    mach.append(!o.machines.length ? h('div', { class: 'dim' }, 'No machines are reachable right now. Ask the pool owner to check that their machines are on.') : table(['machine', 'state', 'busy now', 'models'], o.machines.map(m => [
       h('span', { class: m.accepting ? 'on' : 'off' }, m.name + (m.name === d.you ? ' (you)' : '')),
       m.accepting ? 'ready' : m.reason, [bar(m.in_flight, m.max_concurrent), ` ${m.in_flight} of ${m.max_concurrent}`], m.models.join(', ')])));
     mods.textContent = '';
-    mods.append(o.models.length ? h('div', {}, o.models.join(', ')) : h('div', { class: 'dim' }, 'No machine is ready right now.'));
+    mods.append(o.models.length ? h('div', {}, o.models.join(', ')) : h('div', { class: 'dim' }, 'No machine is ready right now. Wait a minute, or ask the pool owner.'));
   };
 }
 
@@ -440,7 +440,7 @@ function drawTabs() {
 let chat = { messages: [], busy: false, abort: null, model: '' };
 function askView(v) {
   const total = h('div', { class: 'dim' }), keyBox = h('div'), box = h('div', { class: 'chat' }), status = h('div', { class: 'hint' });
-  const model = h('select', {});
+  const model = h('select', {}), noModels = h('div', { class: 'note' });
   const input = h('textarea', { placeholder: 'Type a question and press Send', rows: '3' });
   const send = btn('Send', () => sendIt()), stop = btn('Stop', () => chat.abort && chat.abort.abort());
   const fresh = btn('New conversation', () => { chat.messages = []; box.textContent = ''; });
@@ -509,7 +509,7 @@ function askView(v) {
   input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendIt(); } });
   v.append(h('h2', {}, 'Ask'), total, keyBox,
     h('div', { class: 'card' }, h('div', { class: 'row' }, h('label', {}, 'Model'), model, fresh), box, input,
-      h('div', { class: 'row' }, send, stop), status));
+      h('div', { class: 'row' }, send, stop), noModels, status));
   loadModels();
   return () => {
     const k = S.ask; if (!k) return;
@@ -523,6 +523,8 @@ function askView(v) {
         field('Key', key), btn('Use this key', () => go(async () => { await call('ask-key', { key: key.value }); key.value = ''; await loadModels(); }))));
     }
     if (!model.options.length && !chat.busy) loadModels();
+    noModels.textContent = !model.options.length && k.role !== 'none' && !k.needs_key
+      ? (k.role === 'owner' ? 'No machine is ready to answer yet. Go to Invite and send the code to a friend.' : 'No machine in the pool is ready to answer yet. Wait a minute or ask the pool owner.') : '';
   };
 }
 
@@ -533,7 +535,7 @@ function route() {
   else if (tab === 'machine') { if (S.agent) show('machine', machineView); else show('join', joinView); }
   else if (tab === 'invite') {
     if (S.pool) show('invite', inviteView);
-    else show('invite-none', v => { v.append(h('h2', {}, 'Invite'), h('div', { class: 'card' }, 'Inviting people needs a pool. ', btn('Start a pool', () => { tab = 'pool'; poll(); }))); });
+    else show('invite-none', v => { v.append(h('h2', {}, 'Invite'), h('div', { class: 'card' }, 'You need a pool before you can invite anyone. ', btn('Start a pool', () => { tab = 'pool'; poll(); }))); });
   } else if (ui.startForm) show('startpool', v => { startPool(v); });
   else if (!PV) return;
   else if (PV.role === 'owner') show('pool', poolView);
