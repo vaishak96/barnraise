@@ -68,6 +68,9 @@ pub struct Info {
     pub in_flight: usize,
     #[serde(default)]
     pub shard: ShardInfo,
+    /// How long (seconds) this member has been unable to reach the primary pool, if at all.
+    #[serde(default)]
+    pub primary_down_s: Option<f64>,
 }
 
 /// In-memory, per-member dynamic state. Membership itself lives in SQLite.
@@ -103,6 +106,7 @@ pub struct Pool {
     pub guard: Guard,
     pub(crate) inner: Mutex<Inner>,
     pub shard: Mutex<Option<ShardState>>,
+    pub(crate) standby: Mutex<Option<crate::standby::StandbyState>>,
     queue: Mutex<Queue<Member>>,
     affinity: Mutex<crate::affinity::Affinity>,
     queue_len: AtomicUsize,
@@ -328,6 +332,7 @@ impl Pool {
             guard: Guard::new(limits),
             inner: Mutex::new(Inner::default()),
             shard: Mutex::new(None),
+            standby: Mutex::new(None),
             queue: Mutex::new(Queue::default()),
             affinity: Mutex::new(crate::affinity::Affinity::default()),
             queue_len: AtomicUsize::new(0),
@@ -541,6 +546,11 @@ impl Pool {
 
     pub fn stop(&self) {
         self.stop.notify_waiters();
+        // close every member link: tunnels end, and members see the pool go
+        let mut i = lock(&self.inner);
+        i.tunnels.clear();
+        i.links.clear();
+        drop(i);
         lock(&self.announcement).take();
         self.shard_kill();
     }
@@ -647,12 +657,16 @@ impl Pool {
         let (cap, wait) = *lock(&self.queue_cfg);
         json!({"pool": self.db.get_meta("name").unwrap_or_else(|| "pool".into()), "members": rows,
                "keys": keys, "time": now_ts(), "fingerprint": self.identity.fp,
-               "shard": self.shard_status(),
+               "shard": self.shard_status(), "standby": self.standby_view(),
                "queue": {"depth": total, "cap_per_key": cap, "max_wait_s": wait.as_secs(),
                          "today": self.db.queue_counts_today()}})
     }
 
     /// Time to first byte of a streamed answer.
+    pub(crate) async fn stop_notified(&self) {
+        self.stop.notified().await
+    }
+
     pub(crate) fn observe_ttfb(&self, name: &str, t_req: Instant) {
         let dt = t_req.elapsed().as_secs_f64();
         self.with_state(name, |s| {
@@ -875,7 +889,7 @@ impl Gate for PoolGate {
 /// none) but, if offered, must belong to a registered member. Members use it to open tunnels.
 pub fn api_tls(pool: &Arc<Pool>) -> Result<Arc<rustls::ServerConfig>, String> {
     let db = pool.db.clone();
-    let allow: tls::Allow = Arc::new(move |fp| db.has_member_fp(fp));
+    let allow: tls::Allow = Arc::new(move |fp| db.has_member_fp(fp) || db.is_standby(fp));
     Ok(Arc::new(tls::server_config(
         &pool.identity,
         tls::ClientAuth::Optional(allow),
@@ -920,6 +934,7 @@ pub fn router(pool: Arc<Pool>) -> Router {
         .route("/v1/models", get(models))
         .route("/pool/register", post(register))
         .route("/pool/leave", post(leave))
+        .route("/pool/replicate", get(replicate))
         .route(CHAT, post(chat))
         .fallback(|| async { ApiError::new(404, "not found") })
         .layer(axum::middleware::from_fn_with_state(pool.clone(), guard_mw))
@@ -945,7 +960,7 @@ async fn guard_mw(
             ))
             .unwrap_or_default();
     }
-    let register = req.uri().path() == "/pool/register";
+    let register = req.uri().path().starts_with("/pool/");
     let resp = next.run(req).await;
     let st = resp.status().as_u16();
     if st == 401 || (register && st == 403) {
@@ -971,6 +986,7 @@ fn keep_local(key: &Key, h: &HeaderMap) -> bool {
 }
 
 async fn models(State(p): S, h: HeaderMap) -> ApiResult {
+    p.standby_gate()?;
     let key = key_of(&p, &h)?;
     let data: Vec<Value> = p
         .models(keep_local(&key, &h))
@@ -1032,6 +1048,23 @@ async fn register(State(p): S, req: Request) -> ApiResult {
     ))
 }
 
+/// What an approved standby fetches: members and pins, hashed keys and quotas, ledger tail.
+async fn replicate(
+    State(p): S,
+    axum::Extension(serve::PeerFp(fp)): axum::Extension<serve::PeerFp>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> ApiResult {
+    if !fp.as_deref().is_some_and(|f| p.db.is_standby(f)) {
+        return Err(ApiError::new(403, "registration refused"));
+    }
+    let after = q.get("after").and_then(|a| a.parse().ok()).unwrap_or(0);
+    let rep = p.db.export_replica(after, 5000);
+    Ok(json_response(
+        200,
+        &serde_json::to_value(rep).unwrap_or_default(),
+    ))
+}
+
 async fn leave(State(p): S, req: Request) -> ApiResult {
     let (parts, body) = req.into_parts();
     let d = read_json(&parts.headers, body, 4096).await?;
@@ -1048,6 +1081,7 @@ async fn leave(State(p): S, req: Request) -> ApiResult {
 }
 
 async fn chat(State(p): S, req: Request) -> ApiResult {
+    p.standby_gate()?;
     let (parts, body) = req.into_parts();
     let key = key_of(&p, &parts.headers)?;
     let raw = read_body(&parts.headers, body, MAX_BODY).await?;

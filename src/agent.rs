@@ -44,6 +44,9 @@ fn auto() -> String {
 fn one() -> usize {
     1
 }
+fn default_failover() -> u64 {
+    15
+}
 fn default_mode() -> String {
     "listen".into()
 }
@@ -104,6 +107,14 @@ pub struct AgentCfg {
     /// Use an `rpc-server` the owner already runs on this loopback port instead of starting one.
     #[serde(default)]
     pub rpc_port: Option<u16>,
+    /// A warm standby pool (from the invite): addresses and certificate fingerprint.
+    #[serde(default)]
+    pub backup_urls: Vec<String>,
+    #[serde(default)]
+    pub backup_fp: String,
+    /// Seconds the primary pool must stay unreachable before this machine moves to the standby.
+    #[serde(default = "default_failover")]
+    pub failover_after: u64,
 }
 
 type IdleFn = Box<dyn Fn() -> Option<f64> + Send + Sync>;
@@ -122,6 +133,10 @@ pub struct Agent {
     pub registered: AtomicBool,
     pub tunnel_up: AtomicBool,
     pub tunnel_error: Mutex<String>,
+    /// Since when the primary pool has been unreachable (our own probe), if it is.
+    pub primary_down: Mutex<Option<Instant>>,
+    pub on_backup: AtomicBool,
+    move_back: Notify,
     pub register_error: Mutex<String>,
     stop: Notify,
     stopped: AtomicBool,
@@ -159,6 +174,9 @@ impl Agent {
             in_flight: Mutex::new(0),
             tunnel_up: AtomicBool::new(false),
             tunnel_error: Mutex::new(String::new()),
+            primary_down: Mutex::new(None),
+            on_backup: AtomicBool::new(false),
+            move_back: Notify::new(),
             register_error: Mutex::new(String::new()),
             stop: Notify::new(),
             stopped: AtomicBool::new(false),
@@ -258,6 +276,7 @@ impl Agent {
         json!({"name": c.name, "version": VERSION, "backend": self.backend.kind(), "models": models,
                "loaded": loaded, "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent,
                "accepting": ok, "reason": reason,
+               "primary_down_s": lock(&self.primary_down).map(|t| t.elapsed().as_secs_f64()),
                "shard": {"allowed": c.allow_shard, "mem_mb": c.shard_mem, "active": self.shard.active()}})
     }
 
@@ -369,6 +388,12 @@ impl Agent {
     /// Keep one outbound tunnel to the pool, reconnecting with exponential backoff and jitter.
     pub async fn tunnel_loop(self: Arc<Self>, app: Router) {
         let mut backoff = 1.0f64;
+        let cap = if lock(&self.cfg).backup_urls.is_empty() {
+            30.0
+        } else {
+            2.0
+        };
+        tokio::spawn(self.clone().probe_loop());
         while !self.stopped.load(Ordering::SeqCst) && !lock(&self.cfg).left {
             if !lock(&self.cfg).registered {
                 // the tunnel is only accepted once the pool has pinned this machine
@@ -386,42 +411,99 @@ impl Agent {
                 backoff = 1.0;
             }
             let wait = backoff_wait(backoff);
-            backoff = (backoff * 2.0).min(30.0);
+            backoff = (backoff * 2.0).min(cap);
             let _ = tokio::time::timeout(wait, self.stop.notified()).await;
+        }
+    }
+
+    /// Is the primary pool answering a TLS handshake with its pinned certificate?
+    async fn probe_primary(&self) -> bool {
+        let c = self.cfg();
+        let Ok(cfg) = tls::client_config(allow_one(&c.pool_fp), None, &[b"http/1.1"]) else {
+            return false;
+        };
+        let cfg = Arc::new(cfg);
+        for url in &c.pool_urls {
+            if let Ok((host, port)) = split_url(url)
+                && url.starts_with("https://")
+                && link::dial_tls(&host, port, cfg.clone(), Duration::from_secs(3))
+                    .await
+                    .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Watch the primary pool when a standby exists: this is what decides when to fail over,
+    /// when to move back, and what this machine tells the standby about the primary.
+    pub async fn probe_loop(self: Arc<Self>) {
+        let c = self.cfg();
+        if c.backup_urls.is_empty() || !tls::valid_fp(&c.backup_fp) {
+            return;
+        }
+        let every = Duration::from_secs((c.failover_after / 2).clamp(1, 5));
+        while !self.stopped.load(Ordering::SeqCst) && !lock(&self.cfg).left {
+            let up = self.probe_primary().await;
+            {
+                let mut d = lock(&self.primary_down);
+                if up {
+                    *d = None;
+                } else if d.is_none() {
+                    *d = Some(Instant::now());
+                }
+            }
+            if up && self.on_backup.load(Ordering::SeqCst) {
+                self.move_back.notify_waiters(); // the primary is back: return to it
+            }
+            let _ = tokio::time::timeout(every, self.stop.notified()).await;
         }
     }
 
     async fn tunnel_once(&self, app: &Router) -> Result<(), String> {
         let c = self.cfg();
-        let cfg = Arc::new(tls::client_config(
-            allow_one(&c.pool_fp),
-            Some(&self.identity),
-            &[TUNNEL_ALPN],
-        )?);
+        // the primary first; the standby only after the primary has been unreachable for a while
+        let mut targets = vec![(self.pool_urls().await, c.pool_fp.clone(), false)];
+        let down_long = lock(&self.primary_down)
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(c.failover_after));
+        if down_long && !c.backup_urls.is_empty() && tls::valid_fp(&c.backup_fp) {
+            targets.insert(0, (c.backup_urls.clone(), c.backup_fp.clone(), true));
+        }
         let mut last = "no pool address".to_string();
-        for url in self.pool_urls().await {
-            if !url.starts_with("https://") {
-                last = "the tunnel needs an https pool address".into();
-                continue;
+        for (urls, fp, is_backup) in targets {
+            let cfg = Arc::new(tls::client_config(
+                allow_one(&fp),
+                Some(&self.identity),
+                &[TUNNEL_ALPN],
+            )?);
+            for url in urls {
+                if !url.starts_with("https://") {
+                    last = "the tunnel needs an https pool address".into();
+                    continue;
+                }
+                let (host, port) = split_url(&url)?;
+                let mut io =
+                    match link::dial_tls(&host, port, cfg.clone(), Duration::from_secs(5)).await {
+                        Ok(io) => io,
+                        Err(e) => {
+                            last = e;
+                            continue;
+                        }
+                    };
+                io.write_all(format!("BARNRAISE-TUNNEL/1 {} {}\n", c.name, c.token).as_bytes())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.tunnel_up.store(true, Ordering::SeqCst);
+                self.on_backup.store(is_backup, Ordering::SeqCst);
+                tokio::select! {
+                    _ = serve::serve_h2(io, app.clone()) => {}
+                    _ = self.stop.notified() => {}
+                    _ = self.move_back.notified(), if is_backup => {}
+                }
+                self.on_backup.store(false, Ordering::SeqCst);
+                return Ok(());
             }
-            let (host, port) = split_url(&url)?;
-            let mut io =
-                match link::dial_tls(&host, port, cfg.clone(), Duration::from_secs(5)).await {
-                    Ok(io) => io,
-                    Err(e) => {
-                        last = e;
-                        continue;
-                    }
-                };
-            io.write_all(format!("BARNRAISE-TUNNEL/1 {} {}\n", c.name, c.token).as_bytes())
-                .await
-                .map_err(|e| e.to_string())?;
-            self.tunnel_up.store(true, Ordering::SeqCst);
-            tokio::select! {
-                _ = serve::serve_h2(io, app.clone()) => {}
-                _ = self.stop.notified() => {}
-            }
-            return Ok(());
         }
         Err(last)
     }
@@ -679,8 +761,23 @@ async fn proxy(a: &Arc<Agent>, body: Bytes, slot: Slot) -> ApiResult {
 /// TLS settings for an agent's listener: only the pool's (or, for local control, its own)
 /// pinned certificate is accepted as a client.
 pub fn listener_tls(pool_fp: &str, own: &Identity) -> Result<Arc<rustls::ServerConfig>, String> {
-    let (p, o) = (pool_fp.to_string(), own.fp.clone());
-    let allow: tls::Allow = Arc::new(move |fp| (!p.is_empty() && same(fp, &p)) | same(fp, &o));
+    listener_tls_for(&[pool_fp], own)
+}
+
+/// Same, for a primary pool and its standby: either one may dial this machine.
+pub fn listener_tls_for(
+    pool_fps: &[&str],
+    own: &Identity,
+) -> Result<Arc<rustls::ServerConfig>, String> {
+    let (ps, o): (Vec<String>, String) = (
+        pool_fps
+            .iter()
+            .filter(|p| !p.is_empty())
+            .map(|p| p.to_string())
+            .collect(),
+        own.fp.clone(),
+    );
+    let allow: tls::Allow = Arc::new(move |fp| ps.iter().any(|p| same(fp, p)) | same(fp, &o));
     Ok(Arc::new(tls::server_config(
         own,
         tls::ClientAuth::Required(allow),
@@ -711,7 +808,10 @@ pub async fn run_agent(host: &str, port: u16, mdns: bool) -> Result<(), String> 
     let app = router(agent.clone());
     let mut server = serve::serve(
         listener,
-        Some(listener_tls(&cfg.pool_fp, &identity)?),
+        Some(listener_tls_for(
+            &[&cfg.pool_fp, &cfg.backup_fp],
+            &identity,
+        )?),
         app.clone(),
         Arc::new(serve::NoGate),
         serve::Opts {
@@ -722,7 +822,10 @@ pub async fn run_agent(host: &str, port: u16, mdns: bool) -> Result<(), String> 
     tokio::spawn(agent.clone().register_loop());
     if cfg.mode == "tunnel" {
         tokio::spawn(agent.clone().tunnel_loop(app));
-    } else if mdns {
+    } else {
+        tokio::spawn(agent.clone().probe_loop());
+    }
+    if cfg.mode != "tunnel" && mdns {
         let (name, host) = (cfg.name.clone(), host.to_string());
         let ann = tokio::task::spawn_blocking(move || {
             discover::announce("agent", &name, &host, port, &[("v", VERSION)])

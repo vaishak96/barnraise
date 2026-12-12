@@ -105,11 +105,32 @@ pub struct Invite {
     pub name: String,
     /// SHA-256 fingerprint of the pool's certificate, bound into the invite ("" in old invites).
     pub fp: String,
+    /// A warm standby pool: its addresses and certificate fingerprint.
+    pub backup: Option<Backup>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct Backup {
+    pub urls: Vec<String>,
+    pub fp: String,
 }
 
 pub fn encode_invite(urls: &[String], secret: &str, pool_name: &str, fp: &str) -> String {
-    let raw = serde_json::json!({"u": urls, "s": secret, "n": pool_name, "f": fp}).to_string();
-    format!("br1_{}", URL_SAFE_NO_PAD.encode(raw))
+    encode_invite_with(urls, secret, pool_name, fp, None)
+}
+
+pub fn encode_invite_with(
+    urls: &[String],
+    secret: &str,
+    pool_name: &str,
+    fp: &str,
+    backup: Option<&Backup>,
+) -> String {
+    let mut v = serde_json::json!({"u": urls, "s": secret, "n": pool_name, "f": fp});
+    if let Some(b) = backup {
+        v["b"] = serde_json::json!({"u": b.urls, "f": b.fp});
+    }
+    format!("br1_{}", URL_SAFE_NO_PAD.encode(v.to_string()))
 }
 
 pub fn decode_invite(code: &str) -> Result<Invite, String> {
@@ -134,11 +155,23 @@ pub fn decode_invite(code: &str) -> Result<Invite, String> {
         .collect();
     let name = v["n"].as_str().unwrap_or("").to_string();
     let fp = v["f"].as_str().unwrap_or("").to_string();
+    let backup = v.get("b").and_then(|b| {
+        let urls: Vec<String> = b["u"]
+            .as_array()?
+            .iter()
+            .filter_map(|u| u.as_str().map(String::from))
+            .collect();
+        Some(Backup {
+            urls,
+            fp: b["f"].as_str()?.to_string(),
+        })
+    });
     Ok(Invite {
         urls,
         secret,
         name,
         fp,
+        backup,
     })
 }
 
@@ -371,9 +404,22 @@ mod tests {
                 urls: vec!["https://10.0.0.5:8740".into()],
                 secret: "bri_x".into(),
                 name: "home".into(),
-                fp: "a".repeat(64)
+                fp: "a".repeat(64),
+                backup: None,
             }
         );
+        let b = Backup {
+            urls: vec!["https://10.0.0.6:8740".into()],
+            fp: "b".repeat(64),
+        };
+        let with = encode_invite_with(
+            &["https://10.0.0.5:8740".into()],
+            "bri_x",
+            "home",
+            &"a".repeat(64),
+            Some(&b),
+        );
+        assert_eq!(decode_invite(&with).unwrap().backup, Some(b));
         for bad in ["nope", "br1_@@@", "br1_e30"] {
             assert!(decode_invite(bad).is_err(), "{bad}");
         }

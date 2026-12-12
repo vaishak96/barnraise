@@ -21,6 +21,11 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tower::Service;
 
+/// The SHA-256 fingerprint of the client certificate a connection presented, if any. The
+/// handshake already checked it against the server's allow-list.
+#[derive(Clone, Debug)]
+pub struct PeerFp(pub Option<String>);
+
 /// Per-server policy hooks. The default does nothing.
 pub trait Gate: Send + Sync + 'static {
     /// True when connections from `ip` are refused outright (lockout).
@@ -126,7 +131,7 @@ async fn connection(
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let Some(acceptor) = acceptor else {
-        return http(TokioIo::new(tcp), peer, app, opts).await;
+        return http(TokioIo::new(tcp), peer, None, app, opts).await;
     };
     let tls = match tokio::time::timeout(opts.handshake_timeout, acceptor.accept(tcp)).await {
         Ok(Ok(t)) => t,
@@ -144,14 +149,16 @@ async fn connection(
     if alpn.as_deref() == Some(TUNNEL_ALPN) {
         return gate.tunnel(tls, peer, peer_fp);
     }
-    http(TokioIo::new(tls), peer, app, opts).await;
+    http(TokioIo::new(tls), peer, peer_fp, app, opts).await;
 }
 
-async fn http<I>(io: TokioIo<I>, peer: SocketAddr, app: Router, opts: Opts)
+async fn http<I>(io: TokioIo<I>, peer: SocketAddr, peer_fp: Option<String>, app: Router, opts: Opts)
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let app = app.layer(axum::Extension(ConnectInfo(peer)));
+    let app = app
+        .layer(axum::Extension(ConnectInfo(peer)))
+        .layer(axum::Extension(PeerFp(peer_fp)));
     let svc = service_fn(move |req: Request<Incoming>| {
         let mut app = app.clone();
         async move { Ok::<_, Infallible>(app.call(req).await.unwrap_or_else(|e| match e {})) }

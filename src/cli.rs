@@ -84,6 +84,23 @@ enum Cmd {
         /// most simultaneous connections (default 512)
         #[arg(long, default_value_t = 512)]
         max_connections: usize,
+        /// run as a warm standby of this primary pool (its https address)
+        #[arg(long, requires = "pin")]
+        standby_of: Option<String>,
+        /// certificate fingerprint of the primary pool (shown by its `serve`)
+        #[arg(long)]
+        pin: Option<String>,
+        /// seconds between syncs from the primary (standby only)
+        #[arg(long, default_value_t = 5)]
+        sync_every: u64,
+        /// seconds the primary must be unreachable before taking over (standby only)
+        #[arg(long, default_value_t = 15)]
+        takeover_after: u64,
+    },
+    /// manage warm standby pools (run on the primary)
+    Standby {
+        #[command(subcommand)]
+        action: StandbyCmd,
     },
     /// join a pool with an invite code (then run `agent`)
     Join {
@@ -192,6 +209,21 @@ enum Cmd {
         #[arg(long, default_value_t = 3.0)]
         seconds: f64,
     },
+}
+
+#[derive(Subcommand)]
+enum StandbyCmd {
+    /// let the standby with this certificate fingerprint copy this pool's state
+    Approve {
+        fp: String,
+        /// the standby's https address, which new invites hand to members
+        #[arg(long)]
+        url: String,
+    },
+    /// stop a standby from syncing and drop it from new invites
+    Revoke { fp: String },
+    /// list approved standbys
+    List,
 }
 
 #[derive(Subcommand)]
@@ -402,14 +434,55 @@ fn cmd_invite(own: bool, uses: i64, hours: f64, url: Vec<String>, discover: bool
     let secret = db
         .create_invite(uses, hours, own)
         .unwrap_or_else(|e| die(e));
+    let backup = db.standbys().into_iter().next().map(|(fp, url)| Backup {
+        urls: vec![url],
+        fp,
+    });
     println!(
         "{}",
-        encode_invite(&urls, &secret, cfg["name"].as_str().unwrap_or(""), &id.fp)
+        encode_invite_with(
+            &urls,
+            &secret,
+            cfg["name"].as_str().unwrap_or(""),
+            &id.fp,
+            backup.as_ref()
+        )
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn cmd_serve(
+fn cmd_standby(action: StandbyCmd) {
+    let db = pool_db();
+    match action {
+        StandbyCmd::Approve { fp, url } => {
+            if !tls::valid_fp(&fp) {
+                die("fp must be the standby's 64-character certificate fingerprint");
+            }
+            if !url.starts_with("https://") {
+                die("the standby's address must be https://");
+            }
+            db.approve_standby(&fp, &url).unwrap_or_else(|e| die(e));
+            println!("approved. New invites carry this standby, so new members know both pools.");
+            println!(
+                "Existing members learn about it from a fresh invite: `barnraise rotate-cert --agent --invite CODE`, or join again."
+            );
+        }
+        StandbyCmd::Revoke { fp } => println!(
+            "{}",
+            if db.revoke_standby(&fp) {
+                "revoked"
+            } else {
+                "no such standby"
+            }
+        ),
+        StandbyCmd::List => {
+            for (fp, url) in db.standbys() {
+                println!("{url}  {fp}");
+            }
+        }
+    }
+}
+
+struct ServeArgs {
     bind: Option<String>,
     port: Option<u16>,
     dash: Option<u16>,
@@ -419,7 +492,23 @@ async fn cmd_serve(
     rate: u32,
     queue: (usize, std::time::Duration),
     max_conns: usize,
-) {
+    /// (primary url, primary fingerprint, sync every, takeover after)
+    standby: Option<(String, String, std::time::Duration, std::time::Duration)>,
+}
+
+async fn cmd_serve(a: ServeArgs) {
+    let ServeArgs {
+        bind,
+        port,
+        dash,
+        timeout,
+        no_mdns,
+        plain,
+        rate,
+        queue,
+        max_conns,
+        standby,
+    } = a;
     let mut cfg = pool_cfg();
     let db = pool_db();
     let spec = bind.unwrap_or_else(|| cfg["bind"].as_str().unwrap_or("loopback").to_string());
@@ -458,6 +547,9 @@ async fn cmd_serve(
     let p = pool::Pool::new(db.clone(), id.clone(), timeout, pool::POLL_EVERY, limits);
     *p.admin_token.lock().unwrap_or_else(|e| e.into_inner()) = admin_token();
     p.set_queue(queue.0, queue.1);
+    if let Some((url, fp, every, takeover)) = &standby {
+        p.start_standby(url, fp, *every, *takeover);
+    }
     p.start();
     if !no_mdns && !plain {
         pool::announce_pool(&p, &host, port);
@@ -472,6 +564,12 @@ async fn cmd_serve(
         cfg["name"].as_str().unwrap_or("")
     );
     println!("certificate sha256: {}", id.fp);
+    if standby.is_some() {
+        println!(
+            "STANDBY: syncing from the primary, serving clients only if the primary is lost. On the primary run:\n  barnraise standby approve {} --url {scheme}://<this-address>:{port}",
+            id.fp
+        );
+    }
     if let Some(pin) = id.spki_pin() {
         println!(
             "curl pin: --pinnedpubkey '{pin}' --cacert <(cat {}/pool-cert.pem)",
@@ -572,6 +670,17 @@ fn cmd_join(a: JoinArgs) {
         shard_mem: a.shard_mem,
         rpc_bin: a.rpc_bin,
         rpc_port: a.rpc_port,
+        backup_urls: inv
+            .backup
+            .as_ref()
+            .map(|b| b.urls.clone())
+            .unwrap_or_default(),
+        backup_fp: inv
+            .backup
+            .as_ref()
+            .map(|b| b.fp.clone())
+            .unwrap_or_default(),
+        failover_after: 15,
     };
     save_json(&path, &cfg);
     println!(
@@ -931,19 +1040,30 @@ pub async fn main() {
             queue_cap,
             queue_wait,
             max_connections,
+            standby_of,
+            pin,
+            sync_every,
+            takeover_after,
         } => {
             let queue = (queue_cap, std::time::Duration::from_secs(queue_wait));
-            cmd_serve(
+            let standby = standby_of.zip(pin).map(|(u, f)| {
+                if !tls::valid_fp(&f) || !u.starts_with("https://") {
+                    die("--standby-of needs an https:// address and --pin the primary's 64-character fingerprint");
+                }
+                (u, f, std::time::Duration::from_secs(sync_every.max(1)), std::time::Duration::from_secs(takeover_after))
+            });
+            cmd_serve(ServeArgs {
                 bind,
                 port,
-                dashboard_port,
+                dash: dashboard_port,
                 timeout,
                 no_mdns,
-                plain_http_loopback,
-                rate_limit,
+                plain: plain_http_loopback,
+                rate: rate_limit,
                 queue,
-                max_connections,
-            )
+                max_conns: max_connections,
+                standby,
+            })
             .await
         }
         Cmd::Join {
@@ -1018,6 +1138,7 @@ pub async fn main() {
             invite,
         } => cmd_rotate(pool, agent, invite),
         Cmd::Shard { action } => cmd_shard(action).await,
+        Cmd::Standby { action } => cmd_standby(action),
         Cmd::Discover { seconds } => cmd_discover(seconds).await,
     }
 }

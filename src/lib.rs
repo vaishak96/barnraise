@@ -19,5 +19,6 @@ pub mod pool;
 pub mod queue;
 pub mod serve;
 pub mod shard;
+pub mod standby;
 pub mod tls;
 pub mod util;

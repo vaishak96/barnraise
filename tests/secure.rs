@@ -158,6 +158,9 @@ fn agent_cfg(
         shard_mem: None,
         rpc_bin: None,
         rpc_port: None,
+        backup_urls: vec![],
+        backup_fp: String::new(),
+        failover_after: 15,
     }
 }
 

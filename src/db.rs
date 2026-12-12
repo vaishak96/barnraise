@@ -2,7 +2,7 @@
 
 use crate::util::{new_secret, now_ts, set_mode, sha};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS usage(
   prompt_tokens INTEGER, completion_tokens INTEGER, ms INTEGER, status INTEGER,
   estimated INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS usage_key_ts ON usage(key_id, ts);
+CREATE TABLE IF NOT EXISTS standbys(fp TEXT PRIMARY KEY, url TEXT NOT NULL DEFAULT '', approved REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS queue_log(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, key_id INTEGER, kind TEXT, outcome TEXT, wait_ms INTEGER);
 ";
@@ -108,6 +109,60 @@ pub struct Usage<'a> {
 pub struct Db {
     pub path: PathBuf,
     conn: Mutex<Connection>,
+    /// A standby pool writes its own ledger rows with ids far above the primary's, so a
+    /// later replication from the primary never collides with them.
+    standby_ids: std::sync::atomic::AtomicBool,
+}
+
+/// First ledger id a standby uses for rows it writes itself.
+pub const STANDBY_ID_BASE: i64 = 1_000_000_000_000;
+
+/// One API key as replicated to a standby (the hash, never the secret).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyRow {
+    pub id: i64,
+    pub name: String,
+    pub hash: String,
+    pub daily_tokens: i64,
+    pub daily_requests: i64,
+    pub max_concurrent: i64,
+    pub keep_local: bool,
+    pub revoked: bool,
+    pub created: f64,
+}
+
+/// One ledger row as replicated (no prompt text exists in it).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageRow {
+    pub id: i64,
+    pub ts: f64,
+    pub key_id: Option<i64>,
+    pub member: Option<String>,
+    pub model: Option<String>,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub ms: i64,
+    pub status: i64,
+    pub estimated: bool,
+}
+
+/// What a standby needs from the primary: members and their pins, hashed keys with quotas,
+/// and the ledger since the last sync.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Replica {
+    pub name: String,
+    pub members: Vec<MemberRow>,
+    pub keys: Vec<KeyRow>,
+    pub usage: Vec<UsageRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberRow {
+    pub name: String,
+    pub url: String,
+    pub token: String,
+    pub own: bool,
+    pub fp: String,
 }
 
 type R<T> = rusqlite::Result<T>;
@@ -132,6 +187,7 @@ impl Db {
         Ok(Db {
             path: path.to_path_buf(),
             conn: Mutex::new(conn),
+            standby_ids: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -343,11 +399,197 @@ impl Db {
     }
 
     pub fn record_usage(&self, u: &Usage) {
-        let _ = self.c().execute(
-            "INSERT INTO usage(ts,key_id,member,model,prompt_tokens,completion_tokens,ms,status,estimated) \
-             VALUES(?,?,?,?,?,?,?,?,?)",
-            params![now_ts(), u.key_id, u.member, u.model, u.prompt, u.completion, u.ms, u.status, u.estimated as i64],
+        let c = self.c();
+        let id: Option<i64> = self
+            .standby_ids
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| {
+                c.query_row(
+                    "SELECT MAX(COALESCE(MAX(id),0), ?) + 1 FROM usage",
+                    [STANDBY_ID_BASE],
+                    |r| r.get(0),
+                )
+                .unwrap_or(STANDBY_ID_BASE + 1)
+            });
+        let _ = c.execute(
+            "INSERT INTO usage(id,ts,key_id,member,model,prompt_tokens,completion_tokens,ms,status,estimated) \
+             VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![id, now_ts(), u.key_id, u.member, u.model, u.prompt, u.completion, u.ms, u.status, u.estimated as i64],
         );
+    }
+
+    // ---- standby replication ------------------------------------------------
+    pub fn set_standby_ids(&self, on: bool) {
+        self.standby_ids
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Pool state for an approved standby: everything except invites and tokens' owners.
+    pub fn export_replica(&self, usage_after: i64, limit: i64) -> Replica {
+        let c = self.c();
+        let members = c
+            .prepare("SELECT name,url,token,own,fp FROM members")
+            .and_then(|mut st| {
+                st.query_map([], |r| {
+                    Ok(MemberRow {
+                        name: r.get(0)?,
+                        url: r.get(1)?,
+                        token: r.get(2)?,
+                        own: r.get::<_, i64>(3)? != 0,
+                        fp: r.get(4)?,
+                    })
+                })
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        let keys = c
+            .prepare("SELECT id,name,hash,daily_tokens,daily_requests,max_concurrent,keep_local,revoked,created FROM keys")
+            .and_then(|mut st| {
+                st.query_map([], |r| {
+                    Ok(KeyRow {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        hash: r.get(2)?,
+                        daily_tokens: r.get(3)?,
+                        daily_requests: r.get(4)?,
+                        max_concurrent: r.get(5)?,
+                        keep_local: r.get::<_, i64>(6)? != 0,
+                        revoked: r.get::<_, i64>(7)? != 0,
+                        created: r.get(8)?,
+                    })
+                })
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        let usage = c
+            .prepare(
+                "SELECT id,ts,key_id,member,model,COALESCE(prompt_tokens,0),COALESCE(completion_tokens,0),COALESCE(ms,0),COALESCE(status,0),estimated \
+                 FROM usage WHERE id>? AND id<? ORDER BY id LIMIT ?",
+            )
+            .and_then(|mut st| {
+                st.query_map(params![usage_after, STANDBY_ID_BASE, limit], |r| {
+                    Ok(UsageRow {
+                        id: r.get(0)?,
+                        ts: r.get(1)?,
+                        key_id: r.get(2)?,
+                        member: r.get(3)?,
+                        model: r.get(4)?,
+                        prompt_tokens: r.get(5)?,
+                        completion_tokens: r.get(6)?,
+                        ms: r.get(7)?,
+                        status: r.get(8)?,
+                        estimated: r.get::<_, i64>(9)? != 0,
+                    })
+                })
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        drop(c);
+        Replica {
+            name: self.get_meta("name").unwrap_or_default(),
+            members,
+            keys,
+            usage,
+        }
+    }
+
+    /// Make this database match the primary's members and keys, and append its ledger rows.
+    pub fn import_replica(&self, r: &Replica) -> R<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let names: Vec<&str> = r.members.iter().map(|m| m.name.as_str()).collect();
+        let have: Vec<String> = tx
+            .prepare("SELECT name FROM members")?
+            .query_map([], |x| x.get(0))?
+            .flatten()
+            .collect();
+        for n in have.iter().filter(|n| !names.contains(&n.as_str())) {
+            tx.execute("DELETE FROM members WHERE name=?", [n])?;
+        }
+        for m in &r.members {
+            tx.execute(
+                "INSERT INTO members(name,url,token,own,joined,fp) VALUES(?,?,?,?,?,?) \
+                 ON CONFLICT(name) DO UPDATE SET url=excluded.url, token=excluded.token, own=excluded.own, fp=excluded.fp",
+                params![m.name, m.url, m.token, m.own as i64, now_ts(), m.fp],
+            )?;
+        }
+        let ids: Vec<i64> = r.keys.iter().map(|k| k.id).collect();
+        let have: Vec<i64> = tx
+            .prepare("SELECT id FROM keys")?
+            .query_map([], |x| x.get(0))?
+            .flatten()
+            .collect();
+        for id in have.iter().filter(|i| !ids.contains(i)) {
+            tx.execute("DELETE FROM keys WHERE id=?", [id])?;
+        }
+        for k in &r.keys {
+            tx.execute(
+                "INSERT INTO keys(id,name,hash,daily_tokens,daily_requests,max_concurrent,keep_local,revoked,created) VALUES(?,?,?,?,?,?,?,?,?) \
+                 ON CONFLICT(id) DO UPDATE SET name=excluded.name, hash=excluded.hash, daily_tokens=excluded.daily_tokens, \
+                 daily_requests=excluded.daily_requests, max_concurrent=excluded.max_concurrent, keep_local=excluded.keep_local, revoked=excluded.revoked",
+                params![k.id, k.name, k.hash, k.daily_tokens, k.daily_requests, k.max_concurrent, k.keep_local as i64, k.revoked as i64, k.created],
+            )?;
+        }
+        for u in &r.usage {
+            tx.execute(
+                "INSERT OR IGNORE INTO usage(id,ts,key_id,member,model,prompt_tokens,completion_tokens,ms,status,estimated) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                params![u.id, u.ts, u.key_id, u.member, u.model, u.prompt_tokens, u.completion_tokens, u.ms, u.status, u.estimated as i64],
+            )?;
+        }
+        tx.commit()?;
+        drop(c);
+        if !r.name.is_empty() {
+            self.set_meta("name", &r.name)?;
+        }
+        Ok(())
+    }
+
+    /// Highest replicated ledger id held here (below the standby's own id range).
+    pub fn replicated_usage_max(&self) -> i64 {
+        self.c()
+            .query_row(
+                "SELECT COALESCE(MAX(id),0) FROM usage WHERE id<?",
+                [STANDBY_ID_BASE],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    }
+
+    // ---- approved standbys (on the primary) ---------------------------------
+    pub fn approve_standby(&self, fp: &str, url: &str) -> R<()> {
+        self.c().execute(
+            "INSERT INTO standbys(fp,url,approved) VALUES(?,?,?) ON CONFLICT(fp) DO UPDATE SET url=excluded.url",
+            params![fp, url, now_ts()],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_standby(&self, fp: &str) -> bool {
+        self.c()
+            .execute("DELETE FROM standbys WHERE fp=?", [fp])
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    pub fn standbys(&self) -> Vec<(String, String)> {
+        let c = self.c();
+        c.prepare("SELECT fp,url FROM standbys ORDER BY approved")
+            .and_then(|mut st| {
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn is_standby(&self, fp: &str) -> bool {
+        !fp.is_empty()
+            && self
+                .c()
+                .query_row("SELECT 1 FROM standbys WHERE fp=?", [fp], |_| Ok(()))
+                .optional()
+                .ok()
+                .flatten()
+                .is_some()
     }
 
     /// One finished wait in the queue: outcome is `served`, `expired` or `cancelled`.
