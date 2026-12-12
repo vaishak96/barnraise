@@ -36,6 +36,11 @@ struct Pooled {
 async fn bind_on(host: &str) -> (tokio::net::TcpListener, u16) {
     for _ in 0..250 {
         for p in 8740..=8749u16 {
+            // Skip ports something already serves on loopback (e.g. a running demo), or
+            // the "pool must not listen on loopback" check would hit that process instead.
+            if std::net::TcpStream::connect(("127.0.0.1", p)).is_ok() {
+                continue;
+            }
             if let Ok(l) = std::net::TcpListener::bind((host, p)) {
                 l.set_nonblocking(true).unwrap();
                 return (tokio::net::TcpListener::from_std(l).unwrap(), p);
