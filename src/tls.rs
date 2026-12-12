@@ -105,7 +105,7 @@ impl Identity {
     pub fn spki_pin(&self) -> Option<String> {
         use rcgen::PublicKeyData;
         let key = rcgen::KeyPair::from_pem(&self.key_pem).ok()?;
-        let d = <sha2::Sha256 as sha2::Digest>::digest(key.der_bytes());
+        let d = <sha2::Sha256 as sha2::Digest>::digest(key.subject_public_key_info());
         Some(format!(
             "sha256//{}",
             base64::engine::general_purpose::STANDARD.encode(d)
@@ -356,6 +356,23 @@ mod tests {
         let j = Identity::load(d.path(), "x").unwrap();
         assert_eq!(i.fp, j.fp);
         assert!(i.spki_pin().unwrap().starts_with("sha256//"));
+        // curl's --pinnedpubkey hashes the certificate's SubjectPublicKeyInfo, so the pin must hash
+        // bytes that appear verbatim inside the certificate (a private-key encoding never does).
+        {
+            use base64::Engine;
+            use rcgen::PublicKeyData;
+            let spki = rcgen::KeyPair::from_pem(&i.key_pem)
+                .unwrap()
+                .subject_public_key_info();
+            let cert = i.cert.as_ref();
+            assert!(cert.windows(spki.len()).any(|w| w == spki.as_slice()));
+            let want = <sha2::Sha256 as sha2::Digest>::digest(&spki);
+            let pin = i.spki_pin().unwrap();
+            let got = base64::engine::general_purpose::STANDARD
+                .decode(pin.trim_start_matches("sha256//"))
+                .unwrap();
+            assert_eq!(got.as_slice(), want.as_slice());
+        }
         let other = Identity::generate(&default_sans()).unwrap();
         assert_ne!(i.fp, other.fp);
         #[cfg(unix)]
