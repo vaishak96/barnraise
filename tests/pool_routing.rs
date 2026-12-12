@@ -67,8 +67,10 @@ async fn equal_members_share_load() {
     c.add("b").await;
     c.refresh().await;
     let mut seen = vec![];
-    for _ in 0..6 {
-        seen.push(who(&c.chat().await.1).to_string());
+    for i in 0..6 {
+        // different conversations: the same one would stick to one member
+        let body = json!({"model": "m1", "messages": [{"role": "user", "content": format!("question {i}")}]});
+        seen.push(who(&c.request(&body, None, &[]).await.1).to_string());
     }
     let na = seen.iter().filter(|s| *s == "a").count();
     let nb = seen.iter().filter(|s| *s == "b").count();

@@ -78,8 +78,10 @@ pub struct MemberState {
     pub in_flight: usize,
     /// Pool clock (seconds) until which this member is skipped.
     pub quarantine_until: f64,
-    /// Smoothed time to first byte (streaming) or total time (non-streaming), seconds.
-    pub latency: Option<f64>,
+    /// Smoothed time to first byte, seconds (measured on streamed requests).
+    pub ttfb: Option<f64>,
+    /// Smoothed generation speed, tokens per second.
+    pub tps: Option<f64>,
     pub last_used: f64,
     pub last_error: String,
 }
@@ -102,6 +104,7 @@ pub struct Pool {
     pub(crate) inner: Mutex<Inner>,
     pub shard: Mutex<Option<ShardState>>,
     queue: Mutex<Queue<Member>>,
+    affinity: Mutex<crate::affinity::Affinity>,
     queue_len: AtomicUsize,
     /// (per-key cap, longest wait). A zero wait turns queueing off.
     queue_cfg: Mutex<(usize, Duration)>,
@@ -140,6 +143,7 @@ pub fn rank_members(
     exclude: &HashSet<String>,
     now: f64,
     members: &[(Member, &MemberState)],
+    sticky: Option<&str>,
 ) -> (Vec<usize>, bool) {
     let mut listed = false;
     let mut eligible: Vec<(usize, &MemberState, f64)> = vec![];
@@ -160,20 +164,56 @@ pub fn rank_members(
     }
     let best = eligible
         .iter()
-        .filter_map(|(_, s, _)| s.latency)
-        .fold(None, |a: Option<f64>, l| Some(a.map_or(l, |a| a.min(l))));
-    let best = best.unwrap_or(0.0);
+        .filter_map(|(_, s, _)| s.est_time())
+        .fold(None, |a: Option<f64>, e| Some(a.map_or(e, |a| a.min(e))));
     let mut ranked: Vec<(f64, f64, usize)> = eligible
         .iter()
         .map(|(i, s, ratio)| {
-            let slow = s.latency.is_some_and(|l| l > 2.0 * best + 0.05);
             let warm = s.info.loaded.iter().any(|x| x == model);
-            let score = ratio * 10.0 + if warm { 0.0 } else { 3.0 } + if slow { 2.0 } else { 0.0 };
+            let score =
+                ratio * 10.0 + if warm { 0.0 } else { 3.0 } + speed_penalty(s.est_time(), best);
             (score, s.last_used, *i)
         })
         .collect();
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    (ranked.into_iter().map(|r| r.2).collect(), listed)
+    let mut order: Vec<usize> = ranked.into_iter().map(|r| r.2).collect();
+    // the member that holds this conversation's cache goes first, unless it is getting busy
+    if let Some(name) = sticky
+        && let Some(pos) = order.iter().position(|i| members[*i].0.name == name)
+        && eligible
+            .iter()
+            .any(|(i, _, ratio)| *i == order[pos] && *ratio < STICKY_MAX_LOAD)
+    {
+        let i = order.remove(pos);
+        order.insert(0, i);
+    }
+    (order, listed)
+}
+
+/// A sticky member is used only while its load stays below this share of its capacity.
+pub const STICKY_MAX_LOAD: f64 = 0.5;
+/// A reference answer length for comparing members' speed.
+const REF_TOKENS: f64 = 100.0;
+
+impl MemberState {
+    /// Estimated seconds for a typical answer: time to first byte plus a reference answer at
+    /// this member's measured speed. `None` until something was measured.
+    pub fn est_time(&self) -> Option<f64> {
+        if self.ttfb.is_none() && self.tps.is_none() {
+            return None;
+        }
+        Some(self.ttfb.unwrap_or(0.0) + self.tps.map_or(0.0, |t| REF_TOKENS / t.max(0.1)))
+    }
+}
+
+/// Score added to a member that is clearly slower than the best eligible one, up to 2.5
+/// (a quarter of a full load). Differences under 50 ms are timing noise and cost nothing, and
+/// a member nobody has measured yet costs nothing, so it gets tried.
+pub fn speed_penalty(est: Option<f64>, best: Option<f64>) -> f64 {
+    match (est, best) {
+        (Some(e), Some(b)) if e - b > 0.05 => ((e / b.max(1e-3)) - 1.0).clamp(0.0, 1.0) * 2.5,
+        _ => 0.0,
+    }
 }
 
 fn estimate_tokens(chars: usize) -> i64 {
@@ -289,6 +329,7 @@ impl Pool {
             inner: Mutex::new(Inner::default()),
             shard: Mutex::new(None),
             queue: Mutex::new(Queue::default()),
+            affinity: Mutex::new(crate::affinity::Affinity::default()),
             queue_len: AtomicUsize::new(0),
             queue_cfg: Mutex::new((64, Duration::from_secs(60))),
             admin_token: Mutex::new(String::new()),
@@ -510,7 +551,13 @@ impl Pool {
         model: &str,
         keep_local: bool,
         exclude: &HashSet<String>,
+        affinity: Option<&str>,
     ) -> (Vec<Member>, bool) {
+        let sticky = affinity.and_then(|k| {
+            lock(&self.affinity)
+                .get(k, Instant::now())
+                .map(String::from)
+        });
         let members = self.db.members();
         let mut inner = lock(&self.inner);
         for m in &members {
@@ -520,7 +567,14 @@ impl Pool {
             .iter()
             .map(|m| (m.clone(), &inner.state[&m.name]))
             .collect();
-        let (order, listed) = rank_members(model, keep_local, exclude, self.clock(), &pairs);
+        let (order, listed) = rank_members(
+            model,
+            keep_local,
+            exclude,
+            self.clock(),
+            &pairs,
+            sticky.as_deref(),
+        );
         (
             order.into_iter().map(|i| members[i].clone()).collect(),
             listed,
@@ -577,7 +631,8 @@ impl Pool {
                     "loaded": i.loaded, "in_flight": s.in_flight.max(i.in_flight),
                     "max_concurrent": i.max_concurrent, "via": if m.url == "tunnel" { "tunnel" } else { "dial" },
                     "tunnel_up": tunnels.contains(&m.name),
-                    "latency_ms": s.latency.map(|l| (l * 1000.0).round() as i64),
+                    "latency_ms": s.ttfb.map(|l| (l * 1000.0).round() as i64),
+                    "tokens_per_s": s.tps.map(|t| (t * 10.0).round() / 10.0),
                     "served": served.get(&m.name).copied().unwrap_or_default()})
             })
             .collect();
@@ -597,11 +652,29 @@ impl Pool {
                          "today": self.db.queue_counts_today()}})
     }
 
-    pub(crate) fn observe(&self, name: &str, t_req: Instant) {
+    /// Time to first byte of a streamed answer.
+    pub(crate) fn observe_ttfb(&self, name: &str, t_req: Instant) {
         let dt = t_req.elapsed().as_secs_f64();
         self.with_state(name, |s| {
-            s.latency = Some(s.latency.map_or(dt, |l| 0.7 * l + 0.3 * dt))
+            s.ttfb = Some(s.ttfb.map_or(dt, |l| 0.7 * l + 0.3 * dt))
         });
+    }
+
+    /// Generation speed: `tokens` produced in `secs`. Short answers are too noisy to count.
+    pub(crate) fn observe_tps(&self, name: &str, tokens: i64, secs: f64) {
+        if tokens >= 8 && secs > 0.05 {
+            let t = tokens as f64 / secs;
+            self.with_state(name, |s| {
+                s.tps = Some(s.tps.map_or(t, |p| 0.7 * p + 0.3 * t))
+            });
+        }
+    }
+
+    /// Remember which member served this conversation.
+    pub(crate) fn remember(&self, affinity: Option<&str>, member: &str) {
+        if let Some(k) = affinity {
+            lock(&self.affinity).put(k, member, Instant::now());
+        }
     }
 
     fn fail(&self, name: &str, why: &str) {
@@ -669,8 +742,9 @@ impl Pool {
         model: &str,
         keep_local: bool,
         exclude: &HashSet<String>,
+        affinity: Option<&str>,
     ) -> (Option<Member>, bool) {
-        let (cands, listed) = self.candidates(model, keep_local, exclude);
+        let (cands, listed) = self.candidates(model, keep_local, exclude, affinity);
         let found = cands.into_iter().next();
         if let Some(m) = &found {
             let now = self.clock();
@@ -701,7 +775,14 @@ impl Pool {
         let none = HashSet::new();
         let mut q = lock(&self.queue);
         while let Some((w, m)) = q.grant_next(|job| match job {
-            Job::Chat { model, keep_local } => self.reserve(model, *keep_local, &none).0,
+            Job::Chat {
+                model,
+                keep_local,
+                affinity,
+            } => {
+                self.reserve(model, *keep_local, &none, affinity.as_deref())
+                    .0
+            }
         }) {
             if let Err(m) = w.tx.send(m) {
                 self.release_reservation(&m.name); // the waiter just gave up
@@ -1011,7 +1092,13 @@ async fn chat(State(p): S, req: Request) -> ApiResult {
     } else {
         raw
     };
+    let session: String = header(&parts.headers, "x-barnraise-session")
+        .chars()
+        .take(200)
+        .collect();
+    let affinity = crate::affinity::key(&model, &req, Some(&session));
     let ctx = Ctx {
+        affinity,
         key,
         model,
         stream,
@@ -1023,6 +1110,7 @@ async fn chat(State(p): S, req: Request) -> ApiResult {
 }
 
 pub(crate) struct Ctx {
+    pub affinity: Option<String>,
     pub key: Key,
     pub model: String,
     pub stream: bool,
@@ -1066,7 +1154,7 @@ async fn route(p: &Arc<Pool>, ctx: Ctx, keep_local: bool, kslot: KeySlot) -> Api
     }
     let mut tried: HashSet<String> = HashSet::new();
     loop {
-        let (found, listed) = p.reserve(&model, keep_local, &tried);
+        let (found, listed) = p.reserve(&model, keep_local, &tried, ctx.affinity.as_deref());
         let m = match found {
             Some(m) => m,
             // everyone who could serve this is busy: the job waits for a place instead of failing
@@ -1076,6 +1164,7 @@ async fn route(p: &Arc<Pool>, ctx: Ctx, keep_local: bool, kslot: KeySlot) -> Api
                     Job::Chat {
                         model: model.clone(),
                         keep_local,
+                        affinity: ctx.affinity.clone(),
                     },
                 )
                 .await?
@@ -1242,7 +1331,14 @@ async fn attempt(
                 200,
                 u.is_none(),
             );
-            p.observe(&name, t_req);
+            if matches!(target, Target::Member(_)) {
+                p.observe_tps(
+                    &name,
+                    get("completion_tokens"),
+                    t_req.elapsed().as_secs_f64(),
+                );
+                p.remember(ctx.affinity.as_deref(), &name);
+            }
         }
         let len = data.len();
         return Some(respond(
@@ -1257,9 +1353,13 @@ async fn attempt(
     let mut lines = Lines::new(r.stream());
     match lines.next().await {
         Some(Ok(first)) => {
-            p.observe(&name, t_req);
+            if matches!(target, Target::Member(_)) {
+                p.observe_ttfb(&name, t_req);
+                p.remember(ctx.affinity.as_deref(), &name);
+            }
             let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
             let relay_ctx = Ctx {
+                affinity: None,
                 key: ctx.key.clone(),
                 model: ctx.model.clone(),
                 stream: true,
@@ -1316,6 +1416,7 @@ async fn relay(
     _kslot: Option<KeySlot>,
 ) {
     let mut acc = Acc::default();
+    let t_first = Instant::now();
     let (mut skip_blank, mut client_gone) = (false, false);
     let mut line = Some(Ok(first));
     while let Some(Ok(l)) = line {
@@ -1348,6 +1449,9 @@ async fn relay(
         let _ = tx.send(Ok(Bytes::from(format!("data: {err}\n\n")))).await;
         ledger(p, &ctx, name, acc.prompt, tokens, 502, !acc.usage);
         return;
+    }
+    if is_member {
+        p.observe_tps(name, tokens, t_first.elapsed().as_secs_f64());
     }
     ledger(p, &ctx, name, acc.prompt, tokens, 200, !acc.usage);
 }
@@ -1445,10 +1549,19 @@ mod tests {
         keep: bool,
         exclude: &[&str],
     ) -> (Vec<String>, bool) {
+        rank_sticky(members, keep, exclude, None)
+    }
+
+    fn rank_sticky(
+        members: &[(Member, MemberState)],
+        keep: bool,
+        exclude: &[&str],
+        sticky: Option<&str>,
+    ) -> (Vec<String>, bool) {
         let refs: Vec<(Member, &MemberState)> =
             members.iter().map(|(m, s)| (m.clone(), s)).collect();
         let ex: HashSet<String> = exclude.iter().map(|s| s.to_string()).collect();
-        let (o, l) = rank_members("m1", keep, &ex, 100.0, &refs);
+        let (o, l) = rank_members("m1", keep, &ex, 100.0, &refs, sticky);
         (
             o.into_iter().map(|i| members[i].0.name.clone()).collect(),
             l,
@@ -1531,10 +1644,10 @@ mod tests {
     #[test]
     fn clearly_slow_members_are_penalised_but_noise_is_not() {
         let mut slow = st(&["m1"], &["m1"], 2, 0);
-        slow.latency = Some(1.0);
+        slow.ttfb = Some(1.0);
         slow.last_used = 0.0;
         let mut fast = st(&["m1"], &["m1"], 2, 0);
-        fast.latency = Some(0.1);
+        fast.ttfb = Some(0.1);
         fast.last_used = 9.0;
         assert_eq!(
             rank(
@@ -1546,15 +1659,72 @@ mod tests {
             ["fast", "slow"]
         );
         let mut a = st(&["m1"], &["m1"], 2, 0);
-        a.latency = Some(0.030);
+        a.ttfb = Some(0.030);
         let mut b = st(&["m1"], &["m1"], 2, 0);
-        b.latency = Some(0.010);
+        b.ttfb = Some(0.010);
         b.last_used = 9.0;
         assert_eq!(
             rank(&[(m("a", false), a), (m("b", false), b)], false, &[]).0,
             ["a", "b"],
             "3x but only 20 ms apart is noise"
         );
+    }
+
+    #[test]
+    fn the_conversations_member_goes_first_unless_it_is_getting_busy() {
+        let mut a = st(&["m1"], &["m1"], 4, 0);
+        a.last_used = 9.0; // least preferred by the plain rule
+        let b = st(&["m1"], &["m1"], 4, 0);
+        let ms = [(m("a", false), a), (m("b", false), b)];
+        assert_eq!(rank(&ms, false, &[]).0, ["b", "a"]);
+        assert_eq!(
+            rank_sticky(&ms, false, &[], Some("a")).0,
+            ["a", "b"],
+            "same conversation, same machine"
+        );
+        // at half its capacity the sticky member stops being preferred
+        let mut busy = st(&["m1"], &["m1"], 4, 2);
+        busy.last_used = 9.0;
+        let ms = [
+            (m("a", false), busy),
+            (m("b", false), st(&["m1"], &["m1"], 4, 0)),
+        ];
+        assert_eq!(rank_sticky(&ms, false, &[], Some("a")).0, ["b", "a"]);
+        // a sticky member that cannot serve (down, excluded, wrong model) is simply skipped
+        let ms = [
+            (m("a", false), st(&["m1"], &[], 4, 0)),
+            (m("b", false), st(&["m1"], &[], 4, 0)),
+        ];
+        assert_eq!(rank_sticky(&ms, false, &["a"], Some("a")).0, ["b"]);
+        assert_eq!(rank_sticky(&ms, false, &[], Some("gone")).0.len(), 2);
+    }
+
+    #[test]
+    fn a_faster_member_wins_when_loads_are_equal() {
+        let mut slow = st(&["m1"], &["m1"], 2, 0);
+        (slow.ttfb, slow.tps) = (Some(0.2), Some(8.0));
+        slow.last_used = 0.0; // would win the tie on its own
+        let mut fast = st(&["m1"], &["m1"], 2, 0);
+        (fast.ttfb, fast.tps) = (Some(0.2), Some(60.0));
+        fast.last_used = 9.0;
+        let ms = [(m("slow", false), slow), (m("fast", false), fast)];
+        assert_eq!(rank(&ms, false, &[]).0, ["fast", "slow"]);
+        // load still comes first: a busy fast member loses to an idle slow one
+        let mut busy_fast = st(&["m1"], &["m1"], 2, 1);
+        (busy_fast.ttfb, busy_fast.tps) = (Some(0.2), Some(60.0));
+        let mut idle_slow = st(&["m1"], &["m1"], 2, 0);
+        (idle_slow.ttfb, idle_slow.tps) = (Some(0.2), Some(8.0));
+        let ms = [(m("fast", false), busy_fast), (m("slow", false), idle_slow)];
+        assert_eq!(rank(&ms, false, &[]).0, ["slow", "fast"]);
+    }
+
+    #[test]
+    fn speed_penalty_ignores_noise_and_unmeasured_members() {
+        assert_eq!(speed_penalty(None, Some(1.0)), 0.0);
+        assert_eq!(speed_penalty(Some(1.0), None), 0.0);
+        assert_eq!(speed_penalty(Some(0.04), Some(0.01)), 0.0);
+        assert_eq!(speed_penalty(Some(10.0), Some(1.0)), 2.5, "capped");
+        assert!((speed_penalty(Some(1.5), Some(1.0)) - 1.25).abs() < 1e-9);
     }
 
     fn key(dt: i64, dr: i64) -> Key {

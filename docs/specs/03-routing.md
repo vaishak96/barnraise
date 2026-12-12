@@ -9,12 +9,27 @@ Members that are (a) registered, (b) healthy (last poll OK and not quarantined),
 members flagged `own`.
 
 ## Ranking (lower is better)
-`score = load_ratio * 10 + (0 if model loaded else 3) + (2 if clearly slow else 0)`; ties broken by least recently used,
-so similar members share work evenly. "Clearly slow" = smoothed latency above 2x the best eligible member's plus 50 ms,
-so timing noise never pins all traffic on one machine.
+`score = load_ratio * 10 + (0 if model loaded else 3) + speed_penalty`; ties broken by least recently used, so similar
+members share work evenly. Order of importance: load, then a warm model, then speed.
 - `load_ratio = in_flight / max_concurrent`.
 - Loaded = model appears in `/api/ps` (Ollama). llama.cpp always counts as loaded.
-- Latency is an exponentially smoothed time to first byte (streaming) or total time (non-streaming).
+- **Speed.** For each member the pool keeps two smoothed measurements (EWMA, weight 0.3 for the newest): time to first
+  byte (streamed requests) and generation speed in tokens per second (answers of at least 8 tokens). From these it
+  estimates the time for a reference 100-token answer: `ttfb + 100 / tps`. A member whose estimate is more than 50 ms
+  above the best eligible member's gets `speed_penalty = min(est / best - 1, 1) * 2.5`; a member nobody has measured yet
+  gets none, so new members are tried. Speed therefore only separates members whose loads are close: a busy fast member
+  still loses to an idle slow one (10 points per full load against at most 2.5 for speed).
+
+## Conversation-aware (sticky) routing
+Local models keep the prompt of a conversation in a cache, so the next turn is much faster on the machine that served the
+last one. The pool derives an **affinity key** per request: a hash of the model, the system prompt and the first user
+message (what every later turn repeats). A client can set `X-Barnraise-Session: <id>` to choose its own key instead.
+- The pool remembers key -> member after every successful answer: an LRU of 4096 keys with a 10 minute TTL.
+- If the remembered member is eligible and below 50 % of its capacity (`STICKY_MAX_LOAD`), it goes first. Otherwise
+  routing is normal and the mapping moves to whoever served it.
+- Stickiness never overrides eligibility: a paused, busy, down, keep-local-excluded or quarantined member is skipped, and
+  the failover order is unchanged.
+- Only a hash is kept in memory, never prompt text.
 
 ## Failover
 Try candidates in rank order. A connect error, timeout, or 5xx before any byte has been sent to the client quarantines

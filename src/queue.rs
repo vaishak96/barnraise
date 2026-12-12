@@ -16,7 +16,12 @@ use tokio::sync::oneshot;
 #[non_exhaustive]
 pub enum Job {
     /// A chat completion for `model`. `keep_local` limits it to the operator's own machines.
-    Chat { model: String, keep_local: bool },
+    Chat {
+        model: String,
+        keep_local: bool,
+        /// Conversation key: prefer the member that served it last.
+        affinity: Option<String>,
+    },
 }
 
 impl Job {
@@ -179,6 +184,7 @@ mod tests {
         Job::Chat {
             model: m.into(),
             keep_local: false,
+            affinity: None,
         }
     }
 
@@ -257,6 +263,7 @@ mod tests {
         let j = Job::Chat {
             model: "m".into(),
             keep_local: true,
+            affinity: None,
         };
         assert_eq!((j.model(), j.keep_local(), j.kind()), ("m", true, "chat"));
     }

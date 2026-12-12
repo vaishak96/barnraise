@@ -5,6 +5,7 @@
 //! TLS 1.3 with pinned self-signed certificates.
 #![forbid(unsafe_code)]
 
+pub mod affinity;
 pub mod agent;
 pub mod backend;
 pub mod cli;
