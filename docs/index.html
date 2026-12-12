@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>barnraise: many machines, one endpoint</title>
+<meta name="description" content="Pool the computers you and your friends already own into one OpenAI-compatible LLM endpoint. Each owner stays in control.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#f7f7f5;--ink:#111111;--mute:#9a9a9a;--sub:#7b7b7b}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--ink);font-family:Inter,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+.hero{position:relative;height:100vh;min-height:660px;overflow:hidden}
+#dots{position:absolute;inset:0;width:100%;height:100%;display:block}
+nav,.copy,.foot{z-index:3}
+nav{position:relative;display:flex;justify-content:center;align-items:center;gap:clamp(18px,2.6vw,40px);padding-top:36px;font-size:13.5px}
+.brand{display:flex;align-items:center;gap:8px;margin-right:10px;font-weight:600;font-size:15px;letter-spacing:-.01em;color:var(--ink);text-decoration:none}
+nav a{color:#3a3a3a;text-decoration:none;transition:color .2s}
+nav a:hover{color:#000}
+nav a.pill{background:#111;color:#fff;padding:10px 21px;border-radius:999px;font-weight:500;margin-left:10px;transition:transform .25s}
+nav a.pill:hover{transform:translateY(-1px);color:#fff}
+.copy{position:absolute;left:50%;top:24.5%;transform:translateX(-50%);text-align:center;width:min(92vw,720px)}
+h1{font-weight:500;letter-spacing:-.035em;line-height:1.04;font-size:clamp(38px,3.75vw,68px)}
+h1 span{display:block;color:var(--mute)}
+.copy p{margin:20px auto 0;max-width:360px;color:var(--sub);font-size:clamp(13px,1.02vw,15.5px);line-height:1.4}
+.cta{display:inline-block;position:relative;margin-top:clamp(34px,3.6vw,52px)}
+.cta::before{content:"";position:absolute;left:10%;right:10%;bottom:-6px;height:16px;border-radius:50%;background:linear-gradient(90deg,#ffcf5a,#7dffa8,#5ad7ff,#9b7bff,#ff6fd8,#ffb36b);filter:blur(9px);opacity:.85;transition:all .3s}
+.cta a{position:relative;display:inline-block;background:#111;color:#fff;font-size:13.5px;font-weight:500;padding:11px 20px;border-radius:999px;text-decoration:none;transition:transform .3s}
+.cta:hover::before{opacity:1;filter:blur(12px);bottom:-9px}
+.cta:hover a{transform:translateY(-1px)}
+.cta a:focus-visible,nav a:focus-visible{outline:2px solid #111;outline-offset:3px}
+.foot{position:absolute;bottom:clamp(28px,6vh,64px);left:0;width:100%;display:flex;justify-content:center;flex-wrap:wrap;gap:clamp(26px,4.6vw,66px);padding:0 16px;color:#8d8d8d;font-size:clamp(14px,1.18vw,17px);font-weight:500;letter-spacing:-.01em;list-style:none}
+.foot li{display:flex;align-items:center;gap:7px}
+.foot svg{width:17px;height:17px;fill:currentColor}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+@media (max-width:760px){
+  nav{justify-content:space-between;padding:22px 18px 0}
+  nav a:not(.pill):not(.brand){display:none}
+  .copy{top:20%}
+  .foot{gap:14px 24px;font-size:13px}
+}
+</style>
+</head>
+<body>
+<section class="hero">
+  <canvas id="dots" aria-hidden="true"></canvas>
+  <nav>
+    <a class="brand" href="./"><svg width="16" height="18" viewBox="0 0 16 18" aria-hidden="true"><path d="M8 0L0 6v12h6v-6h4v6h6V6z" fill="currentColor"/></svg>barnraise</a>
+    <a href="https://github.com/vaishak96/barnraise#quickstart-one-pool-host-two-machines">Quickstart</a>
+    <a href="https://github.com/vaishak96/barnraise#what-it-is-and-is-not">How it works</a>
+    <a href="https://github.com/vaishak96/barnraise/blob/main/docs/specs/06-security-privacy.md">Security</a>
+    <a href="https://github.com/vaishak96/barnraise/blob/main/docs/research.md">Research</a>
+    <a class="pill" href="https://github.com/vaishak96/barnraise">GitHub</a>
+  </nav>
+  <div class="copy">
+    <h1><span>Many machines.</span>One endpoint.</h1>
+    <p>Pool the computers you and your friends already own into one OpenAI-compatible LLM endpoint. Each owner stays in control.</p>
+    <div class="cta"><a href="https://github.com/vaishak96/barnraise#quickstart-one-pool-host-two-machines">Raise a pool</a></div>
+  </div>
+  <h2 class="sr">Works with</h2>
+  <ul class="foot">
+    <li><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 1a9 9 0 110 18 9 9 0 010-18zm0 3a6 6 0 100 12 6 6 0 000-12zm0 3a3 3 0 110 6 3 3 0 010-6z"/></svg>Ollama</li>
+    <li><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 1l8 4.5v9L10 19l-8-4.5v-9zM10 6l-4 2.3v4.4L10 15l4-2.3V8.3z"/></svg>llama.cpp</li>
+    <li><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M1 5q4.5-3 9 0t9 0v3q-4.5 3-9 0t-9 0zm0 7q4.5-3 9 0t9 0v3q-4.5 3-9 0t-9 0z"/></svg>OpenAI clients</li>
+    <li><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 1l9 4-9 4-9-4zm-9 8l9 4 9-4v3l-9 4-9-4zm0 5l9 4 9-4v2l-9 4-9-4z"/></svg>Per-key quotas</li>
+    <li><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M1 17L7 6l3 5 3-7 6 13z"/></svg>Idle-only sharing</li>
+    <li><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 15c0-7 5-12 14-12-1 9-6 14-13 13l-1 2-2-1z"/></svg>Apache-2.0</li>
+  </ul>
+</section>
+<script>
+(() => {
+  // Hands: Michelangelo, The Creation of Adam (public domain), background removed. Sheet is 1420x420.
+  const SRC = { L: [0, 0, 690, 420], R: [710, 0, 710, 420] };
+  const LOOP = 20, LEVELS = [0, .26, .52, .78, 1];
+  const cv = document.getElementById('dots'), ctx = cv.getContext('2d');
+  const fA = document.createElement('canvas'), fB = document.createElement('canvas');
+  const cA = fA.getContext('2d', { willReadFrequently: true }), cB = fB.getContext('2d', { willReadFrequently: true });
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const fract = x => x - Math.floor(x);
+  const hash = (a, b) => fract(Math.sin(a * 127.1 + b * 311.7) * 43758.5453);
+  const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+  const mixAt = (t, on, off, d) => smooth(on, on + d, t) * (1 - smooth(off, off + d, t));
+  let W, H, DPR, step, rowStep, cols, rows, R, seeds, tiles = null;
+
+  function resize() {
+    DPR = Math.min(2, devicePixelRatio || 1); W = innerWidth; H = cv.clientHeight;
+    cv.width = W * DPR; cv.height = H * DPR;
+    step = Math.max(5, W / 205); rowStep = step * 2.05; R = step * .46;
+    cols = Math.ceil(W / step); rows = Math.ceil(H / rowStep);
+    fA.width = fB.width = cols; fA.height = fB.height = rows;
+    seeds = new Float32Array(cols * rows);
+    for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++)
+      seeds[j * cols + i] = .55 * hash(i, j) + .45 * hash(j * 3.1, 7.7);
+  }
+
+  function drawHand(c, tile, left, t, extra) {
+    const portrait = H > W, a = 2 * Math.PI * t / LOOP, ph = left ? 0 : Math.PI;
+    const hw = W * (portrait ? .66 : .53), hh = hw * tile.height / tile.width, cy = H * (portrait ? .66 : .54);
+    const reach = (.035 * Math.sin(a + ph) + .012 * Math.sin(2 * a + 1.3 + ph) + extra) * W;
+    const s = 1 + .07 * Math.sin(a + .9 + ph), rot = (left ? 1 : -1) * .045 * Math.sin(a + 2.1 + ph);
+    const x = left ? reach - W * .045 : W - hw + W * .045 - reach, px = left ? 0 : W;
+    c.save(); c.scale(cols / W, rows / H); c.translate(px, cy); c.rotate(rot); c.scale(s, s); c.translate(-px, -cy);
+    c.drawImage(tile, x, cy - hh / 2, hw, hh); c.restore();
+  }
+
+  function field(c, t, extra) {
+    c.setTransform(1, 0, 0, 1, 0, 0); c.fillStyle = '#fff'; c.fillRect(0, 0, cols, rows);
+    drawHand(c, tiles.L, true, t, extra); drawHand(c, tiles.R, false, t, extra);
+    return c.getImageData(0, 0, cols, rows).data;
+  }
+
+  function render(t) {
+    t = ((t % LOOP) + LOOP) % LOOP;
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0); ctx.clearRect(0, 0, W, H);
+    if (!tiles) return;
+    // Pose A: the hands reach. Pose B: they close the gap, like a machine joining the pool.
+    const dA = field(cA, t, 0), dB = field(cB, t, .05);
+    const mL = mixAt(t, 6.2, 14.6, 1.6), mR = mixAt(t, 2.4, 10.4, 1.6), tick = Math.floor(t * 7);
+    const portrait = H > W, qw = portrait ? .44 : .2, qy = portrait ? .33 : .385;
+    ctx.fillStyle = '#0d0d0d'; ctx.beginPath();
+    for (let j = 0; j < rows; j++) {
+      const shift = hash(j, tick) > .965 ? Math.round((hash(tick, j) - .5) * 8) : 0;
+      const ey = ((j + .5) * rowStep / H - qy) / .085;
+      for (let i = 0; i < cols; i++) {
+        const seed = seeds[j * cols + i], m = i < cols / 2 ? mL : mR, useB = seed < m;
+        const si = Math.min(cols - 1, Math.max(0, i - shift)), lum = (useB ? dB : dA)[(j * cols + si) * 4] / 255;
+        let v = Math.min(1, Math.max(0, (1 - lum - .16) / .42));
+        if (!v) continue;
+        if (m > .001 && m < .999 && Math.abs(seed - m) < .12) {
+          v *= Math.abs(seed - m) / .12; if (hash(i + tick, j) <= .4) v *= .3;
+        }
+        v *= .86 + .14 * Math.sin(t * 3.2 + seed * 40);
+        const cx = Math.abs((i + .5) / cols - .5);
+        v *= smooth(useB ? .01 : .035, useB ? .04 : .11, cx);
+        v *= smooth(.85, 1.25, Math.hypot(cx / qw, ey));
+        let lv = 0; for (let k = LEVELS.length - 1; k > 0; k--) if (v >= LEVELS[k] - .13) { lv = k; break; }
+        if (!lv) continue;
+        const r = R * (lv === 1 ? .38 : LEVELS[lv]), x = (i + .5) * step, y = (j + .5) * rowStep;
+        ctx.moveTo(x + r, y); ctx.arc(x, y, r, 0, 2 * Math.PI);
+      }
+    }
+    ctx.fill();
+  }
+  window.__render = render;
+
+  const img = new Image();
+  img.onload = () => {
+    tiles = {};
+    for (const k in SRC) {
+      const [sx, sy, sw, sh] = SRC[k], c = document.createElement('canvas');
+      c.width = 420; c.height = Math.round(420 * sh / sw);
+      const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(img, sx, sy, sw, sh, 0, 0, c.width, c.height);
+      tiles[k] = c;
+    }
+    if (reduce) render(1);
+  };
+  img.src = 'hands.png';
+  resize(); addEventListener('resize', () => { resize(); if (reduce) render(1); });
+  if (!reduce) { const t0 = performance.now(); const loop = now => { render((now - t0) / 1000); requestAnimationFrame(loop); }; requestAnimationFrame(loop); }
+})();
+</script>
+</body>
+</html>
