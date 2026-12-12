@@ -153,6 +153,39 @@ pub fn lan_ip() -> Option<String> {
     }
 }
 
+/// Every non-loopback IPv4 address of this machine (from `ifconfig` or `ip`; the standard
+/// library cannot list interfaces). Used to check that a local service is not reachable
+/// from the network.
+pub fn local_ips() -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = vec![];
+    for (cmd, args) in [("ifconfig", vec![]), ("ip", vec!["-4", "-o", "addr"])] {
+        let Ok(o) = std::process::Command::new(cmd).args(&args).output() else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&o.stdout);
+        let mut words = text.split_whitespace().peekable();
+        while let Some(w) = words.next() {
+            if w == "inet"
+                && let Some(next) = words.peek()
+                && let Ok(ip) = next
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .parse::<std::net::Ipv4Addr>()
+                && !ip.is_loopback()
+            {
+                out.push(IpAddr::V4(ip));
+            }
+        }
+    }
+    if let Some(ip) = lan_ip().and_then(|s| s.parse().ok()) {
+        out.push(ip);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// 'lan' -> LAN interface address, 'loopback' -> 127.0.0.1, else the literal address.
 pub fn resolve_bind(spec: &str, default: &str) -> String {
     match spec {

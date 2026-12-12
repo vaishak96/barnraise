@@ -368,7 +368,8 @@ impl Pool {
         }
     }
 
-    fn drop_links(&self, name: &str) {
+    /// Forget a member's links (it left, was re-pinned, or the connection must be redone).
+    pub fn drop_links(&self, name: &str) {
         let mut i = lock(&self.inner);
         i.links.remove(name);
         i.tunnels.remove(name);

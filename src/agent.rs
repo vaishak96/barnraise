@@ -417,7 +417,10 @@ impl Agent {
                 .await
                 .map_err(|e| e.to_string())?;
             self.tunnel_up.store(true, Ordering::SeqCst);
-            serve::serve_h2(io, app.clone()).await;
+            tokio::select! {
+                _ = serve::serve_h2(io, app.clone()) => {}
+                _ = self.stop.notified() => {}
+            }
             return Ok(());
         }
         Err(last)

@@ -91,12 +91,14 @@ async fn reachable(addr: SocketAddr, within: Duration) -> bool {
     )
 }
 
-/// Refuse an `rpc-server` that answers on this machine's LAN address.
+/// Refuse an `rpc-server` that answers on any of this machine's network addresses.
 async fn ensure_loopback_only(port: u16) -> Result<(), String> {
-    if let Some(ip) = lan_ip().and_then(|s| s.parse().ok())
-        && reachable(SocketAddr::new(ip, port), Duration::from_millis(400)).await
-    {
-        return Err("rpc-server is reachable from the network; bind it to 127.0.0.1 only".into());
+    for ip in local_ips() {
+        if reachable(SocketAddr::new(ip, port), Duration::from_millis(400)).await {
+            return Err(
+                "rpc-server is reachable from the network; bind it to 127.0.0.1 only".into(),
+            );
+        }
     }
     Ok(())
 }
