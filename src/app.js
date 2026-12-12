@@ -22,7 +22,7 @@ const btn = (label, fn, cls) => h('button', { type: 'button', class: cls || '', 
 const fpFmt = fp => (fp || '').match(/.{1,8}/g)?.join(' ') || '';
 function table(head, rows) {
   const t = h('table'); t.append(h('tr', {}, head.map(x => h('th', {}, x))));
-  rows.forEach(r => t.append(h('tr', {}, r.map(c => h('td', {}, c)))));
+  rows.forEach(r => t.append(h('tr', {}, r.map((c, i) => h('td', { 'data-label': head[i] || '' }, c)))));
   return t;
 }
 // Label / value rows that stack on a phone instead of scrolling sideways.
@@ -239,7 +239,7 @@ function poolView(v) {
 
 function inviteView(v) {
   const own = checkbox('This is my own machine (do not ask for its name)', true);
-  const models = h('input', { type: 'text', placeholder: 'e.g. llama3.2:3b (optional: the model the pool wants)', spellcheck: 'false' });
+  const models = h('input', { type: 'text', placeholder: 'optional: the model name you want them to share', spellcheck: 'false' });
   const out = h('div'), longOut = h('div');
   let timer = null;
   const uses = h('input', { type: 'number', value: '1', min: '1', max: '1000' });
@@ -264,10 +264,10 @@ function inviteView(v) {
         const cd = h('div', { class: 'dim' });
         out.textContent = '';
         out.append(h('div', { class: 'bigcode' }, r.code), cd,
-          btn('Copy code', e => copy(r.code, e.target)), ' ', btn('Copy link', e => copy(r.link, e.target)),
-          h('div', { class: 'dim' }, 'Scan to prefill the code on a phone:'), qrSvg(r.qr),
+          btn('Copy code', e => copy(r.code, e.target)), ' ', btn('Copy link with address', e => copy(r.link, e.target)),
+          h('div', { class: 'dim' }, 'Easiest: send the link. The friend pastes it into the Join code box and the address fills itself. Or they scan this on a phone:'), qrSvg(r.qr),
           h('div', {}, 'Your pool\'s four check words (the new machine shows the same words): ', h('span', { class: 'words' }, r.words)),
-          h('div', { class: 'dim' }, 'Internet pools: the new machine also types this address under "Pool address": ' + r.url));
+          h('div', {}, 'Pool address (typed with the code if they do not use the link): ', h('b', {}, r.url)));
         countdown(cd, Date.now() + r.minutes * 60000);
       }))), out),
     h('details', { class: 'card' }, h('summary', {}, 'Long invite (for pools reached over the internet, or when you cannot type)'),
@@ -313,7 +313,9 @@ function machineView(v) {
   const big = h('div', { class: 'big' }), why = h('div', { class: 'dim' });
   const stats = h('div'), actions = h('div', { class: 'row' }), confirmBox = h('div'), live = h('div');
   const tokNum = h('div', { class: 'bignum' }), reqNum = h('span', { class: 'on' });
-  v.append(big, why, actions, confirmBox, h('h2', {}, 'Today'), tokNum, h('div', {}, 'tokens served today \u00b7 ', reqNum, ' requests'), h('h2', {}, 'Live activity'), live, stats,
+  const joined = h('div', { class: 'note' });
+  if (ui.joinedMsg) joined.append(ui.joinedMsg, ' ', btn('OK', () => { ui.joinedMsg = ''; joined.remove(); }));
+  v.append(joined, big, why, actions, confirmBox, h('h2', {}, 'Today'), tokNum, h('div', {}, 'tokens served today \u00b7 ', reqNum, ' requests'), h('h2', {}, 'Live activity'), live, stats,
     h('div', { class: 'warn' }, 'The pool owner can read every prompt this machine serves and every answer it gives.'));
   return () => {
     const a = S.agent; if (!a) return;
@@ -324,7 +326,7 @@ function machineView(v) {
       btn('Leave pool', () => {
         confirmBox.textContent = '';
         confirmBox.append(h('div', { class: 'err' }, 'Leave the pool? This machine stops serving at once and must use a new invite to join again. '),
-          btn('Yes, leave', () => go(() => call('leave', { confirm: true }))), ' ', btn('Cancel', () => { confirmBox.textContent = ''; }));
+          btn('Yes, leave', () => go(async () => { const n = S.agent && S.agent.pool_name; await call('leave', { confirm: true }); ui.joinedMsg = ''; ui.leftMsg = `You left ${n || 'the pool'}. This machine no longer answers questions.`; })), ' ', btn('Cancel', () => { confirmBox.textContent = ''; }));
       }));
     bump(tokNum, String(a.served_tokens)); bump(reqNum, String(a.served_requests));
     live.textContent = '';
@@ -342,7 +344,7 @@ function machineView(v) {
 }
 
 function joinView(v) {
-  const paste = h('input', { type: 'text', placeholder: 'Join code like ABCD-EFGH-JKMN, or a long invite', spellcheck: 'false', autocomplete: 'off' });
+  const paste = h('input', { type: 'text', placeholder: 'Join code like ABCD-EFGH-JKMN, or a pasted link', spellcheck: 'false', autocomplete: 'off' });
   const addr = h('input', { type: 'text', placeholder: 'https://pool-address:8740', spellcheck: 'false' });
   const addrF = field('Pool address', addr, 'The owner shows it under the code on their Invite tab. Leave it as it is for a pool found on your network.');
   const lanBox = h('div'), checked = h('div'), settings = h('div');
@@ -425,6 +427,7 @@ function joinView(v) {
             schedule: schC.box.checked ? s1.value + '-' + s2.value : '', allow_shard: shC.box.checked,
             shard_mem: shC.box.checked ? +shM.value : 0, connection: conn.value, port: conn.value === 'lan' ? +port.value : 0,
           });
+          ui.joinedMsg = `You are in. This machine now answers questions for ${info.pool_name || 'the pool'}. You can pause or leave at any time on this page.`; ui.leftMsg = '';
           tab = 'machine';
         })))));
     auto().then(() => { warn.textContent = missing() || ''; });
@@ -454,6 +457,7 @@ function joinView(v) {
       btn('Join', () => { addr.value = `https://${p.host}:${p.port}`; paste.focus(); paste.placeholder = 'Type the join code the owner shows you'; ui.lanPick = p; }))));
   }
   v.append(h('h2', {}, 'Join a pool'),
+    ui.leftMsg ? h('div', { class: 'note' }, ui.leftMsg) : h('span'),
     h('div', { class: 'hint' }, 'Ask the pool owner for a join code from their Invite tab, then type it here.'),
     lanBox,
     h('div', { class: 'card' }, field('Join code', paste), addrF,
@@ -502,10 +506,11 @@ function askView(v) {
     send.style.display = 'none'; stop.style.display = '';
     chat.messages.push({ role: 'user', content: text });
     bubble('user', text);
-    const ans = bubble('assistant', ''), out = ans.querySelector('.txt');
+    const ans = bubble('assistant', ''), out = ans.querySelector('.txt'), prog = h('div', { class: 'dim' });
+    ans.append(prog);
     out.textContent = 'Waiting for a machine to answer...';
     let got = '', meta = null, pieces = 0; const began = Date.now();
-    const tick = setInterval(() => { status.textContent = `${pieces ? 'Answering' : 'Working'}... ${Math.round((Date.now() - began) / 1000)} s` + (pieces ? ` \u00b7 about ${pieces} tokens so far` : ''); }, 300);
+    const tick = setInterval(() => { prog.textContent = `${pieces ? 'Answering' : 'Working'}... ${Math.round((Date.now() - began) / 1000)} s` + (pieces ? ` \u00b7 about ${pieces} tokens so far` : ''); }, 300);
     chat.abort = new AbortController();
     try {
       const r = await fetch('/api/ask', { method: 'POST', signal: chat.abort.signal,
@@ -541,7 +546,7 @@ function askView(v) {
       ans.classList.add('failed');
       if (!got) chat.messages.pop();
     }
-    clearInterval(tick); status.textContent = '';
+    clearInterval(tick); prog.remove();
     chat.busy = false; send.style.display = ''; stop.style.display = 'none'; input.focus();
     setTimeout(poll, 400);
   }

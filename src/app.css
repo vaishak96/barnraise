@@ -17,7 +17,7 @@ button{font:inherit;color:#fff;background:#000;border:2px solid #e8e8e8;padding:
 
 button:hover,button:focus-visible{background:#e8e8e8;color:#000;outline:none}
 ::selection{background:#fff;color:#000}
-@media (max-width:700px){table{display:block;overflow-x:auto}th,td{white-space:nowrap}h1{font-size:34px}}
+@media (max-width:700px){h1{font-size:34px}}
 main{max-width:1000px}
 h1:after{display:none}
 .tabs{margin:18px 0 6px;border-bottom:2px solid #444;padding-bottom:6px}
@@ -67,3 +67,10 @@ details>summary{cursor:pointer;padding:.3em 0}
 .scrollbox{max-height:240px;overflow:auto;border:2px solid #707070;padding:4px 10px;margin:8px 0}
 .steps .step{padding:4px 0}.steps .n{display:inline-block;width:1.6em;height:1.6em;line-height:1.5em;text-align:center;border:2px solid #fff;margin-right:6px}
 .steps .done{color:#b0b0b0}.steps .done .n{background:#fff;color:#000}
+@media (max-width:700px){
+table,tbody{display:block}tr:first-child{display:none}
+tr{display:block;border:2px solid #707070;margin:10px 0;padding:6px 10px}
+td{display:grid;grid-template-columns:42% 1fr;gap:8px;padding:3px 0}
+td:before{content:attr(data-label);color:#b0b0b0}
+td[data-label=""]:before{content:none}
+}
