@@ -429,10 +429,15 @@ async fn ask(State(a): S, req: Request) -> Response {
     let up = client
         .post(format!("{}/v1/chat/completions", target.url))
         .bearer_auth(&target.key)
-        .json(
-            &json!({"model": model, "messages": v["messages"], "stream": true,
-                      "stream_options": {"include_usage": true}}),
-        )
+        .json(&{
+            let mut body = json!({"model": model, "messages": v["messages"], "stream": true,
+                                      "stream_options": {"include_usage": true}});
+            // Reasoning models (e.g. qwen3.5) think for thousands of tokens unless told not to.
+            if v["think"] != true {
+                body["reasoning_effort"] = json!("none");
+            }
+            body
+        })
         .send()
         .await;
     let up = match up {

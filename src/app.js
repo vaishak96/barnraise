@@ -455,6 +455,7 @@ function askView(v) {
   const input = h('textarea', { placeholder: 'Type a question and press Send', rows: '3' });
   const send = btn('Send', () => sendIt()), stop = btn('Stop', () => chat.abort && chat.abort.abort());
   const fresh = btn('New conversation', () => { chat.messages = []; box.textContent = ''; });
+  const think = checkbox('Let the model think first (slower, more tokens)', false);
   stop.style.display = 'none';
   let loaded = '';
   async function loadModels() {
@@ -485,7 +486,7 @@ function askView(v) {
     try {
       const r = await fetch('/api/ask', { method: 'POST', signal: chat.abort.signal,
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
-        body: JSON.stringify({ model: model.value, messages: chat.messages }) });
+        body: JSON.stringify({ model: model.value, messages: chat.messages, think: think.box.checked }) });
       if (!r.ok) throw new Error((await r.json()).error || 'request failed');
       const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
       for (;;) {
@@ -519,7 +520,7 @@ function askView(v) {
   }
   input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendIt(); } });
   v.append(h('h2', {}, 'Ask'), total, keyBox,
-    h('div', { class: 'card' }, h('div', { class: 'row' }, h('label', {}, 'Model'), model, fresh), box, input,
+    h('div', { class: 'card' }, h('div', { class: 'row' }, h('label', {}, 'Model'), model, fresh), think.el, box, input,
       h('div', { class: 'row' }, send, stop), noModels, status));
   loadModels();
   return () => {
