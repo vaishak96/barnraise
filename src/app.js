@@ -510,7 +510,7 @@ function askView(v) {
     ans.append(prog);
     out.textContent = 'Waiting for a machine to answer...';
     let got = '', meta = null, pieces = 0; const began = Date.now();
-    const tick = setInterval(() => { prog.textContent = `${pieces ? 'Answering' : 'Working'}... ${Math.round((Date.now() - began) / 1000)} s` + (pieces ? ` \u00b7 about ${pieces} tokens so far` : ''); }, 300);
+    const tick = setInterval(() => { prog.textContent = `${pieces ? 'Answering' : 'Working'}... ${Math.round((Date.now() - began) / 1000)} s` + (pieces ? ` \u00b7 about ${pieces} tokens so far` : (Date.now() - began > 8000 ? ' \u00b7 the first answer can take a minute while the model loads on the other machine' : '')); }, 300);
     chat.abort = new AbortController();
     try {
       const r = await fetch('/api/ask', { method: 'POST', signal: chat.abort.signal,
