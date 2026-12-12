@@ -15,6 +15,7 @@ pub mod db;
 pub mod discover;
 pub mod guard;
 pub mod idle;
+pub mod joincode;
 pub mod link;
 pub mod pool;
 pub mod queue;

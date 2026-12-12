@@ -313,6 +313,39 @@ pub fn server_config(
 }
 
 /// A `reqwest` client that talks to one pinned HTTPS server (the pool's API port).
+/// The fingerprint of the certificate a server presents, whatever it is. Only for the first
+/// contact of a short-code join, where the code (not the certificate) is what is trusted.
+pub async fn peer_fingerprint(host: &str, port: u16) -> Result<String, String> {
+    init();
+    let seen = Arc::new(std::sync::Mutex::new(String::new()));
+    let s2 = seen.clone();
+    let allow: Allow = Arc::new(move |fp| {
+        *s2.lock().unwrap_or_else(|e| e.into_inner()) = fp.to_string();
+        true
+    });
+    let cfg = client_config(allow, None, &[b"http/1.1"])?;
+    let tcp = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    .map_err(|_| "timed out".to_string())?
+    .map_err(|e| e.to_string())?;
+    let name =
+        rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp),
+    )
+    .await
+    .map_err(|_| "timed out".to_string())?
+    .map_err(|e| e.to_string())?;
+    let fp = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    valid_fp(&fp)
+        .then_some(fp)
+        .ok_or_else(|| "no certificate".into())
+}
+
 pub fn pinned_reqwest(pool_fp: &str, connect: f64, read: f64) -> Result<reqwest::Client, String> {
     init();
     let cfg = client_config(allow_one(pool_fp), None, &[b"http/1.1"])?;

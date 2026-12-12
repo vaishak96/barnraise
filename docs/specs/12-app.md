@@ -35,3 +35,25 @@ The dashboard of the CLI is the Pool tab here.
   to that pool's owner. Tokens served count only when the backend reports usage.
 - A job queued while every member is busy counts against the key's `max_concurrent`. See spec 10.
 - The app serves over plain HTTP to the same machine only; do not put it behind a tunnel or proxy.
+
+## Short join codes
+
+The Invite tab makes a code like `ABCD-EFGH-JKMN`: 12 symbols from a 32-symbol alphabet (no 0, O, 1, I, L), so 60 bits. It is valid for 15 minutes, works once, and lives in the pool's memory only.
+
+Protocol (`src/joincode.rs`):
+
+1. The new machine connects to the pool and records the certificate fingerprint `fp` it presents (trust on first use, for this one exchange only).
+2. It sends `mac = HMAC-SHA256(code, "barnraise-join-v1|req|" + nonce + "|" + fp)`. The code itself never travels.
+3. The pool computes the same MAC with its own fingerprint for every open code. A match removes the code and returns the long invite plus `tag = HMAC(code, "…|resp|" + nonce + "|" + nonce_pool + "|" + fp + "|" + invite)`.
+4. The machine verifies the tag and that the invite's `fp` equals the one it connected to. From then on it pins that fingerprint like any invite.
+5. The machine shows four words derived from the fingerprint. The owner's Invite tab shows the same four words; matching them is the human check. The full hex is under "Details".
+
+Why 60 bits is enough:
+
+- A man in the middle presents its own certificate, so the MAC it receives is bound to the wrong `fp` and the real pool rejects any relay. It cannot forge the response tag without the code.
+- Online guessing: the pool allows 30 wrong proofs in total, then burns every open code. Each address is also rate limited by the guard. Success chance for an attacker is at most 30 / 2^60, about 2.6e-17 per code.
+- Offline guessing: a captured request MAC lets an attacker test codes locally. At 1e11 HMACs per second the 2^60 space takes about 133 days to exhaust (half that on average), against a code that is dead after 15 minutes and one use. The attacker would also need to be on the path, because the MAC only appears on the TLS connection.
+- Therefore short codes are acceptable for internet pools as well. The new machine still needs the pool address (typed under the code, or from a `barnraise://join?code=…&addr=…` link or QR). On a LAN, pools found by mDNS fill the address in. The long invite stays available under a collapsed section.
+- The fetched invite stays inside the app process; the page only sees the pool name, the four words and the fingerprint.
+
+Tests: `tests/app.rs` (success, reuse, expiry, brute-force lockout, CSRF and Origin on the new actions) and the unit tests in `src/joincode.rs`.

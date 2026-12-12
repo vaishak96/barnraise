@@ -428,7 +428,13 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Make a single-use-or-limited invite code for `urls` (https unless loopback).
-pub fn make_invite(own: bool, uses: i64, hours: f64, urls: &[String]) -> Result<String, String> {
+pub fn make_invite(
+    own: bool,
+    uses: i64,
+    hours: f64,
+    urls: &[String],
+    want: &[String],
+) -> Result<String, String> {
     let cfg: Value = read_json_file(&home().join("pool.json"))
         .ok_or("no pool here: run `barnraise init` first")?;
     let db = open_pool_db()?;
@@ -452,12 +458,13 @@ pub fn make_invite(own: bool, uses: i64, hours: f64, urls: &[String]) -> Result<
         urls: vec![url],
         fp,
     });
-    Ok(encode_invite_with(
+    Ok(encode_invite_full(
         urls,
         &secret,
         cfg["name"].as_str().unwrap_or(""),
         &id.fp,
         backup.as_ref(),
+        want,
     ))
 }
 
@@ -475,7 +482,7 @@ fn cmd_invite(own: bool, uses: i64, hours: f64, url: Vec<String>, discover: bool
     }
     println!(
         "{}",
-        make_invite(own, uses, hours, &urls).unwrap_or_else(|e| die(e))
+        make_invite(own, uses, hours, &urls, &[]).unwrap_or_else(|e| die(e))
     );
 }
 

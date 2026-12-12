@@ -25,6 +25,10 @@ impl Drop for AppProc {
 
 impl AppProc {
     async fn start(port: u16) -> AppProc {
+        Self::start_with(port, &[]).await
+    }
+
+    async fn start_with(port: u16, env: &[(&str, &str)]) -> AppProc {
         let home = tempfile::tempdir().unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_barnraise"))
             .args([
@@ -35,6 +39,7 @@ impl AppProc {
                 "--port",
             ])
             .arg(port.to_string())
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -1090,4 +1095,148 @@ async fn activity_feed_counts_and_is_capped_without_any_text() {
         50
     );
     drop(fb);
+}
+
+/// Owner makes a short code; the member fetches the invite with it and joins.
+async fn code_pair(ttl: Option<&str>) -> (AppProc, AppProc, FakeBackend, String, String) {
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let env: Vec<(&str, &str)> = ttl
+        .map(|t| ("BARNRAISE_JOIN_TTL_SECS", t))
+        .into_iter()
+        .collect();
+    let a = AppProc::start_with(free_port(), &env).await;
+    let b = AppProc::start(free_port()).await;
+    let pp = free_port();
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": pp}),
+    )
+    .await;
+    let r = a
+        .ok("join-code-create", json!({"own": true, "want": ["m1"]}))
+        .await;
+    let code = r["code"].as_str().unwrap().to_string();
+    (a, b, fb, code, format!("https://127.0.0.1:{pp}"))
+}
+
+#[tokio::test]
+async fn short_code_joins_once_and_the_invite_secret_stays_server_side() {
+    let _g = serial();
+    let (a, b, fb, code, url) = code_pair(None).await;
+    assert_eq!(code.len(), 14);
+    let seen = b
+        .ok(
+            "join-lookup",
+            json!({"code": code.to_lowercase(), "url": url}),
+        )
+        .await;
+    assert_eq!(seen["pool_name"], "barn");
+    assert_eq!(seen["want"], json!(["m1"]));
+    assert_eq!(seen["words"].as_str().unwrap().split(' ').count(), 4);
+    assert!(
+        !seen.to_string().contains("br1_"),
+        "no invite secret in the page"
+    );
+    // the same code a second time: used up
+    assert_eq!(
+        b.act("join-lookup", json!({"code": code, "url": url}))
+            .await
+            .0,
+        400
+    );
+    // join with no invite text uses the stored one
+    b.ok(
+        "join",
+        json!({"invite": "", "name": "laptop-b", "backend": fb.url(), "models": ["m1"]}),
+    )
+    .await;
+    until(20, "member serving", async || {
+        b.state().await["agent"]["status"] == "SERVING"
+    })
+    .await;
+    until(20, "pool sees member", async || {
+        a.state().await["pool"]["members"][0]["accepting"] == true
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn short_code_expires() {
+    let _g = serial();
+    let (_a, b, _fb, code, url) = code_pair(Some("1")).await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(
+        b.act("join-lookup", json!({"code": code, "url": url}))
+            .await
+            .0,
+        400
+    );
+}
+
+#[tokio::test]
+async fn wrong_codes_lock_the_pool_out_and_burn_the_real_code() {
+    let _g = serial();
+    let (_a, b, _fb, code, url) = code_pair(None).await;
+    assert_eq!(
+        b.act("join-lookup", json!({"code": "AAAA-AAAA-AAAA", "url": url}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        b.act("join-lookup", json!({"code": "short", "url": url}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        b.act("join-lookup", json!({"code": code, "url": "http://x"}))
+            .await
+            .0,
+        400
+    );
+    // keep guessing: the pool's guard or the global limit shuts the door
+    for i in 0..40 {
+        let g = format!("AAAA-AAAA-{i:04}")
+            .replace('0', "B")
+            .replace('1', "C");
+        let _ = b.act("join-lookup", json!({"code": g, "url": url})).await;
+    }
+    let (s, _) = b
+        .act("join-lookup", json!({"code": code, "url": url}))
+        .await;
+    assert_eq!(
+        s, 400,
+        "the real code no longer opens the door after a brute-force run"
+    );
+}
+
+#[tokio::test]
+async fn new_endpoints_keep_csrf_and_origin_rules() {
+    let _g = serial();
+    let a = AppProc::start(free_port()).await;
+    for act in ["join-code-create", "join-lookup"] {
+        let r =
+            a.c.post(a.url(&format!("/api/do/{act}")))
+                .header("origin", format!("http://127.0.0.1:{}", a.port))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(r.status(), 403, "{act}: no csrf token");
+        let r =
+            a.c.post(a.url(&format!("/api/do/{act}")))
+                .header("origin", "http://evil.example")
+                .header("x-csrf-token", &a.csrf)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(r.status(), 403, "{act}: foreign origin");
+    }
+    assert_eq!(
+        a.act("join-code-create", json!({})).await.0,
+        400,
+        "needs a pool"
+    );
 }

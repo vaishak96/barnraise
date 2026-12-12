@@ -127,6 +127,7 @@ pub struct Pool {
     pub admin_token: Mutex<String>,
     activity: Mutex<VecDeque<Activity>>,
     activity_seq: AtomicU64,
+    join_codes: Mutex<crate::joincode::Codes>,
     start: Instant,
     poll_every: f64,
     pub(crate) read_timeout: Duration,
@@ -354,6 +355,7 @@ impl Pool {
             admin_token: Mutex::new(String::new()),
             activity: Mutex::new(VecDeque::new()),
             activity_seq: AtomicU64::new(0),
+            join_codes: Mutex::new(Default::default()),
             start: Instant::now(),
             poll_every,
             read_timeout: Duration::from_secs_f64(read_timeout),
@@ -627,6 +629,15 @@ impl Pool {
             out.insert(alias);
         }
         out.into_iter().collect()
+    }
+
+    /// A short join code for `invite` (12 characters, 15 minutes, one use).
+    pub fn issue_join_code(&self, invite: String) -> String {
+        lock(&self.join_codes).issue(invite)
+    }
+
+    pub fn open_join_codes(&self) -> usize {
+        lock(&self.join_codes).open_count()
     }
 
     pub(crate) fn push_activity(&self, mut a: Activity) {
@@ -1006,6 +1017,7 @@ pub fn router(pool: Arc<Pool>) -> Router {
         .route("/pool/leave", post(leave))
         .route("/pool/replicate", get(replicate))
         .route("/pool/overview", get(overview))
+        .route("/pool/join-code", post(join_code))
         .route(CHAT, post(chat))
         .fallback(|| async { ApiError::new(404, "not found") })
         .layer(axum::middleware::from_fn_with_state(pool.clone(), guard_mw))
@@ -1134,6 +1146,28 @@ async fn replicate(
         200,
         &serde_json::to_value(rep).unwrap_or_default(),
     ))
+}
+
+/// Short-code join: the member proves it knows an open code (bound to this pool's certificate)
+/// and gets the long invite back with a tag only the code's holder can make.
+async fn join_code(State(p): S, req: Request) -> ApiResult {
+    let (parts, body) = req.into_parts();
+    let d = read_json(&parts.headers, body, 1024).await?;
+    let (nonce, mac) = (
+        d["nonce"].as_str().unwrap_or(""),
+        d["mac"].as_str().unwrap_or(""),
+    );
+    if nonce.len() > 100 || mac.len() != 64 {
+        return Err(ApiError::new(400, "bad request"));
+    }
+    let r = lock(&p.join_codes).redeem(nonce, mac, &p.identity.fp);
+    match r {
+        Some(r) => Ok(json_response(
+            200,
+            &json!({"nonce": r.nonce, "invite": r.invite, "tag": r.tag}),
+        )),
+        None => Err(ApiError::new(403, "registration refused")),
+    }
 }
 
 /// A member's read-only view of the pool. Needs the member's pinned certificate *and* its token.

@@ -64,6 +64,57 @@ pub fn sha_bytes(data: &[u8]) -> String {
         .collect()
 }
 
+/// HMAC-SHA256 (RFC 2104), hex.
+pub fn hmac_hex(key: &[u8], msg: &[u8]) -> String {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let pad = |x: u8| k.iter().map(|b| b ^ x).collect::<Vec<u8>>();
+    let mut inner = Sha256::new();
+    inner.update(pad(0x36));
+    inner.update(msg);
+    let mut outer = Sha256::new();
+    outer.update(pad(0x5c));
+    outer.update(inner.finalize());
+    outer
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Four pronounceable words from the first 48 bits of a certificate fingerprint, for people to
+/// compare out loud. Each word is consonant-vowel-consonant-vowel (12 bits). The full
+/// fingerprint stays the thing that is actually checked.
+pub fn fp_words(fp: &str) -> String {
+    const C: &[u8; 16] = b"bdfghklmnprstvzj";
+    const V: &[u8; 4] = b"aeio";
+    let digits = fp.chars().take(12).collect::<Vec<_>>();
+    if digits.len() < 12 || !digits.iter().all(char::is_ascii_hexdigit) {
+        return String::new();
+    }
+    digits
+        .chunks(3)
+        .map(|g| {
+            let n = g.iter().fold(0usize, |a, c| {
+                (a << 4) | c.to_digit(16).unwrap_or(0) as usize
+            });
+            [
+                C[n >> 8 & 15] as char,
+                V[n >> 6 & 3] as char,
+                C[n >> 2 & 15] as char,
+                V[n & 3] as char,
+            ]
+            .iter()
+            .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn sha(text: &str) -> String {
     sha_bytes(text.as_bytes())
 }
@@ -107,6 +158,8 @@ pub struct Invite {
     pub fp: String,
     /// A warm standby pool: its addresses and certificate fingerprint.
     pub backup: Option<Backup>,
+    /// Models the pool owner would like this machine to share (a hint, never a rule).
+    pub want: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -126,7 +179,21 @@ pub fn encode_invite_with(
     fp: &str,
     backup: Option<&Backup>,
 ) -> String {
+    encode_invite_full(urls, secret, pool_name, fp, backup, &[])
+}
+
+pub fn encode_invite_full(
+    urls: &[String],
+    secret: &str,
+    pool_name: &str,
+    fp: &str,
+    backup: Option<&Backup>,
+    want: &[String],
+) -> String {
     let mut v = serde_json::json!({"u": urls, "s": secret, "n": pool_name, "f": fp});
+    if !want.is_empty() {
+        v["m"] = serde_json::json!(want);
+    }
     if let Some(b) = backup {
         v["b"] = serde_json::json!({"u": b.urls, "f": b.fp});
     }
@@ -166,12 +233,22 @@ pub fn decode_invite(code: &str) -> Result<Invite, String> {
             fp: b["f"].as_str()?.to_string(),
         })
     });
+    let want = v["m"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.as_str().filter(|m| m.len() <= 200).map(String::from))
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(Invite {
         urls,
         secret,
         name,
         fp,
         backup,
+        want,
     })
 }
 
@@ -406,6 +483,7 @@ mod tests {
                 name: "home".into(),
                 fp: "a".repeat(64),
                 backup: None,
+                want: vec![],
             }
         );
         let b = Backup {

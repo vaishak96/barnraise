@@ -16,7 +16,7 @@ use crate::guard::Limits;
 use crate::pool::{self, Pool};
 use crate::tls::{self, Identity};
 use crate::util::*;
-use crate::{idle, serve};
+use crate::{idle, joincode, serve};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
@@ -58,6 +58,8 @@ struct Rt {
     agent_error: String,
     /// A member's key for Ask, pasted once, kept in memory only.
     member_key: Option<String>,
+    /// The long invite fetched with a short code, kept here so its secret never reaches the page.
+    pending: Option<String>,
 }
 
 #[derive(Default)]
@@ -639,6 +641,7 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
                 uses,
                 minutes as f64 / 60.0,
                 std::slice::from_ref(&p.base_url),
+                &names(v, "want"),
             )?;
             Ok(
                 json!({"code": code, "link": format!("barnraise://join?invite={code}"),
@@ -667,15 +670,32 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
         }
         "key-revoke" => Ok(json!({"ok": need_pool(rt)?.pool.db.revoke_key(text(v, "name"))})),
         "member-remove" => Ok(json!({"ok": need_pool(rt)?.pool.db.remove_member(text(v, "name"))})),
+        "join-code-create" => {
+            let p = need_pool(rt)?;
+            let invite = cli::make_invite(
+                flag(v, "own"),
+                1,
+                joincode::lifetime().as_secs_f64() / 3600.0,
+                std::slice::from_ref(&p.base_url),
+                &names(v, "want"),
+            )?;
+            let code = p.pool.issue_join_code(invite);
+            Ok(json!({"code": code, "url": p.base_url,
+                      "link": format!("barnraise://join?code={code}&addr={}", p.base_url),
+                      "qr": qr(&format!("barnraise://join?code={code}&addr={}", p.base_url))?,
+                      "minutes": joincode::lifetime().as_secs().div_ceil(60),
+                      "words": fp_words(&p.pool.identity.fp), "own": flag(v, "own")}))
+        }
+        "join-lookup" => {
+            let invite = joincode::fetch(text(v, "url"), text(v, "code")).await?;
+            let r = inspect(&invite)?;
+            rt.pending = Some(invite);
+            Ok(r)
+        }
         "join-inspect" => {
-            let inv = decode_invite(invite_code(text(v, "invite")))?;
-            if !tls::valid_fp(&inv.fp) {
-                return Err("this invite has no certificate fingerprint: ask for a new one".into());
-            }
-            Ok(
-                json!({"pool_name": inv.name, "fingerprint": inv.fp, "urls": inv.urls,
-                      "has_backup": inv.backup.is_some()}),
-            )
+            let r = inspect(invite_code(text(v, "invite")))?;
+            rt.pending = None;
+            Ok(r)
         }
         "ask-key" => {
             let k = text(v, "key");
@@ -717,6 +737,28 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
 }
 
 /// Accept a bare invite code or a `barnraise://join?invite=...` link.
+fn names(v: &Value, k: &str) -> Vec<String> {
+    v[k].as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.as_str().filter(|m| m.len() < 100).map(String::from))
+                .take(20)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn inspect(invite: &str) -> Result<Value, String> {
+    let inv = decode_invite(invite)?;
+    if !tls::valid_fp(&inv.fp) {
+        return Err("this invite has no certificate fingerprint: ask for a new one".into());
+    }
+    Ok(
+        json!({"pool_name": inv.name, "fingerprint": inv.fp, "words": fp_words(&inv.fp),
+              "urls": inv.urls, "want": inv.want, "has_backup": inv.backup.is_some()}),
+    )
+}
+
 fn invite_code(s: &str) -> &str {
     s.find("br1_").map_or(s, |i| {
         let rest = &s[i..];
@@ -858,7 +900,10 @@ async fn join(rt: &mut Rt, v: &Value) -> Result<Value, String> {
         m => Some(m as u64),
     };
     let args = JoinArgs {
-        code: invite_code(text(v, "invite")).to_string(),
+        code: match rt.pending.take() {
+            Some(p) if text(v, "invite").is_empty() => p,
+            _ => invite_code(text(v, "invite")).to_string(),
+        },
         name: Some(text(v, "name").to_string()).filter(|n| !n.is_empty()),
         models: Some(models.join(",")),
         all_models: all,

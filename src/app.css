@@ -50,3 +50,8 @@ svg.qr{background:#fff;width:210px;height:210px;display:block;margin:8px 0;shape
 .flash{animation:fl 1.4s ease-out}
 .stats b{color:#fff}
 @media (prefers-reduced-motion:reduce){.flash{animation:none;outline:2px solid #fff}}
+.words{font-size:1.6em;letter-spacing:.08em;padding:.3em 0}
+.bigcode{font-size:2.4em;letter-spacing:.12em;padding:.3em 0;word-break:break-all}
+.warn{color:#ffd24a}
+details>summary{cursor:pointer;padding:.3em 0}
+.lanpool{display:flex;gap:.6em;align-items:center;flex-wrap:wrap}

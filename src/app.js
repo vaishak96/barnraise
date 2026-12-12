@@ -208,22 +208,47 @@ function poolView(v) {
 
 
 function inviteView(v) {
-  const own = checkbox('This is my own machine (do not ask for a name)', true);
+  const own = checkbox('This is my own machine (do not ask for its name)', true);
+  const models = h('input', { type: 'text', placeholder: 'e.g. llama3.2:3b (optional: the model the pool wants)', spellcheck: 'false' });
+  const out = h('div'), longOut = h('div');
+  let timer = null;
   const uses = h('input', { type: 'number', value: '1', min: '1', max: '1000' });
   const mins = h('select', {}, [['15', '15 minutes'], ['60', '1 hour'], ['1440', '1 day'], ['10080', '7 days']]
     .map(([a, b]) => h('option', Object.assign({ value: a }, a === '60' ? { selected: 'selected' } : {}), b)));
-  const inviteOut = h('div');
+  const want = () => models.value.split(',').map(x => x.trim()).filter(Boolean);
+  function countdown(el, until) {
+    clearInterval(timer);
+    const tick = () => {
+      const left = Math.max(0, Math.round((until - Date.now()) / 1000));
+      el.textContent = left ? `Works for ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} more, one time only.` : 'This code has expired. Make a new one.';
+      if (!left) clearInterval(timer);
+    };
+    tick(); timer = setInterval(tick, 1000);
+  }
   v.append(h('h2', {}, 'Invite a machine'),
+    h('div', { class: 'hint' }, 'Make a code, give it to the person. They type it on their Join tab.'),
     h('div', { class: 'card' },
-      own.el, h('div', { class: 'grid2' }, field('Uses', uses), field('Expires after', mins)),
-      h('div', { class: 'row' }, btn('Create invite', () => go(async () => {
-        const r = await call('invite', { own: own.box.checked, uses: +uses.value, minutes: +mins.value });
-        inviteOut.textContent = '';
-        inviteOut.append(h('div', { class: 'ok' }, `Invite for ${r.url}: ${r.uses} use(s), expires in ${r.minutes} minutes. Shown once; send it only to the person who should join.`),
-          h('div', { class: 'code' }, r.code), btn('Copy code', e => copy(r.code, e.target)), ' ',
-          btn('Copy link', e => copy(r.link, e.target)), qrSvg(r.qr),
-          h('div', { class: 'hint' }, 'Check the fingerprint with the new member by another channel: ' + fpFmt(S.pool.fingerprint)));
-      }))), inviteOut));
+      own.el, field('Model you want them to share (optional)', models),
+      h('div', { class: 'row' }, btn('Make a join code', () => go(async () => {
+        const r = await call('join-code-create', { own: own.box.checked, want: want() });
+        const cd = h('div', { class: 'dim' });
+        out.textContent = '';
+        out.append(h('div', { class: 'bigcode' }, r.code), cd,
+          btn('Copy code', e => copy(r.code, e.target)), ' ', btn('Copy link', e => copy(r.link, e.target)),
+          h('div', { class: 'dim' }, 'Scan to prefill the code on a phone:'), qrSvg(r.qr),
+          h('div', {}, 'Your pool\'s four check words (the new machine shows the same words): ', h('span', { class: 'words' }, r.words)),
+          h('div', { class: 'dim' }, 'Internet pools: the new machine also types this address under "Pool address": ' + r.url));
+        countdown(cd, Date.now() + r.minutes * 60000);
+      }))), out),
+    h('details', { class: 'card' }, h('summary', {}, 'Long invite (for pools reached over the internet, or when you cannot type)'),
+      h('div', { class: 'grid2' }, field('Uses', uses), field('Expires after', mins)),
+      h('div', { class: 'row' }, btn('Create long invite', () => go(async () => {
+        const r = await call('invite', { own: own.box.checked, uses: +uses.value, minutes: +mins.value, want: want() });
+        longOut.textContent = '';
+        longOut.append(h('div', { class: 'ok' }, `${r.uses} use(s), expires in ${r.minutes} minutes. Shown once; send it only to the person who should join.`),
+          h('div', { class: 'code' }, r.code), btn('Copy invite', e => copy(r.code, e.target)), ' ', btn('Copy link', e => copy(r.link, e.target)), qrSvg(r.qr),
+          h('div', { class: 'hint' }, 'Fingerprint to check by another channel: ' + fpFmt(S.pool.fingerprint)));
+      }))), longOut));
   return null;
 }
 
@@ -283,10 +308,11 @@ function machineView(v) {
 }
 
 function joinView(v) {
-  const invite = h('textarea', { placeholder: 'Paste the invite code (br1_...) or barnraise://join link', spellcheck: 'false' });
-  const checked = h('div'), settings = h('div');
-  let info = null, backends = [], sel = null;
-  const trust = checkbox('The fingerprint matches what the pool owner told me, and I trust this pool', false);
+  const paste = h('input', { type: 'text', placeholder: 'Join code like ABCD-EFGH-JKMN, or a long invite', spellcheck: 'false', autocomplete: 'off' });
+  const addr = h('input', { type: 'text', placeholder: 'https://pool-address:8740', spellcheck: 'false' });
+  const addrF = field('Pool address (only needed when you type a code and the pool is not on your network)', addr);
+  const lanBox = h('div'), checked = h('div'), settings = h('div');
+  let info = null, backends = [], sel = null, want = [], fresh = true;
   const name = h('input', { type: 'text', value: S.hostname, maxlength: '40' });
   const burl = h('input', { type: 'text', value: 'http://127.0.0.1:11434' });
   const modelBox = h('div'), allM = checkbox('Share every installed model', false);
@@ -298,69 +324,108 @@ function joinView(v) {
   const shC = checkbox('Allow sharding (this machine may hold part of a large model)', false);
   const shM = h('input', { type: 'number', value: '0', min: '0' });
   const conn = h('select', {}, h('option', { value: 'tunnel' }, 'Dial out to the pool (no port opened here, recommended)'),
-    h('option', { value: 'lan' }, 'Listen on my LAN (the pool connects to me)'));
+    h('option', { value: 'lan' }, 'Listen on my network (the pool connects to me)'));
   const port = h('input', { type: 'number', value: '8742', min: '1', max: '65535' });
   const portF = field('Port to listen on', port);
   conn.addEventListener('change', () => { portF.style.display = conn.value === 'lan' ? '' : 'none'; });
   portF.style.display = 'none';
+  let touched = false;
+  burl.addEventListener('input', () => { touched = true; });
 
+  function preselect() {
+    modelBox.querySelectorAll('input[data-model]').forEach(i => {
+      if (want.length && want.includes(i.dataset.model)) i.checked = true;
+    });
+    if (!want.length && sel && sel.models.length) { const f = modelBox.querySelector('input[data-model]'); if (f && !modelBox.querySelector('input:checked')) f.checked = true; }
+  }
   async function scan() {
     try { backends = await get('/api/backends?url=' + encodeURIComponent(burl.value)); } catch (e) { backends = []; showError(e.message); }
     sel = backends[0] || null;
     modelBox.textContent = '';
-    if (!sel) { modelBox.append(h('div', { class: 'dim' }, 'No Ollama or llama.cpp answered at that address. Start it, then press Detect.')); return; }
-    sel.models.forEach(m => {
-      const c = checkbox(m, false); c.box.dataset.model = m; modelBox.append(c.el);
-    });
-    if (!sel.models.length) modelBox.append(h('div', { class: 'dim' }, 'The backend has no models installed.'));
+    if (!sel) { modelBox.append(h('div', { class: 'dim' }, 'No model program (Ollama or llama.cpp) answered at that address. Start it, then press Detect.')); return; }
+    sel.models.forEach(m => { const c = checkbox(m, false); c.box.dataset.model = m; modelBox.append(c.el); });
+    if (!sel.models.length) modelBox.append(h('div', { class: 'dim' }, 'The model program has no models installed.'));
+    preselect();
   }
-  let touched = false;
-  burl.addEventListener('input', () => { touched = true; });
   async function auto() {
-    try {
-      const all = await get('/api/backends');
-      if (all[0] && !touched) burl.value = all[0].url;
-    } catch (e) { /* none found */ }
+    try { const all = await get('/api/backends'); if (all[0] && !touched) burl.value = all[0].url; } catch (e) { /* none found */ }
     await scan();
   }
+  function missing() {
+    if (!want.length || !sel) return null;
+    const have = new Set(sel.models);
+    const gone = want.filter(m => !have.has(m));
+    return gone.length ? 'The pool asks for ' + gone.join(', ') + ', which this machine does not have. Install it in Ollama, press Detect, or pick another model.' : null;
+  }
   function drawChecked() {
-    checked.textContent = '';
+    checked.textContent = ''; settings.textContent = '';
     if (!info) return;
+    want = info.want || [];
+    const hex = h('details', {}, h('summary', {}, 'Details'), h('div', { class: 'dim' }, 'Full certificate fingerprint. This machine will talk only to a pool with this certificate:'), h('div', { class: 'fp' }, fpFmt(info.fingerprint)),
+      h('div', { class: 'dim' }, 'Address: ' + info.urls.join(', ')));
+    const trust = checkbox('These words match what the pool owner sees on their Invite tab', false);
+    ui.trust = trust;
     checked.append(h('div', { class: 'card' },
       h('div', {}, 'Pool: ', h('span', { class: 'on' }, info.pool_name || '(unnamed)')),
-      h('div', {}, 'Address: ', info.urls.join(', ')),
-      h('div', {}, 'Certificate fingerprint (this machine will talk only to a pool with this certificate):'),
-      h('div', { class: 'fp' }, fpFmt(info.fingerprint)), trust.el));
-    settings.textContent = '';
-    settings.append(h('h2', {}, 'What to share'),
-      h('div', { class: 'card' }, field('Name of this machine', name),
-        field('Local model server', burl), btn('Detect', () => go(scan)),
-        h('label', {}, 'Models'), modelBox, allM.el,
-        field('Most requests at once', conc),
-        idleC.el, field('Idle minutes before serving', idleM),
-        schC.el, h('div', { class: 'grid2' }, field('From (HH:MM)', s1), field('Until (HH:MM)', s2)),
-        shC.el, field('Memory cap for a shard (MB, 0 = no cap)', shM),
-        field('How this machine connects', conn), portF,
+      h('div', {}, 'Check these four words with the pool owner (say them out loud or message them):'),
+      h('div', { class: 'words' }, info.words), hex, trust.el));
+    const warn = h('div', { class: 'warn' });
+    const more = h('details', {}, h('summary', {}, 'More options'),
+      field('Name of this machine', name), field('Model program on this machine', burl), btn('Detect', () => go(async () => { touched = true; await scan(); warn.textContent = missing() || ''; })),
+      allM.el, field('Most requests at once', conc),
+      idleC.el, field('Idle minutes before serving', idleM),
+      schC.el, h('div', { class: 'grid2' }, field('From (HH:MM)', s1), field('Until (HH:MM)', s2)),
+      shC.el, field('Memory cap for a shard (MB, 0 = no cap)', shM),
+      field('How this machine connects', conn), portF);
+    settings.append(h('h2', {}, 'Share this machine'),
+      h('div', { class: 'card' },
+        h('div', {}, want.length ? 'The pool asks for: ' + want.join(', ') : 'Choose which models to share:'),
+        modelBox, warn, more,
         h('div', { class: 'row' }, btn('Join pool', () => go(async () => {
-          if (!trust.box.checked) throw new Error('Confirm the pool fingerprint first.');
+          if (!trust.box.checked) throw new Error('Tick the box once the four words match.');
           const models = [...modelBox.querySelectorAll('input[data-model]')].filter(i => i.checked).map(i => i.dataset.model);
           await call('join', {
-            invite: invite.value, name: name.value, backend: burl.value, models, all_models: allM.box.checked,
+            invite: info.from_code ? '' : paste.value, name: name.value, backend: burl.value, models, all_models: allM.box.checked,
             max_concurrent: +conc.value, idle_minutes: idleC.box.checked ? +idleM.value : 0,
             schedule: schC.box.checked ? s1.value + '-' + s2.value : '', allow_shard: shC.box.checked,
             shard_mem: shC.box.checked ? +shM.value : 0, connection: conn.value, port: conn.value === 'lan' ? +port.value : 0,
           });
           tab = 'machine';
         })))));
-    auto();
+    auto().then(() => { warn.textContent = missing() || ''; });
+  }
+  async function check(text, url) {
+    text = text.trim();
+    if (!text) throw new Error('Paste or type the join code first.');
+    const link = text.match(/^barnraise:\/\/join\?(.*)$/);
+    let code = text, a = url || addr.value.trim();
+    if (link) {
+      const q = new URLSearchParams(link[1]);
+      if (q.get('invite')) code = q.get('invite'); else { code = q.get('code') || ''; a = q.get('addr') || a; }
+    }
+    if (/br1_/.test(code)) { info = await call('join-inspect', { invite: code }); info.from_code = false; paste.value = code; }
+    else {
+      if (!a) { addrF.style.display = ''; throw new Error('Type the pool address too (it is under More options on the Invite tab of the pool owner), or pick a pool found on your network.'); }
+      info = await call('join-lookup', { code, url: a }); info.from_code = true;
+    }
+    drawChecked();
+  }
+  function drawLan() {
+    const pools = (S.lan && S.lan.pools) || [];
+    lanBox.textContent = '';
+    if (!pools.length) { lanBox.append(h('div', { class: 'dim' }, 'No pools found on your network yet. If the owner is on the same Wi-Fi, they appear here within a minute. Otherwise type the code below.')); return; }
+    lanBox.append(h('div', { class: 'dim' }, 'Pools on your network:'));
+    pools.forEach(p => lanBox.append(h('div', { class: 'card lanpool' }, h('span', { class: 'on' }, p.name), ' on ', h('span', { class: 'host' }, p.host), ' ',
+      btn('Join', () => { addr.value = `https://${p.host}:${p.port}`; paste.focus(); paste.placeholder = 'Type the join code the owner shows you'; ui.lanPick = p; }))));
   }
   v.append(h('h2', {}, 'Join a pool'),
-    h('div', { class: 'card' }, field('Invite', invite),
-      h('div', { class: 'row' }, btn('Check invite', () => go(async () => {
-        info = await call('join-inspect', { invite: invite.value }); drawChecked();
-      })))),
+    h('div', { class: 'hint' }, 'Ask the pool owner for a join code from their Invite tab, then type it here.'),
+    lanBox,
+    h('div', { class: 'card' }, field('Join code', paste), addrF,
+      h('div', { class: 'row' }, btn('Continue', () => go(() => check(paste.value))))),
     checked, settings);
-  return null;
+  addrF.style.display = 'none';
+  return () => { if (fresh || (S.lan && JSON.stringify(S.lan.pools) !== ui.lanSeen)) { fresh = false; ui.lanSeen = JSON.stringify(S.lan && S.lan.pools); drawLan(); } };
 }
 
 // ---- shell -----------------------------------------------------------------------------
