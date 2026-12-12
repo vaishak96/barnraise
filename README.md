@@ -108,6 +108,8 @@ Why not a hosted relay: it is infrastructure someone has to run and pay for, and
 `http://127.0.0.1:8741/` (loopback only; foreign `Host`/`Origin` rejected, JSON-only POST, CSP, no `innerHTML`):
 members, status, load, models, usage per key, machines seen on the LAN that have not joined.
 
+![barnraise dashboard: two members, one model, usage per key](docs/dashboard.png)
+
 ## Limits (v0.1)
 
 - A model must fit on one member; no sharding.

@@ -17,17 +17,24 @@ CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline
 PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>barnraise</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#fff;color:#000;font:14px/1.45 ui-monospace,Menlo,monospace}
-main{max-width:1000px;margin:0 auto;padding:24px 20px 60px}
-h1{font-size:20px;margin:0 0 4px;letter-spacing:.02em}h2{font-size:13px;text-transform:uppercase;
-letter-spacing:.12em;margin:30px 0 8px;border-bottom:2px solid #000;padding-bottom:4px}
-.warn{border:2px solid #000;padding:8px 12px;margin:14px 0;font-weight:bold}
-table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:5px 8px;border-bottom:1px solid #000;
-vertical-align:top}th{font-size:12px;text-transform:uppercase;letter-spacing:.06em}
-.bar{display:inline-block;width:80px;height:9px;border:1px solid #000;vertical-align:middle}
-.bar i{display:block;height:100%;background:#000}.dim{color:#555}.on{font-weight:bold}
-.off{text-decoration:line-through;color:#555}button{font:inherit;background:#fff;border:1px solid #000;
-padding:1px 8px;cursor:pointer}button:hover{background:#000;color:#fff}
+*{box-sizing:border-box}
+html{background:#3a2a10}body{margin:0;display:flow-root;min-height:100vh;color:#fff;font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased;
+background:linear-gradient(180deg,#1d8fb8 0%,#16708f 45%,#3a2a10 100%)}
+main{max-width:1080px;margin:32px auto;padding:clamp(24px,5vw,48px);border-radius:12px;
+background:linear-gradient(180deg,rgba(34,14,0,.34),rgba(70,34,0,.30) 52%,rgba(160,120,48,.45));
+box-shadow:inset 0 0 0 1px rgba(255,255,255,.14),0 24px 60px rgba(0,0,0,.25)}
+h1{font:400 38px/1.1 "Instrument Serif",Georgia,serif;margin:0 0 6px;letter-spacing:.01em}
+h2{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.14em;color:rgba(255,255,255,.68);
+margin:34px 0 8px;padding-bottom:8px;border-bottom:1px solid rgba(255,255,255,.22)}
+.warn{border:1px solid rgba(255,184,107,.6);background:rgba(255,184,107,.12);border-radius:6px;padding:10px 14px;margin:18px 0}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid rgba(255,255,255,.16);vertical-align:top}
+th{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.1em;color:rgba(255,255,255,.68)}
+.bar{display:inline-block;width:80px;height:6px;border-radius:99px;background:rgba(255,255,255,.18);vertical-align:middle;overflow:hidden}
+.bar i{display:block;height:100%;background:#ffb86b}.dim{color:rgba(255,255,255,.68)}.on{font-weight:600}
+.off{text-decoration:line-through;color:rgba(255,255,255,.5)}
+button{font:inherit;font-size:12px;color:#fff;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.3);border-radius:99px;padding:3px 12px;cursor:pointer}
+button:hover{border-color:#fff;background:rgba(255,255,255,.16)}button:focus-visible{outline:2px solid #ffb86b;outline-offset:2px}
+@media (max-width:700px){main{margin:0;border-radius:0}table{display:block;overflow-x:auto}th,td{white-space:nowrap}h1{font-size:30px}}
 </style></head><body><main>
 <h1 id="title">barnraise</h1><div class="dim" id="sub"></div>
 <div class="warn">Members can read every prompt they serve. Use this pool only with people you trust.</div>
