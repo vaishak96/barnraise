@@ -729,10 +729,24 @@ static LAN: Mutex<()> = Mutex::new(());
 async fn tunnel_over_the_lan_address_not_loopback() {
     let _g = LAN.lock().unwrap_or_else(|e| e.into_inner());
     // `lan_ip()` follows the default route, which on a machine with a VPN is the VPN's
-    // address; BARNRAISE_TEST_LAN_IP picks the real interface.
-    let Some(lan) = std::env::var("BARNRAISE_TEST_LAN_IP")
-        .ok()
-        .or_else(barnraise::util::lan_ip)
+    // address and may not accept connections to itself, so try each local address instead.
+    let usable = |ip: IpAddr| {
+        (8740..=8749u16).any(|p| {
+            std::net::TcpListener::bind((ip, p)).is_ok_and(|l| {
+                let ok = std::net::TcpStream::connect_timeout(
+                    &(ip, p).into(),
+                    Duration::from_millis(300),
+                )
+                .is_ok();
+                drop(l);
+                ok
+            })
+        })
+    };
+    let Some(lan) = barnraise::util::local_ips()
+        .into_iter()
+        .find(|ip| usable(*ip))
+        .map(|ip| ip.to_string())
     else {
         eprintln!("no LAN address on this machine: skipped");
         return;

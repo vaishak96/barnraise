@@ -75,6 +75,12 @@ enum Cmd {
         /// per-address requests per second (0 = off, default 100)
         #[arg(long, default_value_t = 100)]
         rate_limit: u32,
+        /// jobs that may wait per key when every member is busy (default 64)
+        #[arg(long, default_value_t = 64)]
+        queue_cap: usize,
+        /// longest a job waits for a free member, in seconds; 0 turns queueing off (default 60)
+        #[arg(long, default_value_t = 60)]
+        queue_wait: u64,
         /// most simultaneous connections (default 512)
         #[arg(long, default_value_t = 512)]
         max_connections: usize,
@@ -411,6 +417,7 @@ async fn cmd_serve(
     no_mdns: bool,
     plain: bool,
     rate: u32,
+    queue: (usize, std::time::Duration),
     max_conns: usize,
 ) {
     let mut cfg = pool_cfg();
@@ -450,6 +457,7 @@ async fn cmd_serve(
     };
     let p = pool::Pool::new(db.clone(), id.clone(), timeout, pool::POLL_EVERY, limits);
     *p.admin_token.lock().unwrap_or_else(|e| e.into_inner()) = admin_token();
+    p.set_queue(queue.0, queue.1);
     p.start();
     if !no_mdns && !plain {
         pool::announce_pool(&p, &host, port);
@@ -920,8 +928,11 @@ pub async fn main() {
             no_mdns,
             plain_http_loopback,
             rate_limit,
+            queue_cap,
+            queue_wait,
             max_connections,
         } => {
+            let queue = (queue_cap, std::time::Duration::from_secs(queue_wait));
             cmd_serve(
                 bind,
                 port,
@@ -930,6 +941,7 @@ pub async fn main() {
                 no_mdns,
                 plain_http_loopback,
                 rate_limit,
+                queue,
                 max_connections,
             )
             .await

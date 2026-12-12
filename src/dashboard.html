@@ -55,10 +55,10 @@ async function load(){
  const by={};d.members.forEach(m=>m.models.forEach(x=>{by[x]=by[x]||{n:0,w:0};if(m.accepting)by[x].n++;
   if(m.accepting&&m.loaded.includes(x))by[x].w++}));
  Object.keys(by).sort().forEach(k=>row(md,[k,by[k].n,by[k].w]));
- const kt=$('keys');kt.textContent='';row(kt,['key','tokens today','requests today','quota','keep local','all-time tokens',''],true);
+ const kt=$('keys');kt.textContent='';row(kt,['key','tokens today','requests today','quota','keep local','all-time tokens','queued','oldest wait',''],true);
  d.keys.forEach(k=>{const q=(k.daily_tokens?k.daily_tokens+' tok':'no tok cap')+' / '+(k.daily_requests?k.daily_requests+' req':'no req cap');
-  const r=row(kt,[k.name+(k.revoked?' (revoked)':''),k.tokens_today,k.requests_today,q,k.keep_local?'yes':'no',k.tokens_total,'']);
-  if(!k.revoked)r.children[6].appendChild(btn('revoke',()=>post('/api/keys/revoke',{name:k.name})))});
+  const r=row(kt,[k.name+(k.revoked?' (revoked)':''),k.tokens_today,k.requests_today,q,k.keep_local?'yes':'no',k.tokens_total,k.queued,k.queued?(k.oldest_wait_ms/1000).toFixed(1)+' s':'-','']);
+  if(!k.revoked)r.children[8].appendChild(btn('revoke',()=>post('/api/keys/revoke',{name:k.name})))});
  const lan=await (await fetch('/api/lan')).json();$('lan').textContent=lan.length?lan.map(x=>x.name+' @ '+x.host+':'+x.port).join(', '):'none';
 }
 load();setInterval(load,3000);

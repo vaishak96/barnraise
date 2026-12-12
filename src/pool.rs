@@ -7,6 +7,7 @@ use crate::db::{Db, Key, Member, Usage};
 use crate::discover;
 use crate::guard::{Guard, Limits, Verdict};
 use crate::link::{self, ReqBody, Send2};
+use crate::queue::{Job, Queue};
 use crate::serve::{self, Gate};
 use crate::shard::ShardState;
 use crate::tls::{self, Identity, allow_one, valid_fp};
@@ -25,11 +26,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_rustls::server::TlsStream;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -99,6 +101,10 @@ pub struct Pool {
     pub guard: Guard,
     pub(crate) inner: Mutex<Inner>,
     pub shard: Mutex<Option<ShardState>>,
+    queue: Mutex<Queue<Member>>,
+    queue_len: AtomicUsize,
+    /// (per-key cap, longest wait). A zero wait turns queueing off.
+    queue_cfg: Mutex<(usize, Duration)>,
     pub admin_token: Mutex<String>,
     start: Instant,
     poll_every: f64,
@@ -282,6 +288,9 @@ impl Pool {
             guard: Guard::new(limits),
             inner: Mutex::new(Inner::default()),
             shard: Mutex::new(None),
+            queue: Mutex::new(Queue::default()),
+            queue_len: AtomicUsize::new(0),
+            queue_cfg: Mutex::new((64, Duration::from_secs(60))),
             admin_token: Mutex::new(String::new()),
             start: Instant::now(),
             poll_every,
@@ -463,9 +472,20 @@ impl Pool {
             i.tunnels.retain(|k, _| names.contains(k.as_str()));
         }
         self.shard_health().await;
+        self.dispatch(); // a member that came back may have room
     }
 
     pub fn start(self: &Arc<Self>) {
+        let t = self.clone();
+        tokio::spawn(async move {
+            // quarantines end and owners' idle rules change without any event: look regularly
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => t.dispatch(),
+                    _ = t.stop.notified() => return,
+                }
+            }
+        });
         let p = self.clone();
         tokio::spawn(async move {
             loop {
@@ -562,9 +582,19 @@ impl Pool {
             })
             .collect();
         drop(inner);
+        let (depths, total) = self.queue_view();
+        let mut keys = serde_json::to_value(self.db.keys_with_usage()).unwrap_or(json!([]));
+        for k in keys.as_array_mut().into_iter().flatten() {
+            let d = depths.iter().find(|d| Some(d.key) == k["id"].as_i64());
+            k["queued"] = json!(d.map_or(0, |d| d.depth));
+            k["oldest_wait_ms"] = json!(d.map_or(0, |d| d.oldest.as_millis() as i64));
+        }
+        let (cap, wait) = *lock(&self.queue_cfg);
         json!({"pool": self.db.get_meta("name").unwrap_or_else(|| "pool".into()), "members": rows,
-               "keys": self.db.keys_with_usage(), "time": now_ts(), "fingerprint": self.identity.fp,
-               "shard": self.shard_status()})
+               "keys": keys, "time": now_ts(), "fingerprint": self.identity.fp,
+               "shard": self.shard_status(),
+               "queue": {"depth": total, "cap_per_key": cap, "max_wait_s": wait.as_secs(),
+                         "today": self.db.queue_counts_today()}})
     }
 
     pub(crate) fn observe(&self, name: &str, t_req: Instant) {
@@ -580,6 +610,168 @@ impl Pool {
             s.quarantine_until = until;
             s.last_error = why.chars().take(120).collect();
         });
+    }
+}
+
+// ---- the queue ------------------------------------------------------------
+/// A job waiting in the queue. Dropping it (the client went away) takes the job out again.
+struct Waiting {
+    pool: Arc<Pool>,
+    id: u64,
+    key: i64,
+    kind: &'static str,
+    since: Instant,
+    rx: Option<oneshot::Receiver<Member>>,
+    done: bool,
+}
+
+impl Waiting {
+    fn finish(&mut self, outcome: &str) {
+        self.done = true;
+        self.pool.db.record_queue(
+            self.key,
+            self.kind,
+            outcome,
+            self.since.elapsed().as_millis() as i64,
+        );
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        // the client disconnected while the job was queued
+        if !self.pool.queue_remove(self.id)
+            && let Some(Ok(m)) = self.rx.as_mut().map(|rx| rx.try_recv())
+        {
+            self.pool.release_reservation(&m.name); // a place had just been given to it
+            self.pool.dispatch();
+        }
+        self.finish("cancelled");
+    }
+}
+
+impl Pool {
+    /// `cap` jobs may wait per key, each for at most `wait`. A zero `wait` turns queueing off.
+    pub fn set_queue(&self, cap: usize, wait: Duration) {
+        *lock(&self.queue_cfg) = (cap, wait);
+    }
+
+    fn queue_enabled(&self) -> bool {
+        !lock(&self.queue_cfg).1.is_zero()
+    }
+
+    /// Pick the best member for a job and take a place on it, in one step.
+    fn reserve(
+        &self,
+        model: &str,
+        keep_local: bool,
+        exclude: &HashSet<String>,
+    ) -> (Option<Member>, bool) {
+        let (cands, listed) = self.candidates(model, keep_local, exclude);
+        let found = cands.into_iter().next();
+        if let Some(m) = &found {
+            let now = self.clock();
+            self.with_state(&m.name, |s| {
+                s.in_flight += 1;
+                s.last_used = now;
+            });
+        }
+        (found, listed)
+    }
+
+    fn release_reservation(&self, name: &str) {
+        self.with_state(name, |s| s.in_flight = s.in_flight.saturating_sub(1));
+    }
+
+    fn queue_remove(&self, id: u64) -> bool {
+        let mut q = lock(&self.queue);
+        let was = q.remove(id).is_some();
+        self.queue_len.store(q.len(), Ordering::SeqCst);
+        was
+    }
+
+    /// Place waiting jobs on members that have room: keys take turns, oldest job first.
+    pub fn dispatch(&self) {
+        if self.queue_len.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let none = HashSet::new();
+        let mut q = lock(&self.queue);
+        while let Some((w, m)) = q.grant_next(|job| match job {
+            Job::Chat { model, keep_local } => self.reserve(model, *keep_local, &none).0,
+        }) {
+            if let Err(m) = w.tx.send(m) {
+                self.release_reservation(&m.name); // the waiter just gave up
+            }
+        }
+        self.queue_len.store(q.len(), Ordering::SeqCst);
+    }
+
+    /// Wait for a member to take `job`: up to the configured wait, then give up with a 503.
+    async fn wait_in_queue(self: &Arc<Self>, key: &Key, job: Job) -> Result<Member, ApiError> {
+        let (cap, wait) = *lock(&self.queue_cfg);
+        let (kind, model) = (job.kind(), job.model().to_string());
+        let since = Instant::now();
+        let (id, rx) = {
+            let mut q = lock(&self.queue);
+            let r = q.push(key.id, job, since, cap);
+            self.queue_len.store(q.len(), Ordering::SeqCst);
+            r.map_err(|_| {
+                ApiError::new(
+                    429,
+                    format!("too many queued requests for key {:?}", key.name),
+                )
+                .retry_after(5)
+            })?
+        };
+        let mut w = Waiting {
+            pool: self.clone(),
+            id,
+            key: key.id,
+            kind,
+            since,
+            rx: Some(rx),
+            done: false,
+        };
+        self.dispatch(); // a place may have freed up while we were queueing
+        let Some(rx) = w.rx.as_mut() else {
+            return Err(ApiError::new(500, "queue error"));
+        };
+        let deadline = tokio::time::Instant::now() + wait;
+        tokio::select! {
+            r = &mut *rx => {
+                if let Ok(m) = r {
+                    w.finish("served");
+                    return Ok(m);
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {}
+        }
+        // out of time: leave the queue, unless a place was handed over in the meantime
+        if !self.queue_remove(id)
+            && let Some(Ok(m)) = w.rx.as_mut().map(|rx| rx.try_recv())
+        {
+            w.finish("served");
+            return Ok(m);
+        }
+        w.finish("expired");
+        Err(ApiError::new(
+            503,
+            format!(
+                "no member became free for {model:?} within {}s",
+                wait.as_secs()
+            ),
+        )
+        .retry_after(5))
+    }
+
+    /// Per-key queue depth and oldest wait, for the dashboard.
+    fn queue_view(&self) -> (Vec<crate::queue::KeyDepth>, usize) {
+        let q = lock(&self.queue);
+        (q.snapshot(Instant::now()), q.len())
     }
 }
 
@@ -623,6 +815,7 @@ impl Drop for MemberSlot {
                 .with_state(n, |s| s.in_flight = s.in_flight.saturating_sub(1)),
             None => self.pool.shard_release(),
         }
+        self.pool.dispatch(); // a place just freed up: let the next waiting job have it
     }
 }
 
@@ -863,33 +1056,62 @@ async fn route(p: &Arc<Pool>, ctx: Ctx, keep_local: bool, kslot: KeySlot) -> Api
     // a sharded model is served by its shard or not at all: no silent fallback
     if let Some(res) = p.shard_target(&model, keep_local) {
         let (alias, port) = res.map_err(|e| ApiError::new(503, e))?;
-        return match attempt(p, Target::Shard { alias, port }, &ctx, 1, &mut kslot).await {
+        return match attempt(p, Target::Shard { alias, port }, None, &ctx, 1, &mut kslot).await {
             Some(r) => Ok(r),
-            None => Err(ApiError::new(
-                503,
-                format!("the shard for {model:?} failed to answer"),
-            )),
+            None => Err(
+                ApiError::new(503, format!("the shard for {model:?} failed to answer"))
+                    .retry_after(5),
+            ),
         };
     }
     let mut tried: HashSet<String> = HashSet::new();
     loop {
-        let (cands, listed) = p.candidates(&model, keep_local, &tried);
-        let Some(m) = cands.into_iter().next() else {
-            return Err(if !tried.is_empty() {
-                ApiError::new(503, format!("all members for {model:?} failed or are busy"))
-            } else if !listed {
-                let w = if keep_local {
-                    " among your own machines"
+        let (found, listed) = p.reserve(&model, keep_local, &tried);
+        let m = match found {
+            Some(m) => m,
+            // everyone who could serve this is busy: the job waits for a place instead of failing
+            None if tried.is_empty() && listed && p.queue_enabled() => {
+                p.wait_in_queue(
+                    &ctx.key,
+                    Job::Chat {
+                        model: model.clone(),
+                        keep_local,
+                    },
+                )
+                .await?
+            }
+            None => {
+                return Err(if !tried.is_empty() {
+                    ApiError::new(503, format!("all members for {model:?} failed or are busy"))
+                        .retry_after(5)
+                } else if !listed {
+                    let w = if keep_local {
+                        " among your own machines"
+                    } else {
+                        ""
+                    };
+                    ApiError::new(404, format!("no member shares model {model:?}{w}"))
                 } else {
-                    ""
-                };
-                ApiError::new(404, format!("no member shares model {model:?}{w}"))
-            } else {
-                ApiError::new(503, format!("no member available for {model:?} right now"))
-            });
+                    ApiError::new(503, format!("no member available for {model:?} right now"))
+                        .retry_after(5)
+                });
+            }
+        };
+        let slot = MemberSlot {
+            pool: p.clone(),
+            name: Some(m.name.clone()),
         };
         tried.insert(m.name.clone());
-        if let Some(resp) = attempt(p, Target::Member(m), &ctx, tried.len(), &mut kslot).await {
+        if let Some(resp) = attempt(
+            p,
+            Target::Member(m),
+            Some(slot),
+            &ctx,
+            tried.len(),
+            &mut kslot,
+        )
+        .await
+        {
             return Ok(resp);
         }
     }
@@ -939,23 +1161,14 @@ fn ledger(
 async fn attempt(
     p: &Arc<Pool>,
     target: Target,
+    member_slot: Option<MemberSlot>,
     ctx: &Ctx,
     attempt: usize,
     kslot: &mut Option<KeySlot>,
 ) -> Option<Response> {
     let name = target.name();
     let mut slot = match &target {
-        Target::Member(m) => {
-            let now = p.clock();
-            p.with_state(&m.name, |s| {
-                s.in_flight += 1;
-                s.last_used = now;
-            });
-            Some(MemberSlot {
-                pool: p.clone(),
-                name: Some(m.name.clone()),
-            })
-        }
+        Target::Member(_) => member_slot,
         Target::Shard { .. } => {
             if !p.shard_acquire() {
                 return None;

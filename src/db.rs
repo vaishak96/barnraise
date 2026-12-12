@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS usage(
   prompt_tokens INTEGER, completion_tokens INTEGER, ms INTEGER, status INTEGER,
   estimated INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS usage_key_ts ON usage(key_id, ts);
+CREATE TABLE IF NOT EXISTS queue_log(
+  id INTEGER PRIMARY KEY, ts REAL NOT NULL, key_id INTEGER, kind TEXT, outcome TEXT, wait_ms INTEGER);
 ";
 
 /// Start of the current UTC day (unix seconds).
@@ -346,6 +348,29 @@ impl Db {
              VALUES(?,?,?,?,?,?,?,?,?)",
             params![now_ts(), u.key_id, u.member, u.model, u.prompt, u.completion, u.ms, u.status, u.estimated as i64],
         );
+    }
+
+    /// One finished wait in the queue: outcome is `served`, `expired` or `cancelled`.
+    pub fn record_queue(&self, key_id: i64, kind: &str, outcome: &str, wait_ms: i64) {
+        let _ = self.c().execute(
+            "INSERT INTO queue_log(ts,key_id,kind,outcome,wait_ms) VALUES(?,?,?,?,?)",
+            params![now_ts(), key_id, kind, outcome, wait_ms],
+        );
+    }
+
+    /// Queue outcomes today: (outcome, count).
+    pub fn queue_counts_today(&self) -> HashMap<String, i64> {
+        let c = self.c();
+        let Ok(mut st) =
+            c.prepare("SELECT outcome, COUNT(*) FROM queue_log WHERE ts>=? GROUP BY outcome")
+        else {
+            return HashMap::new();
+        };
+        st.query_map([day_start(now_ts())], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
     }
 
     pub fn served_by_member(&self) -> HashMap<String, Served> {

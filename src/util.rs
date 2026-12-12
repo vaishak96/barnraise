@@ -232,6 +232,8 @@ pub fn is_loopback(addr: &SocketAddr) -> bool {
 pub struct ApiError {
     pub status: StatusCode,
     pub message: String,
+    /// Seconds for a `Retry-After` header (503 and 429 answers that are worth retrying).
+    pub retry_after: Option<u32>,
 }
 
 impl ApiError {
@@ -239,17 +241,27 @@ impl ApiError {
         Self {
             status: StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             message: message.into(),
+            retry_after: None,
         }
+    }
+
+    pub fn retry_after(mut self, secs: u32) -> Self {
+        self.retry_after = Some(secs);
+        self
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
+        let mut r = (
             self.status,
             Json(serde_json::json!({"error": {"message": self.message}})),
         )
-            .into_response()
+            .into_response();
+        if let Some(n) = self.retry_after {
+            r.headers_mut().insert("retry-after", n.into());
+        }
+        r
     }
 }
 

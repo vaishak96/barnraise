@@ -315,6 +315,7 @@ impl Cluster {
         };
         let pool = Pool::new(db.clone(), identity.clone(), 5.0, 60.0, limits);
         let (l, port) = bind_free().await;
+        pool.set_queue(64, Duration::ZERO); // most tests want an immediate 503; queue tests turn it on
         // client -> pool is plain HTTP on loopback (`--plain-http-loopback`); every
         // pool -> member hop in these tests is mutual TLS
         let served = pool::serve_api(&pool, l, true, Opts::default()).unwrap();

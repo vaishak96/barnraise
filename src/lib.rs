@@ -15,6 +15,7 @@ pub mod guard;
 pub mod idle;
 pub mod link;
 pub mod pool;
+pub mod queue;
 pub mod serve;
 pub mod shard;
 pub mod tls;
