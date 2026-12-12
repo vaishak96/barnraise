@@ -1,0 +1,338 @@
+'use strict';
+// No innerHTML anywhere: every value reaches the page through textContent or setAttribute.
+const $ = id => document.getElementById(id);
+const csrf = document.querySelector('meta[name=csrf]').content;
+let S = null, tab = null, cur = { key: '', update: null };
+const ui = {};
+
+function h(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const k in props || {}) {
+    const v = props[k];
+    if (k === 'class') e.className = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k === 'value') e.value = v;
+    else if (k === 'checked') e.checked = v;
+    else e.setAttribute(k, v);
+  }
+  kids.flat(9).forEach(c => { if (c != null && c !== false) e.append(c.nodeType ? c : String(c)); });
+  return e;
+}
+const btn = (label, fn, cls) => h('button', { type: 'button', class: cls || '', onclick: fn }, label);
+const fpFmt = fp => (fp || '').match(/.{1,8}/g)?.join(' ') || '';
+function table(head, rows) {
+  const t = h('table'); t.append(h('tr', {}, head.map(x => h('th', {}, x))));
+  rows.forEach(r => t.append(h('tr', {}, r.map(c => h('td', {}, c)))));
+  return t;
+}
+function field(label, input, hint) {
+  return h('div', {}, h('label', {}, label), input, hint ? h('div', { class: 'hint' }, hint) : null);
+}
+const checkbox = (label, checked) => {
+  const c = h('input', { type: 'checkbox', checked: !!checked });
+  return { box: c, el: h('label', {}, c, label) };
+};
+function bar(n, d) {
+  const i = h('i'); i.style.width = (d ? Math.min(100, 100 * n / d) : 0) + '%';
+  return h('span', { class: 'bar' }, i);
+}
+
+function showError(msg) {
+  const e = $('err'); e.textContent = '';
+  if (msg) e.append(h('div', { class: 'err' }, msg));
+}
+async function get(path) {
+  const r = await fetch(path);
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || 'request failed');
+  return j;
+}
+async function call(act, body) {
+  const r = await fetch('/api/do/' + act, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify(body || {}),
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || 'request failed');
+  return j;
+}
+// run an action, show its error, refresh
+async function go(fn) {
+  showError('');
+  try { await fn(); } catch (e) { showError(e.message); }
+  await poll();
+}
+async function copy(text, node) {
+  try { await navigator.clipboard.writeText(text); node.textContent = 'copied'; }
+  catch (e) {
+    const r = document.createRange(); r.selectNodeContents(node.parentNode.querySelector('.code'));
+    const s = getSelection(); s.removeAllRanges(); s.addRange(r); node.textContent = 'selected: press Ctrl+C';
+  }
+}
+function qrSvg(q) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const s = document.createElementNS(NS, 'svg');
+  s.setAttribute('class', 'qr'); s.setAttribute('viewBox', `-3 -3 ${q.size + 6} ${q.size + 6}`);
+  s.setAttribute('role', 'img'); s.setAttribute('aria-label', 'QR code of the invite');
+  const bg = document.createElementNS(NS, 'rect');
+  for (const [k, v] of [['x', -3], ['y', -3], ['width', q.size + 6], ['height', q.size + 6], ['fill', '#fff']]) bg.setAttribute(k, v);
+  const p = document.createElementNS(NS, 'path');
+  p.setAttribute('d', q.path); p.setAttribute('fill', '#000');
+  s.append(bg, p);
+  return s;
+}
+
+// ---- views: each builder makes static DOM once and returns update() for the live parts ----
+function show(key, build) {
+  if (cur.key !== key) { const v = $('view'); v.textContent = ''; cur = { key, update: build(v) }; }
+  if (cur.update) cur.update();
+}
+
+function welcome(v) {
+  const pick = (title, text, t) => h('div', { class: 'card pick', tabindex: '0', role: 'button',
+    onclick: () => { tab = t; poll(); }, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { tab = t; poll(); } } },
+    h('h2', {}, title), h('div', {}, text));
+  v.append(h('p', {}, 'Share the computers you trust into one private LLM endpoint. Choose how this machine takes part.'),
+    h('div', { class: 'grid2' },
+      pick('Start a pool', 'You own the endpoint. You make invites and API keys, and decide who joins.', 'pool'),
+      pick('Join a pool', 'Someone sent you an invite. This machine serves requests for their pool.', 'machine')));
+}
+
+function startPool(v) {
+  const name = h('input', { type: 'text', value: S.saved_pool || S.hostname, maxlength: '40' });
+  const mode = h('select', {},
+    h('option', { value: 'local' }, 'This machine only (try it out, nothing leaves this computer)'),
+    h('option', { value: 'lan' }, 'LAN: machines on my network can join'),
+    h('option', { value: 'internet' }, 'Internet: members dial in over HTTPS from anywhere'));
+  const pub = h('input', { type: 'text', placeholder: 'https://pool.example.com:8740' });
+  const port = h('input', { type: 'number', value: '8740', min: '1', max: '65535' });
+  const pubField = field('Public address members will use', pub, 'You must forward this port and have a name or address that points to it. Invites are signed to this pool\'s certificate fingerprint, so no public CA is needed.');
+  const sync = () => { pubField.style.display = mode.value === 'internet' ? '' : 'none'; };
+  mode.addEventListener('change', sync); sync();
+  v.append(h('h2', {}, 'Start a pool'),
+    h('div', { class: 'card' },
+      field('Pool name', name), field('Who can reach it', mode), pubField, field('Port', port),
+      h('div', { class: 'row' }, btn('Start pool', () => go(async () => {
+        await call('pool-create', { name: name.value, mode: mode.value, public_url: pub.value, port: +port.value });
+        tab = 'pool';
+      })))),
+    h('div', { class: 'hint' }, 'In LAN and Internet modes the pool listens on the network over HTTPS (TLS 1.3, certificate pinned by every invite). Loopback is the default for a reason: only widen it on purpose.'));
+}
+
+function poolView(v) {
+  const head = h('div', { class: 'card' });
+  const inviteOut = h('div'), keyOut = h('div');
+  const own = checkbox('This is my own machine (do not ask for a name)', true);
+  const uses = h('input', { type: 'number', value: '1', min: '1', max: '1000' });
+  const mins = h('select', {}, [['15', '15 minutes'], ['60', '1 hour'], ['1440', '1 day'], ['10080', '7 days']]
+    .map(([a, b]) => h('option', Object.assign({ value: a }, a === '60' ? { selected: 'selected' } : {}), b)));
+  const kname = h('input', { type: 'text', placeholder: 'e.g. laptop-app', maxlength: '40' });
+  const ktok = h('input', { type: 'number', value: '0', min: '0' });
+  const kreq = h('input', { type: 'number', value: '0', min: '0' });
+  const kconc = h('input', { type: 'number', value: '4', min: '1' });
+  const klocal = checkbox('Keep local: this key may only use my own machines', false);
+  const mem = h('div'), models = h('div'), keys = h('div'), extra = h('div');
+  v.append(head,
+    h('h2', {}, 'Invite a machine'),
+    h('div', { class: 'card' },
+      own.el, h('div', { class: 'grid2' }, field('Uses', uses), field('Expires after', mins)),
+      h('div', { class: 'row' }, btn('Create invite', () => go(async () => {
+        const r = await call('invite', { own: own.box.checked, uses: +uses.value, minutes: +mins.value });
+        inviteOut.textContent = '';
+        inviteOut.append(h('div', { class: 'ok' }, `Invite for ${r.url}: ${r.uses} use(s), expires in ${r.minutes} minutes. Shown once; send it only to the person who should join.`),
+          h('div', { class: 'code' }, r.code), btn('Copy code', e => copy(r.code, e.target)), ' ',
+          btn('Copy link', e => copy(r.link, e.target)), qrSvg(r.qr),
+          h('div', { class: 'hint' }, 'Check the fingerprint with the new member by another channel: ' + fpFmt(S.pool.fingerprint)));
+      }))), inviteOut),
+    h('h2', {}, 'API keys'),
+    h('div', { class: 'card' },
+      h('div', { class: 'grid2' }, field('Key name', kname), field('Max concurrent', kconc),
+        field('Daily token quota (0 = none)', ktok), field('Daily request quota (0 = none)', kreq)),
+      klocal.el,
+      h('div', { class: 'row' }, btn('Create key', () => go(async () => {
+        const r = await call('key-create', { name: kname.value, daily_tokens: +ktok.value, daily_requests: +kreq.value,
+          max_concurrent: +kconc.value, keep_local: klocal.box.checked });
+        kname.value = '';
+        keyOut.textContent = '';
+        keyOut.append(h('div', { class: 'ok' }, `Key "${r.name}" (shown once, only its hash is stored). Base URL: ${r.url}`),
+          h('div', { class: 'code' }, r.key), btn('Copy key', e => copy(r.key, e.target)));
+      }))), keyOut),
+    keys, h('h2', {}, 'Members'), mem, h('h2', {}, 'Models'), models, extra);
+  return () => {
+    const p = S.pool; if (!p) return;
+    head.textContent = '';
+    head.append(h('div', {}, h('span', { class: 'on' }, p.pool), '  ', h('span', { class: 'dim' }, p.mode === 'local' ? 'this machine only' : p.mode)),
+      h('div', {}, 'Address: ', h('span', { class: 'on' }, p.url + '/v1')),
+      h('div', {}, 'Certificate fingerprint: ', h('span', { class: 'fp' }, fpFmt(p.fingerprint))),
+      h('div', { class: 'row' }, btn('Stop pool', () => { if (confirm('Stop the pool? Members lose service until you start it again.')) go(() => call('pool-stop')); })));
+    mem.textContent = '';
+    mem.append(p.members.length ? table(['member', 'status', 'own', 'load', 'latency', 'served', 'models', ''],
+      p.members.map(m => [h('span', { class: m.accepting ? 'on' : 'off' }, m.name),
+        m.accepting ? 'accepting' : (m.healthy ? 'refusing: ' + m.reason : 'down: ' + m.reason),
+        m.own ? 'yes' : 'no', [bar(m.in_flight, m.max_concurrent), ` ${m.in_flight}/${m.max_concurrent}`],
+        m.latency_ms == null ? '-' : m.latency_ms + ' ms', `${m.served.requests} req / ${m.served.tokens} tok`,
+        m.models.join(', '), btn('remove', () => { if (confirm('Remove ' + m.name + '?')) go(() => call('member-remove', { name: m.name })); })]))
+      : h('div', { class: 'dim' }, 'No members yet. Create an invite above.'));
+    const by = {};
+    p.members.forEach(m => m.models.forEach(x => { by[x] = by[x] || { n: 0, w: 0 }; if (m.accepting) by[x].n++; if (m.accepting && m.loaded.includes(x)) by[x].w++; }));
+    models.textContent = '';
+    models.append(Object.keys(by).length ? table(['model', 'members', 'warm'], Object.keys(by).sort().map(k => [k, by[k].n, by[k].w])) : h('div', { class: 'dim' }, 'none'));
+    keys.textContent = '';
+    keys.append(h('h2', {}, 'Keys and queue'), p.keys.length ? table(['key', 'tokens today', 'requests today', 'quota', 'keep local', 'queued', 'oldest wait', ''],
+      p.keys.map(k => [k.name + (k.revoked ? ' (revoked)' : ''), k.tokens_today, k.requests_today,
+        (k.daily_tokens ? k.daily_tokens + ' tok' : 'no tok cap') + ' / ' + (k.daily_requests ? k.daily_requests + ' req' : 'no req cap'),
+        k.keep_local ? 'yes' : 'no', k.queued, k.queued ? (k.oldest_wait_ms / 1000).toFixed(1) + ' s' : '-',
+        k.revoked ? '' : btn('revoke', () => { if (confirm('Revoke key ' + k.name + '?')) go(() => call('key-revoke', { name: k.name })); })]))
+      : h('div', { class: 'dim' }, 'No keys yet.'),
+      h('div', { class: 'dim' }, `Queue: ${p.queue.depth} waiting; up to ${p.queue.cap_per_key} per key, ${p.queue.max_wait_s} s each.`));
+    extra.textContent = '';
+    const sh = p.shard, sb = p.standby || {};
+    const stand = sb.role === 'standby'
+      ? `this pool is a standby of ${sb.primary}${sb.active ? ' and is serving now' : ' (waiting)'}`
+      : (sb.approved && sb.approved.length ? `${sb.approved.length} approved standby pool(s)` : 'none');
+    extra.append(h('h2', {}, 'Shard group and standby'),
+      h('div', {}, 'Shard group: ', sh ? `${sh.model} on ${sh.members.join(', ')} (${sh.failed ? 'failed: ' + sh.failed : sh.ready ? 'ready' : 'starting'})` : 'none'),
+      h('div', {}, 'Standby pool: ', stand));
+  };
+}
+
+function machineView(v) {
+  const big = h('div', { class: 'big' }), why = h('div', { class: 'dim' });
+  const stats = h('div'), actions = h('div', { class: 'row' }), confirmBox = h('div');
+  v.append(big, why, actions, confirmBox, h('h2', {}, 'Today'), stats,
+    h('div', { class: 'warn' }, 'The pool owner can read every prompt this machine serves and every answer it gives.'));
+  return () => {
+    const a = S.agent; if (!a) return;
+    big.textContent = a.status; big.className = 'big s-' + a.status;
+    why.textContent = a.reason + (a.on_backup ? ' (using the standby pool)' : '');
+    actions.textContent = '';
+    actions.append(a.status === 'PAUSED' ? btn('Resume', () => go(() => call('resume'))) : btn('Pause', () => go(() => call('pause'))),
+      btn('Leave pool', () => {
+        confirmBox.textContent = '';
+        confirmBox.append(h('div', { class: 'err' }, 'Leave the pool? This machine stops serving at once and must use a new invite to join again. '),
+          btn('Yes, leave', () => go(() => call('leave', { confirm: true }))), ' ', btn('Cancel', () => { confirmBox.textContent = ''; }));
+      }));
+    stats.textContent = '';
+    stats.append(table(['', ''], [
+      ['requests served today', a.served_requests],
+      ['tokens served today', a.served_tokens ? a.served_tokens : '0 (counted when the backend reports usage)'],
+      ['in flight', [bar(a.in_flight, a.max_concurrent), ` ${a.in_flight}/${a.max_concurrent}`]],
+      ['sharing', a.models.includes('*') ? 'all installed models' : a.models.join(', ')],
+      ['pool', `${a.pool_name || '?'} (${a.mode === 'tunnel' ? 'this machine dials out, no open port' : 'pool dials this machine'})`],
+      ['pool fingerprint', h('span', { class: 'fp' }, fpFmt(a.pool_fp))],
+      ['rules', [a.idle_only_s ? `only after ${Math.round(a.idle_only_s / 60)} idle min; ` : '', a.schedule ? `window ${a.schedule}; ` : '', a.allow_shard ? `sharding allowed${a.shard_mem ? ' up to ' + a.shard_mem + ' MB' : ''}` : 'no sharding']],
+      ['give versus get', S.pool ? 'You also own a pool: see the Pool tab for what each key used.' : 'Give is shown above. What you use from the pool is on the pool owner\'s dashboard.'],
+    ]));
+  };
+}
+
+function joinView(v) {
+  const invite = h('textarea', { placeholder: 'Paste the invite code (br1_...) or barnraise://join link', spellcheck: 'false' });
+  const checked = h('div'), settings = h('div');
+  let info = null, backends = [], sel = null;
+  const trust = checkbox('The fingerprint matches what the pool owner told me, and I trust this pool', false);
+  const name = h('input', { type: 'text', value: S.hostname, maxlength: '40' });
+  const burl = h('input', { type: 'text', value: 'http://127.0.0.1:11434' });
+  const modelBox = h('div'), allM = checkbox('Share every installed model', false);
+  const conc = h('input', { type: 'number', value: '1', min: '1', max: '256' });
+  const idleC = checkbox('Only serve when I am not using this computer', false);
+  const idleM = h('input', { type: 'number', value: '5', min: '1' });
+  const schC = checkbox('Only serve inside a time window', false);
+  const s1 = h('input', { type: 'text', value: '22:00' }), s2 = h('input', { type: 'text', value: '07:00' });
+  const shC = checkbox('Allow sharding (this machine may hold part of a large model)', false);
+  const shM = h('input', { type: 'number', value: '0', min: '0' });
+  const conn = h('select', {}, h('option', { value: 'tunnel' }, 'Dial out to the pool (no port opened here, recommended)'),
+    h('option', { value: 'lan' }, 'Listen on my LAN (the pool connects to me)'));
+  const port = h('input', { type: 'number', value: '8742', min: '1', max: '65535' });
+  const portF = field('Port to listen on', port);
+  conn.addEventListener('change', () => { portF.style.display = conn.value === 'lan' ? '' : 'none'; });
+  portF.style.display = 'none';
+
+  async function scan() {
+    try { backends = await get('/api/backends?url=' + encodeURIComponent(burl.value)); } catch (e) { backends = []; showError(e.message); }
+    sel = backends[0] || null;
+    modelBox.textContent = '';
+    if (!sel) { modelBox.append(h('div', { class: 'dim' }, 'No Ollama or llama.cpp answered at that address. Start it, then press Detect.')); return; }
+    sel.models.forEach(m => {
+      const c = checkbox(m, false); c.box.dataset.model = m; modelBox.append(c.el);
+    });
+    if (!sel.models.length) modelBox.append(h('div', { class: 'dim' }, 'The backend has no models installed.'));
+  }
+  let touched = false;
+  burl.addEventListener('input', () => { touched = true; });
+  async function auto() {
+    try {
+      const all = await get('/api/backends');
+      if (all[0] && !touched) burl.value = all[0].url;
+    } catch (e) { /* none found */ }
+    await scan();
+  }
+  function drawChecked() {
+    checked.textContent = '';
+    if (!info) return;
+    checked.append(h('div', { class: 'card' },
+      h('div', {}, 'Pool: ', h('span', { class: 'on' }, info.pool_name || '(unnamed)')),
+      h('div', {}, 'Address: ', info.urls.join(', ')),
+      h('div', {}, 'Certificate fingerprint (this machine will talk only to a pool with this certificate):'),
+      h('div', { class: 'fp' }, fpFmt(info.fingerprint)), trust.el));
+    settings.textContent = '';
+    settings.append(h('h2', {}, 'What to share'),
+      h('div', { class: 'card' }, field('Name of this machine', name),
+        field('Local model server', burl), btn('Detect', () => go(scan)),
+        h('label', {}, 'Models'), modelBox, allM.el,
+        field('Most requests at once', conc),
+        idleC.el, field('Idle minutes before serving', idleM),
+        schC.el, h('div', { class: 'grid2' }, field('From (HH:MM)', s1), field('Until (HH:MM)', s2)),
+        shC.el, field('Memory cap for a shard (MB, 0 = no cap)', shM),
+        field('How this machine connects', conn), portF,
+        h('div', { class: 'row' }, btn('Join pool', () => go(async () => {
+          if (!trust.box.checked) throw new Error('Confirm the pool fingerprint first.');
+          const models = [...modelBox.querySelectorAll('input[data-model]')].filter(i => i.checked).map(i => i.dataset.model);
+          await call('join', {
+            invite: invite.value, name: name.value, backend: burl.value, models, all_models: allM.box.checked,
+            max_concurrent: +conc.value, idle_minutes: idleC.box.checked ? +idleM.value : 0,
+            schedule: schC.box.checked ? s1.value + '-' + s2.value : '', allow_shard: shC.box.checked,
+            shard_mem: shC.box.checked ? +shM.value : 0, connection: conn.value, port: conn.value === 'lan' ? +port.value : 0,
+          });
+          tab = 'machine';
+        })))));
+    auto();
+  }
+  v.append(h('h2', {}, 'Join a pool'),
+    h('div', { class: 'card' }, field('Invite', invite),
+      h('div', { class: 'row' }, btn('Check invite', () => go(async () => {
+        info = await call('join-inspect', { invite: invite.value }); drawChecked();
+      })))),
+    checked, settings);
+  return null;
+}
+
+// ---- shell -----------------------------------------------------------------------------
+function drawTabs() {
+  const t = $('tabs'); t.textContent = '';
+  if (!tab) { t.style.display = 'none'; return; }
+  t.style.display = '';
+  [['machine', 'My machine'], ['pool', 'Pool']].forEach(([k, label]) =>
+    t.append(h('button', { type: 'button', class: tab === k ? 'cur' : '', onclick: () => { tab = k; showError(''); poll(); } }, label), ' '));
+}
+function route() {
+  if (!tab && !S.agent && !S.pool && !S.saved_pool) { show('welcome', v => { welcome(v); }); return; }
+  if (!tab) tab = S.agent ? 'machine' : (S.pool ? 'pool' : 'machine');
+  if (tab === 'machine') {
+    if (S.agent) show('machine', machineView); else show('join', joinView);
+  } else if (S.pool) show('pool', poolView); else show('startpool', v => { startPool(v); });
+}
+async function poll() {
+  try {
+    S = await get('/api/state');
+  } catch (e) { showError(e.message); return; }
+  const bits = [];
+  if (S.pool) bits.push(`pool ${S.pool.pool}: ${S.pool.members.length} member(s)`);
+  if (S.agent) bits.push(`this machine: ${S.agent.status}`);
+  $('sub').textContent = bits.join('   ') || 'private LLM pools';
+  if (S.pool_error) showError('Pool: ' + S.pool_error);
+  if (S.agent_error) showError('Agent: ' + S.agent_error);
+  route(); drawTabs();
+}
+poll(); setInterval(poll, 2500);

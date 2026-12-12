@@ -1,0 +1,625 @@
+//! `barnraise app`: one local web page that starts a pool, creates invites and keys, joins a
+//! pool and runs the agent, all inside this process. It never exposes the pool API or an agent
+//! port to the page: every action calls the same Rust functions the CLI uses.
+//!
+//! Page security: loopback bind, Host and Origin checks, a per-process CSRF token on every
+//! state-changing request, JSON-only POST with a small body cap, a strict CSP (scripts and
+//! styles only from this origin, no inline code) and no `innerHTML` in the page. Secrets (API
+//! keys, invites) are returned once in the response to the request that made them and are
+//! never stored by the app or logged.
+
+use crate::agent::{AgentRun, start_agent};
+use crate::backend::Backend;
+use crate::cli::{self, DEFAULT_PORT, JoinArgs};
+use crate::db::NewKey;
+use crate::guard::Limits;
+use crate::pool::{self, Pool};
+use crate::tls::{self, Identity};
+use crate::util::*;
+use crate::{idle, serve};
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::{get, post};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+pub const DEFAULT_APP_PORT: u16 = 8745;
+const MAX_BODY: usize = 16 * 1024;
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+font-src data:; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const HTML: &str = include_str!("app.html");
+const CSS: &str = include_str!("app.css");
+const JS: &str = include_str!("app.js");
+
+struct PoolRun {
+    pool: Arc<Pool>,
+    server: serve::Server,
+    port: u16,
+    mode: String,
+    /// The address invites carry.
+    base_url: String,
+}
+
+#[derive(Default)]
+struct Rt {
+    pool: Option<PoolRun>,
+    agent: Option<AgentRun>,
+    pool_error: String,
+    agent_error: String,
+}
+
+pub struct App {
+    port: u16,
+    csrf: String,
+    rt: Mutex<Rt>,
+}
+
+type S = State<Arc<App>>;
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/", get(page))
+        .route("/app.css", get(css))
+        .route("/app.js", get(js_file))
+        .route("/api/state", get(state))
+        .route("/api/backends", get(backends))
+        .route("/api/do/{act}", post(act))
+        .fallback(|State(a): S, h: HeaderMap| async move {
+            match a.guard(&h) {
+                Err(r) => r,
+                Ok(()) => reply(404, "{\"error\":\"not found\"}", "application/json"),
+            }
+        })
+        .with_state(app)
+}
+
+fn reply(status: u16, body: &str, ctype: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
+        .header("content-type", ctype)
+        .header("content-security-policy", CSP)
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .header("cache-control", "no-store")
+        .body(Body::from(body.to_string()))
+        .unwrap_or_default()
+}
+
+fn js(status: u16, v: &Value) -> Response {
+    reply(status, &v.to_string(), "application/json")
+}
+
+fn fail(status: u16, msg: &str) -> Response {
+    js(status, &json!({"error": msg}))
+}
+
+impl App {
+    fn allowed(&self, host: &str) -> bool {
+        host == format!("127.0.0.1:{}", self.port) || host == format!("localhost:{}", self.port)
+    }
+
+    /// Reject a foreign Host (DNS rebinding) or Origin (cross-site request).
+    fn guard(&self, h: &HeaderMap) -> Result<(), Response> {
+        if !self.allowed(header(h, "host")) {
+            return Err(fail(403, "bad Host header"));
+        }
+        if let Some(o) = h.get("origin") {
+            let o = o.to_str().unwrap_or("");
+            if !self.allowed(o.strip_prefix("http://").unwrap_or("")) {
+                return Err(fail(403, "bad Origin header"));
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn page(State(a): S, h: HeaderMap) -> Response {
+    match a.guard(&h) {
+        Err(r) => r,
+        Ok(()) => reply(
+            200,
+            &HTML.replace("{{CSRF}}", &a.csrf),
+            "text/html; charset=utf-8",
+        ),
+    }
+}
+
+async fn css(State(a): S, h: HeaderMap) -> Response {
+    a.guard(&h)
+        .map_or_else(|r| r, |()| reply(200, CSS, "text/css; charset=utf-8"))
+}
+
+async fn js_file(State(a): S, h: HeaderMap) -> Response {
+    a.guard(&h)
+        .map_or_else(|r| r, |()| reply(200, JS, "text/javascript; charset=utf-8"))
+}
+
+async fn state(State(a): S, h: HeaderMap) -> Response {
+    if let Err(r) = a.guard(&h) {
+        return r;
+    }
+    let rt = a.rt.lock().await;
+    js(200, &view(&rt).await)
+}
+
+/// Models installed on a local Ollama or llama.cpp. Only loopback addresses are probed.
+async fn backends(State(a): S, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if let Err(r) = a.guard(&h) {
+        return r;
+    }
+    let urls: Vec<String> = match q.get("url") {
+        Some(u) => vec![u.clone()],
+        None => vec![
+            "http://127.0.0.1:11434".into(),
+            "http://127.0.0.1:8080".into(),
+        ],
+    };
+    let mut out = vec![];
+    for u in urls {
+        if let Err(e) = loopback_http(&u) {
+            return fail(400, &e);
+        }
+        let Ok(b) = Backend::new(&u, "auto", None, http_client(1.0, 3.0)) else {
+            continue;
+        };
+        if let Some(models) = b.models().await {
+            out.push(json!({"url": u, "kind": b.kind(), "models": models}));
+        }
+    }
+    js(200, &json!(out))
+}
+
+fn loopback_http(u: &str) -> Result<(), String> {
+    let (host, _) = split_url(u).map_err(|_| "bad backend address".to_string())?;
+    if !u.starts_with("http://") || !matches!(host.as_str(), "127.0.0.1" | "localhost") {
+        return Err("the backend must be http://127.0.0.1 or http://localhost".into());
+    }
+    Ok(())
+}
+
+async fn act(State(a): S, Path(name): Path<String>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let h = &parts.headers;
+    if let Err(r) = a.guard(h) {
+        return r;
+    }
+    if h.get("origin").is_none() {
+        return fail(403, "Origin header required");
+    }
+    let ctype = header(h, "content-type")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if ctype != "application/json" {
+        return fail(415, "Content-Type must be application/json");
+    }
+    if !same(&a.csrf, header(h, "x-csrf-token")) {
+        return fail(403, "bad or missing CSRF token");
+    }
+    let raw = match read_body(h, body, MAX_BODY).await {
+        Ok(b) => b,
+        Err(e) if e.status == StatusCode::PAYLOAD_TOO_LARGE => return fail(413, "body too large"),
+        Err(_) => return fail(400, "bad request"),
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(if raw.is_empty() { b"{}" } else { &raw }) else {
+        return fail(400, "bad request");
+    };
+    if !v.is_object() {
+        return fail(400, "bad request");
+    }
+    let mut rt = a.rt.lock().await;
+    match dispatch(&mut rt, &name, &v).await {
+        Ok(r) => js(200, &r),
+        Err(e) => fail(400, &e),
+    }
+}
+
+// ---- state view --------------------------------------------------------------------------
+async fn view(rt: &Rt) -> Value {
+    let saved_pool: Option<Value> = read_json_file(&home().join("pool.json"));
+    let pool = rt.pool.as_ref().map(|p| {
+        let mut s = p.pool.snapshot();
+        s["url"] = json!(p.base_url);
+        s["mode"] = json!(p.mode);
+        s["port"] = json!(p.port);
+        s
+    });
+    let agent = match &rt.agent {
+        Some(r) => Some(agent_view(r).await),
+        None => None,
+    };
+    json!({"pool": pool, "agent": agent, "pool_error": rt.pool_error, "agent_error": rt.agent_error,
+           "saved_pool": saved_pool.as_ref().and_then(|c| c["name"].as_str()),
+           "hostname": cli::hostname()})
+}
+
+async fn agent_view(r: &AgentRun) -> Value {
+    use std::sync::atomic::Ordering::SeqCst;
+    let a = &r.agent;
+    let info = a.info().await;
+    let cfg = a.cfg();
+    let registered = a.registered.load(SeqCst);
+    let tunnel_up = a.tunnel_up.load(SeqCst);
+    let reason = info["reason"].as_str().unwrap_or("").to_string();
+    let (status, why) = if cfg.paused {
+        ("PAUSED", "paused by you".to_string())
+    } else if reason.starts_with("backend unreachable") {
+        ("OFFLINE", reason)
+    } else if !registered || (cfg.mode == "tunnel" && !tunnel_up) {
+        let e = if registered {
+            a.tunnel_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            a.register_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        };
+        (
+            "OFFLINE",
+            if e.is_empty() {
+                "connecting to the pool".into()
+            } else {
+                e
+            },
+        )
+    } else if info["accepting"].as_bool() != Some(true) {
+        ("IDLE-WAITING", reason)
+    } else {
+        ("SERVING", "ready for requests".into())
+    };
+    let (req, tok) = a.served_today();
+    json!({"name": cfg.name, "status": status, "reason": why, "pool_name": cfg.pool_name,
+           "pool_fp": cfg.pool_fp, "fingerprint": a.identity.fp, "mode": cfg.mode,
+           "models": cfg.models, "max_concurrent": cfg.max_concurrent, "in_flight": a.in_flight(),
+           "idle_only_s": cfg.idle_only, "schedule": cfg.schedule, "allow_shard": cfg.allow_shard,
+           "shard_mem": cfg.shard_mem, "served_requests": req, "served_tokens": tok,
+           "on_backup": a.on_backup.load(SeqCst)})
+}
+
+// ---- actions -----------------------------------------------------------------------------
+fn text<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or("").trim()
+}
+
+fn num(v: &Value, k: &str, default: i64, max: i64) -> Result<i64, String> {
+    match v.get(k) {
+        None | Some(Value::Null) => Ok(default),
+        Some(n) => n
+            .as_i64()
+            .filter(|n| (0..=max).contains(n))
+            .ok_or_else(|| format!("{k}: a whole number from 0 to {max}")),
+    }
+}
+
+fn flag(v: &Value, k: &str) -> bool {
+    v[k].as_bool().unwrap_or(false)
+}
+
+fn port_of(v: &Value, k: &str, default: u16) -> Result<u16, String> {
+    let p = num(v, k, i64::from(default), 65535)?;
+    u16::try_from(p).map_err(|_| format!("{k}: not a port"))
+}
+
+fn need_pool(rt: &Rt) -> Result<&PoolRun, String> {
+    rt.pool
+        .as_ref()
+        .ok_or_else(|| "the pool is not running".to_string())
+}
+
+async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
+    match name {
+        "pool-create" => pool_create(rt, v).await,
+        "pool-stop" => {
+            let mut p = rt.pool.take().ok_or("the pool is not running")?;
+            p.pool.stop();
+            p.server.stop().await;
+            Ok(json!({"ok": true}))
+        }
+        "invite" => {
+            let p = need_pool(rt)?;
+            let uses = num(v, "uses", 1, 1000)?.max(1);
+            let minutes = num(v, "minutes", 60, 60 * 24 * 30)?.max(1);
+            let code = cli::make_invite(
+                flag(v, "own"),
+                uses,
+                minutes as f64 / 60.0,
+                std::slice::from_ref(&p.base_url),
+            )?;
+            Ok(
+                json!({"code": code, "link": format!("barnraise://join?invite={code}"),
+                      "qr": qr(&code)?, "url": p.base_url, "uses": uses,
+                      "minutes": minutes, "own": flag(v, "own")}),
+            )
+        }
+        "key-create" => {
+            let p = need_pool(rt)?;
+            let n = text(v, "name");
+            if !valid_name(n) {
+                return Err("key name: letters, digits, . _ - (max 40)".into());
+            }
+            let k = NewKey {
+                daily_tokens: num(v, "daily_tokens", 0, i64::MAX / 2)?,
+                daily_requests: num(v, "daily_requests", 0, i64::MAX / 2)?,
+                max_concurrent: num(v, "max_concurrent", 4, 1000)?.max(1),
+                keep_local: flag(v, "keep_local"),
+            };
+            let key = p
+                .pool
+                .db
+                .create_key(n, k)
+                .map_err(|e| format!("cannot create key: {e}"))?;
+            Ok(json!({"key": key, "name": n, "url": format!("{}/v1", p.base_url)}))
+        }
+        "key-revoke" => Ok(json!({"ok": need_pool(rt)?.pool.db.revoke_key(text(v, "name"))})),
+        "member-remove" => Ok(json!({"ok": need_pool(rt)?.pool.db.remove_member(text(v, "name"))})),
+        "join-inspect" => {
+            let inv = decode_invite(invite_code(text(v, "invite")))?;
+            if !tls::valid_fp(&inv.fp) {
+                return Err("this invite has no certificate fingerprint: ask for a new one".into());
+            }
+            Ok(
+                json!({"pool_name": inv.name, "fingerprint": inv.fp, "urls": inv.urls,
+                      "has_backup": inv.backup.is_some()}),
+            )
+        }
+        "join" => join(rt, v).await,
+        "pause" | "resume" => {
+            let r = rt
+                .agent
+                .as_ref()
+                .ok_or("this machine has not joined a pool")?;
+            r.agent.set_paused(name == "pause");
+            Ok(json!({"ok": true}))
+        }
+        "leave" => {
+            if !flag(v, "confirm") {
+                return Err("leaving needs confirmation".into());
+            }
+            let r = rt
+                .agent
+                .take()
+                .ok_or("this machine has not joined a pool")?;
+            r.agent.leave().await;
+            r.stop().await;
+            Ok(json!({"ok": true}))
+        }
+        _ => Err("unknown action".into()),
+    }
+}
+
+/// Accept a bare invite code or a `barnraise://join?invite=...` link.
+fn invite_code(s: &str) -> &str {
+    s.find("br1_").map_or(s, |i| {
+        let rest = &s[i..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '='))
+            .unwrap_or(rest.len());
+        &rest[..end]
+    })
+}
+
+/// The invite as QR modules: a side length and one SVG path of the dark squares.
+fn qr(data: &str) -> Result<Value, String> {
+    use qrcode::{Color, QrCode};
+    let c = QrCode::new(data.as_bytes()).map_err(|e| format!("QR: {e}"))?;
+    let w = c.width();
+    let mut d = String::new();
+    for (i, m) in c.to_colors().iter().enumerate() {
+        if *m == Color::Dark {
+            d.push_str(&format!("M{} {}h1v1h-1z", i % w, i / w));
+        }
+    }
+    Ok(json!({"size": w, "path": d}))
+}
+
+async fn start_pool(rt: &mut Rt) -> Result<(), String> {
+    let cfg: Value = read_json_file(&home().join("pool.json")).ok_or("no pool here")?;
+    let db = cli::open_pool_db()?;
+    let id = Identity::load_or_create(&home(), "pool", &tls::default_sans())?;
+    let spec = cfg["bind"].as_str().unwrap_or("loopback").to_string();
+    let port = cfg["port"].as_u64().unwrap_or(u64::from(DEFAULT_PORT)) as u16;
+    let host = resolve_bind(&spec, "127.0.0.1");
+    let mode = cfg["app_mode"]
+        .as_str()
+        .unwrap_or(if spec == "loopback" { "local" } else { "lan" })
+        .to_string();
+    let base_url = cfg["public_url"]
+        .as_str()
+        .map_or_else(|| format!("https://{host}:{port}"), String::from);
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port))
+        .await
+        .map_err(|e| format!("cannot bind {host}:{port}: {e}"))?;
+    let p = Pool::new(db, id, 600.0, pool::POLL_EVERY, Limits::default());
+    p.set_queue(64, Duration::from_secs(60));
+    p.start();
+    if mode == "lan" {
+        pool::announce_pool(&p, &host, port);
+    }
+    let server = pool::serve_api(&p, listener, false, serve::Opts::default())?;
+    rt.pool = Some(PoolRun {
+        pool: p,
+        server,
+        port,
+        mode,
+        base_url,
+    });
+    Ok(())
+}
+
+async fn pool_create(rt: &mut Rt, v: &Value) -> Result<Value, String> {
+    if rt.pool.is_some() {
+        return Err("a pool is already running here".into());
+    }
+    let name = text(v, "name");
+    let mode = text(v, "mode");
+    let port = port_of(v, "port", DEFAULT_PORT)?;
+    let (bind, public) = match mode {
+        "local" => ("loopback", None),
+        "lan" => {
+            if lan_ip().is_none() {
+                return Err("no LAN address found on this machine".into());
+            }
+            ("lan", None)
+        }
+        "internet" => {
+            let u = text(v, "public_url");
+            let (host, _) = split_url(u)?;
+            if !u.starts_with("https://") || host.is_empty() {
+                return Err("internet mode needs the public address as https://host:port".into());
+            }
+            ("0.0.0.0", Some(u.trim_end_matches('/').to_string()))
+        }
+        _ => return Err("mode: local, lan or internet".into()),
+    };
+    cli::init_pool(Some(name.to_string()).filter(|n| !n.is_empty()), true)?;
+    let mut cfg: Value = read_json_file(&home().join("pool.json")).ok_or("no pool here")?;
+    cfg["bind"] = json!(bind);
+    cfg["port"] = json!(port);
+    cfg["app_mode"] = json!(mode);
+    cfg["public_url"] = json!(public);
+    write_json_file(&home().join("pool.json"), &cfg).map_err(|e| e.to_string())?;
+    rt.pool_error.clear();
+    start_pool(rt).await?;
+    let p = rt.pool.as_ref().ok_or("pool did not start")?;
+    Ok(
+        json!({"url": p.base_url, "fingerprint": p.pool.identity.fp, "mode": p.mode,
+              "name": cfg["name"]}),
+    )
+}
+
+async fn join(rt: &mut Rt, v: &Value) -> Result<Value, String> {
+    if rt.agent.is_some() {
+        return Err("this machine already shares with a pool: leave it first".into());
+    }
+    let backend = text(v, "backend");
+    loopback_http(backend)?;
+    let models: Vec<String> = v["models"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let all = flag(v, "all_models");
+    if models.is_empty() && !all {
+        return Err("choose at least one model to share".into());
+    }
+    let schedule = Some(text(v, "schedule").to_string()).filter(|s| !s.is_empty());
+    if let Some(s) = &schedule {
+        idle::parse_schedule(s)?;
+    }
+    let idle_only = match num(v, "idle_minutes", 0, 24 * 60)? {
+        0 => None,
+        m => Some(m as u64 * 60),
+    };
+    let lan = text(v, "connection") == "lan";
+    let shard_mem = match num(v, "shard_mem", 0, 10_000_000)? {
+        0 => None,
+        m => Some(m as u64),
+    };
+    let args = JoinArgs {
+        code: invite_code(text(v, "invite")).to_string(),
+        name: Some(text(v, "name").to_string()).filter(|n| !n.is_empty()),
+        models: Some(models.join(",")),
+        all_models: all,
+        backend: backend.to_string(),
+        kind: "auto".into(),
+        max_concurrent: num(v, "max_concurrent", 1, 256)?.max(1) as usize,
+        idle_only,
+        schedule,
+        listen: lan,
+        allow_shard: flag(v, "allow_shard"),
+        shard_mem,
+        rpc_bin: None,
+        rpc_port: None,
+        host: if lan { "lan" } else { "127.0.0.1" }.into(),
+        port: port_of(v, "port", 0)?,
+        advertise: None,
+        force: true,
+    };
+    let (cfg, _) = cli::do_join(args)?;
+    let host = cfg.host.clone().unwrap_or_else(|| "127.0.0.1".into());
+    let run = start_agent(&host, cfg.port.unwrap_or(0), lan).await?;
+    rt.agent_error.clear();
+    rt.agent = Some(run);
+    Ok(json!({"ok": true, "pool_name": cfg.pool_name}))
+}
+
+/// Start whatever this home already holds: the pool, and the agent unless it has left.
+async fn resume(rt: &mut Rt) {
+    if home().join("pool.json").exists()
+        && let Err(e) = start_pool(rt).await
+    {
+        rt.pool_error = e;
+    }
+    if let Some(cfg) = read_json_file::<crate::agent::AgentCfg>(&crate::agent::agent_file())
+        && !cfg.left
+    {
+        let host = cfg.host.clone().unwrap_or_else(|| "127.0.0.1".into());
+        match start_agent(&host, cfg.port.unwrap_or(0), cfg.mode == "listen").await {
+            Ok(r) => rt.agent = Some(r),
+            Err(e) => rt.agent_error = e,
+        }
+    }
+}
+
+fn open_browser(url: &str) {
+    let (cmd, args): (&str, Vec<&str>) = if cfg!(target_os = "macos") {
+        ("open", vec![url])
+    } else if cfg!(target_os = "windows") {
+        ("cmd", vec!["/c", "start", "", url])
+    } else {
+        ("xdg-open", vec![url])
+    };
+    let _ = std::process::Command::new(cmd)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// Run the app until Ctrl-C.
+pub async fn run(port: u16, open: bool) -> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("cannot bind 127.0.0.1:{port}: {e}"))?;
+    let app = Arc::new(App {
+        port,
+        csrf: new_secret("csrf_"),
+        rt: Mutex::new(Rt::default()),
+    });
+    resume(&mut *app.rt.lock().await).await;
+    let url = format!("http://127.0.0.1:{port}/");
+    let served = app.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router(served)).await;
+    });
+    println!("barnraise app: {url}");
+    println!("Members can read every prompt they serve. Use a pool only with people you trust.");
+    if open {
+        open_browser(&url);
+    }
+    let _ = tokio::signal::ctrl_c().await;
+    server.abort();
+    let mut rt = app.rt.lock().await;
+    if let Some(mut p) = rt.pool.take() {
+        p.pool.stop();
+        p.server.stop().await;
+    }
+    if let Some(r) = rt.agent.take() {
+        r.stop().await;
+    }
+    Ok(())
+}

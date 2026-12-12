@@ -142,6 +142,8 @@ pub struct Agent {
     stopped: AtomicBool,
     pub announcement: Mutex<Option<discover::Announcement>>,
     pub shard: AgentShard,
+    /// (start of today, requests, tokens) served by this machine; tokens only when the backend reports them.
+    served: Mutex<(f64, u64, u64)>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -182,6 +184,7 @@ impl Agent {
             stopped: AtomicBool::new(false),
             announcement: Mutex::new(None),
             shard: AgentShard::default(),
+            served: Mutex::new((0.0, 0, 0)),
         }))
     }
 
@@ -205,6 +208,26 @@ impl Agent {
 
     fn persist(&self) {
         (self.save)(&lock(&self.cfg));
+    }
+
+    /// (requests, tokens) this machine served today.
+    pub fn served_today(&self) -> (u64, u64) {
+        let g = lock(&self.served);
+        if g.0 == crate::db::day_start(now_ts()) {
+            (g.1, g.2)
+        } else {
+            (0, 0)
+        }
+    }
+
+    fn count_served(&self, tokens: u64) {
+        let today = crate::db::day_start(now_ts());
+        let mut g = lock(&self.served);
+        if g.0 != today {
+            *g = (today, 0, 0);
+        }
+        g.1 += 1;
+        g.2 += tokens;
     }
 
     pub fn in_flight(&self) -> usize {
@@ -516,6 +539,15 @@ impl Agent {
         notify_pool_leave(&self.cfg()).await;
     }
 
+    /// Pause or resume serving (persisted). Pausing also leaves any shard group.
+    pub fn set_paused(&self, paused: bool) {
+        lock(&self.cfg).paused = paused;
+        self.persist();
+        if paused {
+            self.shard.stop();
+        }
+    }
+
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.stop.notify_waiters();
@@ -632,11 +664,7 @@ async fn control(
     match act.as_str() {
         "leave" => a.leave().await,
         "pause" | "resume" => {
-            lock(&a.cfg).paused = act == "pause";
-            a.persist();
-            if act == "pause" {
-                a.shard.stop(); // pausing removes this machine from any shard group
-            }
+            a.set_paused(act == "pause");
         }
         _ => return Err(ApiError::new(404, "unknown action")),
     }
@@ -736,11 +764,17 @@ async fn proxy(a: &Arc<Agent>, body: Bytes, slot: Slot) -> ApiResult {
         resp = resp.header("content-length", cl.as_bytes());
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    let a = a.clone();
     tokio::spawn(async move {
         let mut up = r.bytes_stream();
+        let mut tail: Vec<u8> = Vec::new();
         while let Some(chunk) = up.next().await {
             match chunk {
                 Ok(c) => {
+                    tail.extend_from_slice(&c);
+                    if tail.len() > 2048 {
+                        tail.drain(..tail.len() - 1024);
+                    }
                     if tx.send(Ok(c)).await.is_err() {
                         return; // client gone: slot freed by drop
                     }
@@ -752,10 +786,26 @@ async fn proxy(a: &Arc<Agent>, body: Bytes, slot: Slot) -> ApiResult {
                 }
             }
         }
+        a.count_served(tokens_in(&tail));
         drop(slot); // free the slot before the last bytes reach the pool
     });
     resp.body(Body::from_stream(ReceiverStream::new(rx)))
         .map_err(|e| ApiError::new(500, e.to_string()))
+}
+
+/// The last `"total_tokens":N` in the tail of a response (0 when the backend did not report one).
+fn tokens_in(tail: &[u8]) -> u64 {
+    let t = String::from_utf8_lossy(tail);
+    t.rfind("\"total_tokens\"")
+        .map(|i| &t[i + 14..])
+        .map(|r| {
+            r.trim_start_matches([':', ' '])
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(0)
 }
 
 /// TLS settings for an agent's listener: only the pool's (or, for local control, its own)
@@ -785,8 +835,23 @@ pub fn listener_tls_for(
     )?))
 }
 
-/// Run an agent until Ctrl-C.
-pub async fn run_agent(host: &str, port: u16, mdns: bool) -> Result<(), String> {
+/// A running agent: its state, its listener and the host and port it is bound to.
+pub struct AgentRun {
+    pub agent: Arc<Agent>,
+    pub host: String,
+    pub port: u16,
+    server: serve::Server,
+}
+
+impl AgentRun {
+    pub async fn stop(mut self) {
+        self.agent.stop();
+        self.server.stop().await;
+    }
+}
+
+/// Start the agent from `agent.json` and return at once.
+pub async fn start_agent(host: &str, port: u16, mdns: bool) -> Result<AgentRun, String> {
     let cfg: AgentCfg = read_json_file(&agent_file())
         .ok_or("no agent config: run `barnraise join <invite>` first")?;
     if cfg.left {
@@ -806,7 +871,7 @@ pub async fn run_agent(host: &str, port: u16, mdns: bool) -> Result<(), String> 
         .await
         .map_err(|e| format!("cannot bind {host}:{port}: {e}"))?;
     let app = router(agent.clone());
-    let mut server = serve::serve(
+    let server = serve::serve(
         listener,
         Some(listener_tls_for(
             &[&cfg.pool_fp, &cfg.backup_fp],
@@ -835,6 +900,19 @@ pub async fn run_agent(host: &str, port: u16, mdns: bool) -> Result<(), String> 
         .flatten();
         *lock(&agent.announcement) = ann;
     }
+    Ok(AgentRun {
+        agent,
+        host: host.to_string(),
+        port,
+        server,
+    })
+}
+
+/// Run an agent until Ctrl-C.
+pub async fn run_agent(host: &str, port: u16, mdns: bool) -> Result<(), String> {
+    let run = start_agent(host, port, mdns).await?;
+    let cfg = run.agent.cfg();
+    let (host, port) = (run.host.clone(), run.port);
     let shares = if cfg.models.iter().any(|m| m == "*") {
         "all installed models".to_string()
     } else {
@@ -858,13 +936,12 @@ pub async fn run_agent(host: &str, port: u16, mdns: bool) -> Result<(), String> 
             .unwrap_or("off"),
         if cfg.allow_shard { "allowed" } else { "off" }
     );
-    println!("certificate sha256: {}", identity.fp);
+    println!("certificate sha256: {}", run.agent.identity.fp);
     if cfg.mode == "tunnel" {
         println!("no port is open to the network: this agent dials out to the pool.");
     }
     println!("Reminder: the pool can read every prompt this machine serves.");
     let _ = tokio::signal::ctrl_c().await;
-    agent.stop();
-    server.stop().await;
+    run.stop().await;
     Ok(())
 }

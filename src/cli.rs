@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 const PRIVACY: &str = "Members can read every prompt they serve and every answer they give. Only pool with people you trust.";
-const DEFAULT_PORT: u16 = 8740;
+pub const DEFAULT_PORT: u16 = 8740;
 const DEFAULT_DASH: u16 = 8741;
 const DEFAULT_AGENT: u16 = 8742;
 
@@ -204,6 +204,14 @@ enum Cmd {
         #[command(subcommand)]
         action: ShardCmd,
     },
+    /// Open the local web app (127.0.0.1 only): start or join a pool from one page.
+    App {
+        #[arg(long, default_value_t = crate::app::DEFAULT_APP_PORT)]
+        port: u16,
+        /// do not open the browser
+        #[arg(long)]
+        no_open: bool,
+    },
     /// list barnraise pools/agents visible on the LAN (mDNS)
     Discover {
         #[arg(long, default_value_t = 3.0)]
@@ -255,7 +263,7 @@ fn die(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1)
 }
 
-fn hostname() -> String {
+pub fn hostname() -> String {
     let out = std::process::Command::new("hostname").output().ok();
     let h = out
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -267,11 +275,14 @@ fn hostname() -> String {
         .to_string()
 }
 
+pub fn open_pool_db() -> Result<Arc<Db>, String> {
+    Db::open(&home().join("pool.db"))
+        .map(Arc::new)
+        .map_err(|e| format!("cannot open pool.db: {e}"))
+}
+
 fn pool_db() -> Arc<Db> {
-    Arc::new(
-        Db::open(&home().join("pool.db"))
-            .unwrap_or_else(|e| die(format!("cannot open pool.db: {e}"))),
-    )
+    open_pool_db().unwrap_or_else(|e| die(e))
 }
 
 fn pool_cfg() -> Value {
@@ -376,26 +387,36 @@ fn pool_identity() -> Identity {
         .unwrap_or_else(|e| die(format!("pool certificate: {e}")))
 }
 
-fn cmd_init(name: Option<String>, force: bool) {
+/// Create `pool.json`, the pool's name and its certificate. Returns the name and fingerprint.
+pub fn init_pool(name: Option<String>, force: bool) -> Result<(String, String), String> {
     let p = home().join("pool.json");
     if p.exists() && !force {
-        die(format!(
+        return Err(format!(
             "pool already initialised in {} (use --force to overwrite config)",
             home().display()
         ));
     }
     let name = name.unwrap_or_else(hostname);
     if !valid_name(&name) {
-        die("name: letters, digits, . _ - (max 40)");
+        return Err("name: letters, digits, . _ - (max 40)".into());
     }
-    save_json(
+    write_json_file(
         &p,
         &json!({"name": name, "port": DEFAULT_PORT, "dashboard_port": DEFAULT_DASH, "bind": "loopback"}),
-    );
-    pool_db().set_meta("name", &name).unwrap_or_else(|e| die(e));
-    let id = pool_identity();
+    )
+    .map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+    open_pool_db()?
+        .set_meta("name", &name)
+        .map_err(|e| e.to_string())?;
+    let id = Identity::load_or_create(&home(), "pool", &tls::default_sans())
+        .map_err(|e| format!("pool certificate: {e}"))?;
+    Ok((name, id.fp))
+}
+
+fn cmd_init(name: Option<String>, force: bool) {
+    let (name, fp) = init_pool(name, force).unwrap_or_else(|e| die(e));
     println!("pool {name:?} created in {}", home().display());
-    println!("certificate sha256: {}\n", id.fp);
+    println!("certificate sha256: {fp}\n");
     println!("Trust and privacy: {PRIVACY}\n");
     println!(
         "next:\n  barnraise keys create me          # an API key for yourself\n  barnraise serve                    # start the pool (HTTPS, loopback by default)\n  barnraise invite --own --url https://<lan-or-public-host>:8740   # invite a machine"
@@ -406,10 +427,42 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
+/// Make a single-use-or-limited invite code for `urls` (https unless loopback).
+pub fn make_invite(own: bool, uses: i64, hours: f64, urls: &[String]) -> Result<String, String> {
+    let cfg: Value = read_json_file(&home().join("pool.json"))
+        .ok_or("no pool here: run `barnraise init` first")?;
+    let db = open_pool_db()?;
+    let id = Identity::load_or_create(&home(), "pool", &tls::default_sans())
+        .map_err(|e| format!("pool certificate: {e}"))?;
+    for u in urls {
+        let (host, _) = split_url(u)?;
+        if !u.starts_with("https://") && !is_loopback_host(&host) {
+            return Err(format!(
+                "refusing {u}: a pool address outside this machine must be https://"
+            ));
+        }
+    }
+    if !(hours > 0.0 && uses > 0) {
+        return Err("--hours and --uses must be positive".into());
+    }
+    let secret = db
+        .create_invite(uses, hours, own)
+        .map_err(|e| e.to_string())?;
+    let backup = db.standbys().into_iter().next().map(|(fp, url)| Backup {
+        urls: vec![url],
+        fp,
+    });
+    Ok(encode_invite_with(
+        urls,
+        &secret,
+        cfg["name"].as_str().unwrap_or(""),
+        &id.fp,
+        backup.as_ref(),
+    ))
+}
+
 fn cmd_invite(own: bool, uses: i64, hours: f64, url: Vec<String>, discover: bool) {
     let cfg = pool_cfg();
-    let db = pool_db();
-    let id = pool_identity();
     let mut urls = url;
     if urls.is_empty() && !discover {
         let host = resolve_bind(cfg["bind"].as_str().unwrap_or("loopback"), "127.0.0.1");
@@ -420,33 +473,9 @@ fn cmd_invite(own: bool, uses: i64, hours: f64, url: Vec<String>, discover: bool
             );
         }
     }
-    for u in &urls {
-        let (host, _) = split_url(u).unwrap_or_else(|e| die(e));
-        if !u.starts_with("https://") && !is_loopback_host(&host) {
-            die(format!(
-                "refusing {u}: a pool address outside this machine must be https://"
-            ));
-        }
-    }
-    if !(hours > 0.0 && uses > 0) {
-        die("--hours and --uses must be positive");
-    }
-    let secret = db
-        .create_invite(uses, hours, own)
-        .unwrap_or_else(|e| die(e));
-    let backup = db.standbys().into_iter().next().map(|(fp, url)| Backup {
-        urls: vec![url],
-        fp,
-    });
     println!(
         "{}",
-        encode_invite_with(
-            &urls,
-            &secret,
-            cfg["name"].as_str().unwrap_or(""),
-            &id.fp,
-            backup.as_ref()
-        )
+        make_invite(own, uses, hours, &urls).unwrap_or_else(|e| die(e))
     );
 }
 
@@ -595,36 +624,33 @@ async fn cmd_serve(a: ServeArgs) {
     server.stop().await;
 }
 
-fn cmd_join(a: JoinArgs) {
-    let inv = decode_invite(&a.code).unwrap_or_else(|e| die(format!("error: {e}")));
+/// Validate an invite and the sharing choices, write `agent.json` and a fresh certificate.
+pub fn do_join(a: JoinArgs) -> Result<(AgentCfg, String), String> {
+    let inv = decode_invite(&a.code).map_err(|e| format!("error: {e}"))?;
     if !tls::valid_fp(&inv.fp) {
-        die(
-            "this invite carries no certificate fingerprint: ask the pool owner for a new invite from a current barnraise",
-        );
+        return Err("this invite carries no certificate fingerprint: ask the pool owner for a new invite from a current barnraise".into());
     }
     if a.models.is_none() && !a.all_models {
-        die("choose what to share: --models a,b  or  --all-models");
+        return Err("choose what to share: --models a,b  or  --all-models".into());
     }
     let name = a.name.unwrap_or_else(hostname);
     if !valid_name(&name) {
-        die("name: letters, digits, . _ - (max 40)");
+        return Err("name: letters, digits, . _ - (max 40)".into());
     }
     let mode = if a.listen { "listen" } else { "tunnel" };
     if mode == "tunnel" && !inv.urls.iter().any(|u| u.starts_with("https://")) {
-        die(
-            "tunnel mode dials out over HTTPS, but this invite has no https pool address. Use --listen on a trusted LAN, or ask for an invite with --url https://...",
-        );
+        return Err("tunnel mode dials out over HTTPS, but this invite has no https pool address. Use --listen on a trusted LAN, or ask for an invite with --url https://...".into());
     }
     let host = resolve_bind(&a.host, "127.0.0.1");
     let path = agent_file();
     if path.exists() && !a.force {
-        die(format!(
+        return Err(format!(
             "{} exists (this machine already joined); `barnraise leave` first or --force",
             path.display()
         ));
     }
     if let Some(s) = &a.schedule {
-        idle::parse_schedule(s).unwrap_or_else(|e| die(e));
+        idle::parse_schedule(s)?;
     }
     let models = if a.all_models {
         vec!["*".to_string()]
@@ -637,12 +663,11 @@ fn cmd_join(a: JoinArgs) {
             .collect()
     };
     // a fresh certificate for every join: the pool pins it
-    let id = Identity::generate(&tls::default_sans())
-        .unwrap_or_else(|e| die(format!("certificate: {e}")));
+    let id = Identity::generate(&tls::default_sans()).map_err(|e| format!("certificate: {e}"))?;
     id.save(&home(), "agent")
-        .unwrap_or_else(|e| die(format!("cannot save certificate: {e}")));
+        .map_err(|e| format!("cannot save certificate: {e}"))?;
     let cfg = AgentCfg {
-        name: name.clone(),
+        name,
         backend_url: a.backend,
         backend_kind: a.kind,
         backend_key: None,
@@ -656,9 +681,9 @@ fn cmd_join(a: JoinArgs) {
             .advertise
             .unwrap_or_else(|| format!("https://{host}:{}", a.port)),
         pool_urls: inv.urls,
-        pool_name: inv.name.clone(),
+        pool_name: inv.name,
         invite_secret: Some(inv.secret),
-        host: Some(host.clone()),
+        host: Some(host),
         port: Some(a.port),
         left: false,
         paused: false,
@@ -682,45 +707,54 @@ fn cmd_join(a: JoinArgs) {
             .unwrap_or_default(),
         failover_after: 15,
     };
-    save_json(&path, &cfg);
+    write_json_file(&path, &cfg).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok((cfg, id.fp))
+}
+
+fn cmd_join(a: JoinArgs) {
+    let (cfg, my_fp) = do_join(a).unwrap_or_else(|e| die(e));
+    let host = cfg.host.clone().unwrap_or_default();
+    let port = cfg.port.unwrap_or(0);
     println!(
-        "joined config written for {name:?} (pool {}).",
-        if inv.name.is_empty() { "?" } else { &inv.name }
+        "joined config written for {:?} (pool {}).",
+        cfg.name,
+        if cfg.pool_name.is_empty() {
+            "?"
+        } else {
+            &cfg.pool_name
+        }
     );
     println!("pool certificate sha256 (from the invite): {}", cfg.pool_fp);
-    println!("this machine's certificate sha256: {}", id.fp);
-    if mode == "tunnel" {
+    println!("this machine's certificate sha256: {my_fp}");
+    if cfg.mode == "tunnel" {
         println!(
             "start sharing with: barnraise agent   (dials out; no port is opened to the network)"
         );
     } else {
-        println!(
-            "start sharing with: barnraise agent   (binds {host}:{})",
-            a.port
-        );
+        println!("start sharing with: barnraise agent   (binds {host}:{port})");
     }
     println!("Reminder: the pool can read every prompt this machine serves.");
 }
 
 pub struct JoinArgs {
-    code: String,
-    name: Option<String>,
-    models: Option<String>,
-    all_models: bool,
-    backend: String,
-    kind: String,
-    max_concurrent: usize,
-    idle_only: Option<u64>,
-    schedule: Option<String>,
-    listen: bool,
-    allow_shard: bool,
-    shard_mem: Option<u64>,
-    rpc_bin: Option<String>,
-    rpc_port: Option<u16>,
-    host: String,
-    port: u16,
-    advertise: Option<String>,
-    force: bool,
+    pub code: String,
+    pub name: Option<String>,
+    pub models: Option<String>,
+    pub all_models: bool,
+    pub backend: String,
+    pub kind: String,
+    pub max_concurrent: usize,
+    pub idle_only: Option<u64>,
+    pub schedule: Option<String>,
+    pub listen: bool,
+    pub allow_shard: bool,
+    pub shard_mem: Option<u64>,
+    pub rpc_bin: Option<String>,
+    pub rpc_port: Option<u16>,
+    pub host: String,
+    pub port: u16,
+    pub advertise: Option<String>,
+    pub force: bool,
 }
 
 fn cmd_rotate(pool_side: bool, agent_side: bool, invite: Option<String>) {
@@ -1139,6 +1173,9 @@ pub async fn main() {
         } => cmd_rotate(pool, agent, invite),
         Cmd::Shard { action } => cmd_shard(action).await,
         Cmd::Standby { action } => cmd_standby(action),
+        Cmd::App { port, no_open } => crate::app::run(port, !no_open)
+            .await
+            .unwrap_or_else(|e| die(e)),
         Cmd::Discover { seconds } => cmd_discover(seconds).await,
     }
 }

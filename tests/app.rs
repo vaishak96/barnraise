@@ -1,0 +1,657 @@
+//! `barnraise app`: HTTP tests of every action, the hardening checks, and an end-to-end run with
+//! two real app processes (one starts a pool, one joins it) on ports 8740-8749.
+#![allow(clippy::await_holding_lock)]
+mod common;
+
+use common::*;
+use serde_json::{Value, json};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct AppProc {
+    child: Child,
+    port: u16,
+    csrf: String,
+    c: reqwest::Client,
+    _home: tempfile::TempDir,
+}
+
+impl Drop for AppProc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl AppProc {
+    async fn start(port: u16) -> AppProc {
+        let home = tempfile::tempdir().unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_barnraise"))
+            .args([
+                "--home",
+                home.path().to_str().unwrap(),
+                "app",
+                "--no-open",
+                "--port",
+            ])
+            .arg(port.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        barnraise::tls::init();
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let t0 = Instant::now();
+        let page = loop {
+            if let Ok(r) = c.get(format!("http://127.0.0.1:{port}/")).send().await
+                && r.status() == 200
+            {
+                break r.text().await.unwrap();
+            }
+            assert!(t0.elapsed() < Duration::from_secs(15), "app did not start");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let csrf = page
+            .split("name=\"csrf\" content=\"")
+            .nth(1)
+            .and_then(|r| r.split('"').next())
+            .unwrap()
+            .to_string();
+        AppProc {
+            child,
+            port,
+            csrf,
+            c,
+            _home: home,
+        }
+    }
+
+    fn url(&self, p: &str) -> String {
+        format!("http://127.0.0.1:{}{p}", self.port)
+    }
+
+    async fn state(&self) -> Value {
+        self.c
+            .get(self.url("/api/state"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    /// A well-formed action request.
+    async fn act(&self, name: &str, body: Value) -> (u16, Value) {
+        let r = self
+            .c
+            .post(self.url(&format!("/api/do/{name}")))
+            .header("origin", format!("http://127.0.0.1:{}", self.port))
+            .header("x-csrf-token", &self.csrf)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn ok(&self, name: &str, body: Value) -> Value {
+        let (s, v) = self.act(name, body).await;
+        assert_eq!(s, 200, "{name}: {v}");
+        v
+    }
+}
+
+async fn until<F: AsyncFn() -> bool>(secs: u64, what: &str, f: F) {
+    let t0 = Instant::now();
+    while !f().await {
+        assert!(
+            t0.elapsed() < Duration::from_secs(secs),
+            "timed out: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn page_assets_and_headers() {
+    let _g = serial();
+    let a = AppProc::start(8745).await;
+    for p in ["/", "/app.css", "/app.js", "/api/state"] {
+        let r = a.c.get(a.url(p)).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{p}");
+        let csp = r.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(csp.contains("script-src 'self'") && csp.contains("default-src 'none'"));
+        assert!(!csp.contains("unsafe-inline") && !csp.contains("unsafe-eval"));
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(r.headers()["cache-control"], "no-store");
+    }
+    let js =
+        a.c.get(a.url("/app.js"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+    assert!(
+        !js.contains("innerHTML") || js.contains("// No innerHTML"),
+        "page must not use innerHTML"
+    );
+    assert!(
+        !js.replace("// No innerHTML anywhere", "")
+            .contains("innerHTML")
+    );
+    let page =
+        a.c.get(a.url("/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+    assert!(
+        !page.contains("onclick=") && !page.contains("<script>"),
+        "no inline script"
+    );
+    assert_eq!(a.state().await["pool"], Value::Null);
+}
+
+#[tokio::test]
+async fn foreign_host_and_origin_are_refused() {
+    let _g = serial();
+    let a = AppProc::start(8745).await;
+    for p in ["/", "/api/state", "/app.js", "/api/backends", "/nothing"] {
+        let r =
+            a.c.get(a.url(p))
+                .header("host", "evil.example:8745")
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(r.status(), 403, "rebinding Host on {p}");
+    }
+    // a foreign Origin on a read is refused too
+    let r =
+        a.c.get(a.url("/api/state"))
+            .header("origin", "http://evil.example")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(r.status(), 403);
+    // a POST from another site: right token (it cannot read it, but suppose it did) and wrong Origin
+    for origin in [
+        "http://evil.example",
+        "https://127.0.0.1:8745",
+        "null",
+        "http://127.0.0.1:9999",
+    ] {
+        let r =
+            a.c.post(a.url("/api/do/pool-create"))
+                .header("origin", origin)
+                .header("x-csrf-token", &a.csrf)
+                .json(&json!({"name": "x", "mode": "local"}))
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(r.status(), 403, "Origin {origin}");
+    }
+    assert_eq!(a.state().await["pool"], Value::Null, "nothing was created");
+}
+
+#[tokio::test]
+async fn csrf_content_type_and_body_rules() {
+    let _g = serial();
+    let a = AppProc::start(8745).await;
+    let post = |extra: Option<(&'static str, String)>, ctype: &'static str, body: String| {
+        let mut rb =
+            a.c.post(a.url("/api/do/pool-create"))
+                .header("origin", format!("http://127.0.0.1:{}", a.port))
+                .header("content-type", ctype)
+                .body(body);
+        if let Some((k, v)) = extra {
+            rb = rb.header(k, v);
+        }
+        rb
+    };
+    let good = json!({"name": "p", "mode": "local"}).to_string();
+    let tok = ("x-csrf-token", a.csrf.clone());
+    // no token, wrong token
+    assert_eq!(
+        post(None, "application/json", good.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        post(
+            Some(("x-csrf-token", "csrf_nope".into())),
+            "application/json",
+            good.clone()
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        403
+    );
+    // the token must not be accepted in the query string or a cookie
+    let r =
+        a.c.post(a.url(&format!("/api/do/pool-create?csrf={}", a.csrf)))
+            .header("origin", format!("http://127.0.0.1:{}", a.port))
+            .header("content-type", "application/json")
+            .body(good.clone())
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(r.status(), 403);
+    // not JSON
+    assert_eq!(
+        post(Some(tok.clone()), "text/plain", good.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        415
+    );
+    assert_eq!(
+        post(
+            Some(tok.clone()),
+            "application/x-www-form-urlencoded",
+            "a=b".into()
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        415
+    );
+    // malformed, or not an object
+    assert_eq!(
+        post(Some(tok.clone()), "application/json", "{nope".into())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        post(Some(tok.clone()), "application/json", "[1]".into())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    // too big
+    let big = json!({"name": "x".repeat(40_000), "mode": "local"}).to_string();
+    assert_eq!(
+        post(Some(tok.clone()), "application/json", big)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        413
+    );
+    // a state change by GET is not a thing
+    let r = a.c.get(a.url("/api/do/pool-create")).send().await.unwrap();
+    assert_eq!(r.status(), 405);
+    // unknown action
+    assert_eq!(a.act("nope", json!({})).await.0, 400);
+    // none of the rejected requests created a pool
+    assert_eq!(a.state().await["pool"], Value::Null);
+}
+
+#[tokio::test]
+async fn every_action_endpoint() {
+    let _g = serial();
+    let a = AppProc::start(8745).await;
+    // without a pool or an agent, actions say so
+    for (act, body) in [
+        ("invite", json!({})),
+        ("key-create", json!({"name": "k"})),
+        ("pool-stop", json!({})),
+        ("pause", json!({})),
+        ("resume", json!({})),
+        ("leave", json!({"confirm": true})),
+    ] {
+        let (s, v) = a.act(act, body).await;
+        assert_eq!(s, 400, "{act}");
+        assert!(v["error"].is_string());
+    }
+    // bad pool settings
+    assert_eq!(
+        a.act("pool-create", json!({"name": "p", "mode": "wide-open"}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        a.act(
+            "pool-create",
+            json!({"name": "p", "mode": "internet", "public_url": "http://x.example:8741"})
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        a.act("pool-create", json!({"name": "bad name!", "mode": "local"}))
+            .await
+            .0,
+        400
+    );
+    // start one
+    let p = a
+        .ok(
+            "pool-create",
+            json!({"name": "barn", "mode": "local", "port": 8741}),
+        )
+        .await;
+    assert_eq!(p["url"], "https://127.0.0.1:8741");
+    let fp = p["fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(fp.len(), 64);
+    assert_eq!(
+        a.act("pool-create", json!({"name": "again", "mode": "local"}))
+            .await
+            .0,
+        400,
+        "only one pool"
+    );
+    // invite
+    let inv = a
+        .ok("invite", json!({"own": true, "uses": 2, "minutes": 30}))
+        .await;
+    let code = inv["code"].as_str().unwrap();
+    assert!(code.starts_with("br1_"));
+    assert!(
+        inv["link"]
+            .as_str()
+            .unwrap()
+            .starts_with("barnraise://join?invite=br1_")
+    );
+    assert!(
+        inv["qr"]["size"].as_u64().unwrap() >= 21
+            && inv["qr"]["path"].as_str().unwrap().starts_with('M')
+    );
+    assert_eq!(a.act("invite", json!({"uses": -3})).await.0, 400);
+    // inspect: pool name and fingerprint, no secret
+    let seen = a.ok("join-inspect", json!({"invite": inv["link"]})).await;
+    assert_eq!(seen["pool_name"], "barn");
+    assert_eq!(seen["fingerprint"], fp);
+    assert!(
+        !seen.to_string().contains(code),
+        "the invite secret is not echoed"
+    );
+    assert_eq!(
+        a.act("join-inspect", json!({"invite": "br1_garbage"}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        a.act("join-inspect", json!({"invite": "hello"})).await.0,
+        400
+    );
+    // keys: shown once
+    let k = a.ok("key-create", json!({"name": "dev", "daily_tokens": 1000, "daily_requests": 10, "max_concurrent": 2, "keep_local": true})).await;
+    let secret = k["key"].as_str().unwrap().to_string();
+    assert!(secret.starts_with("br-"));
+    assert_eq!(
+        a.act("key-create", json!({"name": "bad name"})).await.0,
+        400
+    );
+    let st = a.state().await;
+    assert!(
+        !st.to_string().contains(&secret),
+        "state never carries a key secret"
+    );
+    let keys = st["pool"]["keys"].as_array().unwrap();
+    assert_eq!(keys[0]["name"], "dev");
+    assert_eq!(keys[0]["keep_local"], true);
+    assert_eq!(keys[0]["daily_tokens"], 1000);
+    assert_eq!(a.ok("key-revoke", json!({"name": "dev"})).await["ok"], true);
+    assert_eq!(
+        a.ok("key-revoke", json!({"name": "dev"})).await["ok"],
+        false
+    );
+    assert_eq!(
+        a.ok("member-remove", json!({"name": "ghost"})).await["ok"],
+        false
+    );
+    // join validation (the real join is in the end-to-end test)
+    let fb = FakeBackend::new("x", BackendOpts::default()).await;
+    let join = |extra: Value| {
+        let mut b = json!({"invite": code, "backend": fb.url(), "models": ["m1"], "name": "m"});
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+    for bad in [
+        json!({"backend": "http://192.168.1.5:11434"}),
+        json!({"backend": "https://127.0.0.1:1"}),
+        json!({"models": []}),
+        json!({"schedule": "late"}),
+        json!({"max_concurrent": -1}),
+        json!({"idle_minutes": 99999}),
+    ] {
+        assert_eq!(a.act("join", join(bad)).await.0, 400);
+    }
+    assert!(
+        a.state().await["agent"].is_null(),
+        "no bad join left an agent behind"
+    );
+    // backend scan: loopback only
+    let r =
+        a.c.get(a.url(&format!("/api/backends?url={}", fb.url())))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(r.status(), 200);
+    let b: Value = r.json().await.unwrap();
+    assert_eq!(b[0]["models"], json!(["m1"]));
+    let r =
+        a.c.get(a.url("/api/backends?url=http://10.0.0.5:11434"))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(r.status(), 400);
+    // stop
+    assert_eq!(a.ok("pool-stop", json!({})).await["ok"], true);
+    assert!(a.state().await["pool"].is_null());
+    // the pool and its keys come back when started again in the same home
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": 8741}),
+    )
+    .await;
+    assert!(a.state().await["pool"]["keys"].as_array().unwrap().len() == 1);
+}
+
+#[tokio::test]
+async fn two_apps_start_join_and_serve() {
+    let _g = serial();
+    let mut fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let a = AppProc::start(8745).await;
+    let b = AppProc::start(8746).await;
+    let p = a
+        .ok(
+            "pool-create",
+            json!({"name": "barn", "mode": "local", "port": 8741}),
+        )
+        .await;
+    let fp = p["fingerprint"].as_str().unwrap().to_string();
+    let key = a.ok("key-create", json!({"name": "me"})).await["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let code = a
+        .ok("invite", json!({"own": false, "uses": 1, "minutes": 10}))
+        .await["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let seen = b.ok("join-inspect", json!({"invite": code})).await;
+    assert_eq!(seen["fingerprint"], fp);
+    let backends: Value =
+        b.c.get(b.url(&format!("/api/backends?url={}", fb.url())))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(backends[0]["models"], json!(["m1"]));
+    b.ok(
+        "join",
+        json!({"invite": code, "name": "laptop-b", "backend": fb.url(), "models": ["m1"],
+        "max_concurrent": 2, "connection": "tunnel"}),
+    )
+    .await;
+
+    until(20, "member serving", async || {
+        b.state().await["agent"]["status"] == "SERVING"
+    })
+    .await;
+    until(20, "pool sees member", async || {
+        a.state().await["pool"]["members"][0]["accepting"] == true
+    })
+    .await;
+
+    // a request through the pool, pinned to its certificate
+    let c = barnraise::tls::pinned_reqwest(&fp, 3.0, 10.0).unwrap();
+    let r = c
+        .post("https://127.0.0.1:8741/v1/chat/completions")
+        .bearer_auth(&key)
+        .json(&chat())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-barnraise-member"], "laptop-b");
+    assert_eq!(fb.requests(), 1);
+    until(5, "served counters", async || {
+        b.state().await["agent"]["served_requests"] == 1
+    })
+    .await;
+    let st = a.state().await;
+    assert_eq!(st["pool"]["members"][0]["served"]["requests"], 1);
+    assert_eq!(st["pool"]["keys"][0]["requests_today"], 1);
+
+    // the same invite does not work twice
+    let (s, _) = b
+        .act(
+            "join",
+            json!({"invite": code, "backend": fb.url(), "models": ["m1"]}),
+        )
+        .await;
+    assert_eq!(s, 400, "already sharing");
+
+    // pause stops serving and the pool says so; resume brings it back
+    b.ok("pause", json!({})).await;
+    assert_eq!(b.state().await["agent"]["status"], "PAUSED");
+    until(10, "pool sees pause", async || {
+        a.state().await["pool"]["members"][0]["accepting"] == false
+    })
+    .await;
+    // nobody accepts: the job waits in the queue (up to a minute), so a short client gives up
+    let short = barnraise::tls::pinned_reqwest(&fp, 3.0, 2.0).unwrap();
+    let r = short
+        .post("https://127.0.0.1:8741/v1/chat/completions")
+        .bearer_auth(&key)
+        .json(&chat())
+        .send()
+        .await;
+    assert!(
+        r.is_err() || r.unwrap().status() == 503,
+        "a paused machine serves nothing"
+    );
+    assert_eq!(
+        fb.requests(),
+        1,
+        "the paused machine's backend saw no second request"
+    );
+    b.ok("resume", json!({})).await;
+    until(10, "serving again", async || {
+        b.state().await["agent"]["status"] == "SERVING"
+    })
+    .await;
+
+    // leaving needs the confirmation flag, then the pool drops the member
+    assert_eq!(b.act("leave", json!({})).await.0, 400);
+    b.ok("leave", json!({"confirm": true})).await;
+    assert!(b.state().await["agent"].is_null());
+    until(10, "pool drops member", async || {
+        a.state().await["pool"]["members"][0]["accepting"] != true
+    })
+    .await;
+
+    // the backend going away shows as OFFLINE, not SERVING
+    fb.close().await;
+}
+
+#[tokio::test]
+async fn idle_waiting_and_offline_states() {
+    let _g = serial();
+    let mut fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let a = AppProc::start(8745).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": 8741}),
+    )
+    .await;
+    let code = a.ok("invite", json!({"own": true})).await["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // a window that is closed right now: one minute that is not this one
+    let now = chrono::Local::now();
+    let from = (now + chrono::Duration::hours(2))
+        .format("%H:%M")
+        .to_string();
+    let to = (now + chrono::Duration::hours(3))
+        .format("%H:%M")
+        .to_string();
+    a.ok("join", json!({"invite": code, "name": "me", "backend": fb.url(), "models": ["m1"], "schedule": format!("{from}-{to}")})).await;
+    until(20, "idle-waiting", async || {
+        a.state().await["agent"]["status"] == "IDLE-WAITING"
+    })
+    .await;
+    assert!(
+        a.state().await["agent"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("schedule")
+    );
+    a.ok("leave", json!({"confirm": true})).await;
+    let code = a.ok("invite", json!({"own": true})).await["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    a.ok(
+        "join",
+        json!({"invite": code, "name": "me", "backend": fb.url(), "models": ["m1"]}),
+    )
+    .await;
+    until(20, "serving", async || {
+        a.state().await["agent"]["status"] == "SERVING"
+    })
+    .await;
+    fb.close().await;
+    until(20, "offline", async || {
+        a.state().await["agent"]["status"] == "OFFLINE"
+    })
+    .await;
+    assert!(
+        a.state().await["agent"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("backend")
+    );
+}
