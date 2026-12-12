@@ -1,0 +1,535 @@
+//! Test harness: fake Ollama-like backends, real agents and a real pool on ports 8740-8749.
+#![allow(dead_code, clippy::await_holding_lock)]
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::response::Response;
+use barnraise::agent::{self, Agent, AgentCfg};
+use barnraise::db::{Db, NewKey};
+use barnraise::pool::{self, Pool};
+use barnraise::util::new_secret;
+use bytes::Bytes;
+use chrono::NaiveDateTime;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio_stream::wrappers::ReceiverStream;
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Tests share ports 8740-8749, so anything that binds one runs alone.
+pub fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn chat() -> Value {
+    json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}]})
+}
+
+/// Bind one of the ports 8740-8749 (the only ports tests may use), waiting for a free one.
+pub async fn bind_free() -> (tokio::net::TcpListener, u16) {
+    for _ in 0..250 {
+        for p in 8740..=8749u16 {
+            if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", p)) {
+                l.set_nonblocking(true).unwrap();
+                return (tokio::net::TcpListener::from_std(l).unwrap(), p);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no free port in 8740-8749");
+}
+
+/// A server task that can be stopped for real: listener and idle connections close.
+pub struct Served {
+    stop: Arc<Notify>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Served {
+    pub fn start(listener: tokio::net::TcpListener, app: Router) -> Served {
+        let stop = Arc::new(Notify::new());
+        let s2 = stop.clone();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move { s2.notified().await })
+            .await;
+        });
+        Served {
+            stop,
+            task: Some(task),
+        }
+    }
+
+    pub async fn stop(&mut self) {
+        if let Some(t) = self.task.take() {
+            self.stop.notify_one();
+            let _ = tokio::time::timeout(Duration::from_secs(3), t).await;
+        }
+    }
+}
+
+// ---- fake backend -----------------------------------------------------------
+pub struct Fb {
+    pub label: String,
+    pub models: Mutex<Vec<String>>,
+    pub loaded: Vec<String>,
+    pub delay: f64,
+    pub mode: String,
+    pub ollama: bool,
+    pub requests: AtomicUsize,
+}
+
+#[derive(Clone)]
+pub struct BackendOpts {
+    pub has: Vec<&'static str>,
+    pub loaded: Vec<&'static str>,
+    pub delay: f64,
+    pub mode: &'static str,
+    pub ollama: bool,
+}
+
+impl Default for BackendOpts {
+    fn default() -> Self {
+        Self {
+            has: vec!["m1"],
+            loaded: vec![],
+            delay: 0.0,
+            mode: "ok",
+            ollama: true,
+        }
+    }
+}
+
+pub struct FakeBackend {
+    pub fb: Arc<Fb>,
+    pub port: u16,
+    served: Served,
+}
+
+fn json_resp(status: u16, v: &Value) -> Response {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Body::from(v.to_string()))
+        .unwrap()
+}
+
+async fn fb_handler(State(fb): State<Arc<Fb>>, req: Request) -> Response {
+    let path = req.uri().path().to_string();
+    if req.method() == axum::http::Method::GET {
+        let names = |v: &[String]| json!(v.iter().map(|m| json!({"name": m})).collect::<Vec<_>>());
+        let models = fb.models.lock().unwrap().clone();
+        return match path.as_str() {
+            "/api/tags" if fb.ollama => json_resp(200, &json!({"models": names(&models)})),
+            "/api/ps" if fb.ollama => json_resp(200, &json!({"models": names(&fb.loaded)})),
+            "/v1/models" => json_resp(
+                200,
+                &json!({"data": models.iter().map(|m| json!({"id": m})).collect::<Vec<_>>()}),
+            ),
+            _ => json_resp(404, &json!({})),
+        };
+    }
+    let body = axum::body::to_bytes(req.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let r: Value = serde_json::from_slice(&body).unwrap();
+    fb.fb_count();
+    tokio::time::sleep(Duration::from_secs_f64(fb.delay)).await;
+    if fb.mode == "500" {
+        return json_resp(500, &json!({"error": "boom"}));
+    }
+    let words: Vec<String> = format!("{} says hello world", fb.label)
+        .split(' ')
+        .map(String::from)
+        .collect();
+    if !r["stream"].as_bool().unwrap_or(false) {
+        return json_resp(
+            200,
+            &json!({"choices": [{"message": {"role": "assistant", "content": words.join(" ")}}],
+                    "usage": {"prompt_tokens": 7, "completion_tokens": words.len()}}),
+        );
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    let wants_usage = r["stream_options"]["include_usage"]
+        .as_bool()
+        .unwrap_or(false);
+    let die = fb.mode == "die_mid_stream";
+    tokio::spawn(async move {
+        for (i, w) in words.iter().enumerate() {
+            let c = json!({"choices": [{"delta": {"content": format!("{w} ")}}]});
+            let _ = tx.send(Ok(Bytes::from(format!("data: {c}\n\n")))).await;
+            if die && i == 1 {
+                tokio::time::sleep(Duration::from_millis(100)).await; // let the partial output reach the pool
+                let _ = tx.send(Err(std::io::Error::other("died"))).await; // connection drops, no [DONE]
+                return;
+            }
+        }
+        if wants_usage {
+            let u = json!({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": words.len()}});
+            let _ = tx.send(Ok(Bytes::from(format!("data: {u}\n\n")))).await;
+        }
+        let _ = tx.send(Ok(Bytes::from("data: [DONE]\n\n"))).await;
+    });
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(ReceiverStream::new(rx)))
+        .unwrap()
+}
+
+impl Fb {
+    fn fb_count(&self) {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl FakeBackend {
+    pub async fn new(label: &str, o: BackendOpts) -> FakeBackend {
+        let fb = Arc::new(Fb {
+            label: label.into(),
+            models: Mutex::new(o.has.iter().map(|s| s.to_string()).collect()),
+            loaded: o.loaded.iter().map(|s| s.to_string()).collect(),
+            delay: o.delay,
+            mode: o.mode.into(),
+            ollama: o.ollama,
+            requests: AtomicUsize::new(0),
+        });
+        let (l, port) = bind_free().await;
+        let app = Router::new().fallback(fb_handler).with_state(fb.clone());
+        FakeBackend {
+            fb,
+            port,
+            served: Served::start(l, app),
+        }
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    pub fn requests(&self) -> usize {
+        self.fb.requests.load(Ordering::SeqCst)
+    }
+
+    pub async fn close(&mut self) {
+        self.served.stop().await;
+    }
+}
+
+// ---- cluster ----------------------------------------------------------------
+pub struct Member {
+    pub agent: Arc<Agent>,
+    pub port: u16,
+    pub backend: FakeBackend,
+    served: Served,
+}
+
+impl Member {
+    pub fn token(&self) -> String {
+        self.agent.cfg().token
+    }
+
+    pub fn control_token(&self) -> String {
+        self.agent.cfg().control_token
+    }
+
+    pub fn bearer(&self) -> (String, String) {
+        ("Authorization".into(), format!("Bearer {}", self.token()))
+    }
+
+    /// Simulate the machine dying: the agent's listener and connections close.
+    pub async fn kill(&mut self) {
+        self.served.stop().await;
+    }
+}
+
+pub struct AddOpts {
+    pub own: bool,
+    pub models: Vec<&'static str>,
+    pub max_concurrent: usize,
+    pub idle_only: u64,
+    pub schedule: Option<&'static str>,
+    pub idle: Arc<Mutex<Option<f64>>>,
+    pub now: Arc<Mutex<NaiveDateTime>>,
+    pub backend: BackendOpts,
+}
+
+impl Default for AddOpts {
+    fn default() -> Self {
+        Self {
+            own: false,
+            models: vec!["*"],
+            max_concurrent: 2,
+            idle_only: 0,
+            schedule: None,
+            idle: Arc::new(Mutex::new(Some(9999.0))),
+            now: Arc::new(Mutex::new(chrono::Local::now().naive_local())),
+            backend: BackendOpts::default(),
+        }
+    }
+}
+
+pub struct Cluster {
+    pub db: Arc<Db>,
+    pub pool: Arc<Pool>,
+    pub port: u16,
+    pub key: String,
+    pub members: HashMap<String, Member>,
+    pub dir: tempfile::TempDir,
+    pub http: reqwest::Client,
+    served: Served,
+    _serial: MutexGuard<'static, ()>,
+}
+
+pub type Resp = (u16, HashMap<String, String>, Vec<u8>);
+
+impl Cluster {
+    pub async fn new() -> Cluster {
+        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(&dir.path().join("pool.db")).unwrap());
+        db.set_meta("name", "testpool").unwrap();
+        let pool = Pool::new(db.clone(), 5.0, 60.0);
+        let (l, port) = bind_free().await;
+        let served = Served::start(l, pool::router(pool.clone()));
+        let key = db.create_key("tester", NewKey::default()).unwrap();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+        Cluster {
+            db,
+            pool,
+            port,
+            key,
+            members: HashMap::new(),
+            dir,
+            http,
+            served,
+            _serial: guard,
+        }
+    }
+
+    pub async fn add(&mut self, name: &str) -> &mut Member {
+        self.add_with(name, AddOpts::default()).await
+    }
+
+    pub async fn add_with(&mut self, name: &str, o: AddOpts) -> &mut Member {
+        self.add_inner(name, o, true).await
+    }
+
+    pub async fn add_unregistered(&mut self, name: &str) -> &mut Member {
+        self.add_inner(name, AddOpts::default(), false).await
+    }
+
+    async fn add_inner(&mut self, name: &str, o: AddOpts, register: bool) -> &mut Member {
+        let backend = FakeBackend::new(name, o.backend.clone()).await;
+        let (l, port) = bind_free().await;
+        let cfg = AgentCfg {
+            name: name.into(),
+            backend_url: backend.url(),
+            backend_kind: "auto".into(),
+            backend_key: None,
+            models: o.models.iter().map(|s| s.to_string()).collect(),
+            max_concurrent: o.max_concurrent,
+            idle_only: o.idle_only,
+            schedule: o.schedule.map(String::from),
+            token: new_secret("bra_"),
+            control_token: new_secret("brc_"),
+            advertise: format!("http://127.0.0.1:{port}"),
+            pool_urls: vec![format!("http://127.0.0.1:{}", self.port)],
+            pool_name: String::new(),
+            invite_secret: register.then(|| self.db.create_invite(1, 1.0, o.own).unwrap()),
+            host: None,
+            port: None,
+            left: false,
+            paused: false,
+            registered: false,
+            timeout: None,
+        };
+        let (idle, now) = (o.idle.clone(), o.now.clone());
+        let agent = Agent::new(
+            cfg,
+            Box::new(|_| {}),
+            Box::new(move || *idle.lock().unwrap()),
+            Box::new(move || *now.lock().unwrap()),
+        )
+        .unwrap();
+        let served = Served::start(l, agent::router(agent.clone()));
+        if register {
+            assert!(agent.register_once().await);
+        }
+        self.members.insert(
+            name.into(),
+            Member {
+                agent,
+                port,
+                backend,
+                served,
+            },
+        );
+        self.members.get_mut(name).unwrap()
+    }
+
+    pub async fn refresh(&self) {
+        self.pool.poll_all().await;
+    }
+
+    /// POST /v1/chat/completions; returns (status, lower-cased headers, raw bytes).
+    pub async fn request(&self, body: &Value, key: Option<&str>, headers: &[(&str, &str)]) -> Resp {
+        let mut r = self
+            .http
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                self.port
+            ))
+            .bearer_auth(key.unwrap_or(&self.key))
+            .json(body);
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        collect(r.send().await.unwrap()).await
+    }
+
+    pub async fn chat(&self) -> Resp {
+        self.request(&chat(), None, &[]).await
+    }
+
+    pub async fn get(&self, path: &str, headers: &[(&str, &str)]) -> (u16, Value) {
+        let mut r = self
+            .http
+            .get(format!("http://127.0.0.1:{}{path}", self.port))
+            .bearer_auth(&self.key);
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        let resp = r.send().await.unwrap();
+        (
+            resp.status().as_u16(),
+            resp.json().await.unwrap_or(Value::Null),
+        )
+    }
+
+    pub async fn close(&mut self) {
+        self.pool.stop();
+        for m in self.members.values_mut() {
+            m.kill().await;
+            m.backend.close().await;
+        }
+        self.served.stop().await;
+    }
+}
+
+pub async fn collect(r: reqwest::Response) -> Resp {
+    let status = r.status().as_u16();
+    let h = r
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_lowercase(),
+                v.to_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    (
+        status,
+        h,
+        r.bytes().await.map(|b| b.to_vec()).unwrap_or_default(),
+    )
+}
+
+/// Plain HTTP call with arbitrary headers (no auth added). Body may be absent.
+pub async fn raw(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    headers: &[(&str, String)],
+) -> (u16, Vec<u8>) {
+    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut r = c
+        .request(
+            method.parse().unwrap(),
+            format!("http://127.0.0.1:{port}{path}"),
+        )
+        .header("content-type", "application/json");
+    for (k, v) in headers {
+        r = r.header(*k, v.as_str());
+    }
+    if let Some(b) = body {
+        r = r.body(b.to_string());
+    }
+    let resp = r.send().await.unwrap();
+    (resp.status().as_u16(), resp.bytes().await.unwrap().to_vec())
+}
+
+pub fn auth(token: &str) -> Vec<(&'static str, String)> {
+    vec![("authorization", format!("Bearer {token}"))]
+}
+
+/// Hand-written HTTP/1.1 request so tests control Host, Origin and Content-Length exactly.
+pub async fn tcp(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+) -> (u16, HashMap<String, String>, Vec<u8>) {
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut head = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(body).await.unwrap();
+    let mut buf = vec![];
+    let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut buf)).await;
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http response");
+    let text = String::from_utf8_lossy(&buf[..split]).to_string();
+    let mut lines = text.lines();
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let h = lines
+        .filter_map(|l| l.split_once(": "))
+        .map(|(k, v)| (k.to_lowercase(), v.to_string()))
+        .collect();
+    (status, h, buf[split + 4..].to_vec())
+}
+
+pub fn db_bytes(dir: &std::path::Path) -> Vec<u8> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        if e.file_name().to_string_lossy().starts_with("pool.db") {
+            out.extend(std::fs::read(e.path()).unwrap());
+        }
+    }
+    out
+}
+
+pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}

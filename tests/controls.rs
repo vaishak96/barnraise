@@ -1,0 +1,614 @@
+//! Auth on every hop, quotas, keep-local, owner controls, leaving (port of tests/test_controls.py).
+mod common;
+use chrono::NaiveDate;
+use common::*;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+fn bearer(t: &str) -> Vec<(&'static str, String)> {
+    auth(t)
+}
+
+fn bo(f: impl FnOnce(&mut BackendOpts)) -> BackendOpts {
+    let mut b = BackendOpts::default();
+    f(&mut b);
+    b
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pool_requires_a_valid_key_on_every_route() {
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    c.refresh().await;
+    assert_eq!(raw(c.port, "GET", "/v1/models", None, &[]).await.0, 401);
+    assert_eq!(
+        raw(c.port, "POST", "/v1/chat/completions", Some(&chat()), &[])
+            .await
+            .0,
+        401
+    );
+    let bad = bearer("br-wrong");
+    assert_eq!(raw(c.port, "GET", "/v1/models", None, &bad).await.0, 401);
+    assert_eq!(
+        raw(c.port, "POST", "/v1/chat/completions", Some(&chat()), &bad)
+            .await
+            .0,
+        401
+    );
+    assert_eq!(c.members["a"].backend.requests(), 0);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_requires_its_token() {
+    let mut c = Cluster::new().await;
+    let m = c.add("a").await;
+    let port = m.port;
+    assert_eq!(raw(port, "GET", "/barnraise/info", None, &[]).await.0, 401);
+    assert_eq!(
+        raw(port, "POST", "/v1/chat/completions", Some(&chat()), &[])
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        raw(
+            port,
+            "POST",
+            "/v1/chat/completions",
+            Some(&chat()),
+            &bearer("nope")
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        raw(port, "GET", "/barnraise/info", None, &bearer(&m.token()))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(m.backend.requests(), 0);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn control_endpoints_need_the_local_control_token() {
+    let mut c = Cluster::new().await;
+    let m = c.add("a").await;
+    let port = m.port;
+    let b = json!({});
+    // the pool's token must not work
+    assert_eq!(
+        raw(
+            port,
+            "POST",
+            "/barnraise/control/leave",
+            Some(&b),
+            &bearer(&m.token())
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        raw(
+            port,
+            "POST",
+            "/barnraise/control/pause",
+            Some(&b),
+            &bearer(&m.control_token())
+        )
+        .await
+        .0,
+        200
+    );
+    assert!(m.agent.cfg().paused);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registration_needs_a_valid_single_use_invite() {
+    let mut c = Cluster::new().await;
+    let body = json!({"name": "x", "url": "http://127.0.0.1:1", "token": "t".repeat(30)});
+    let post = |b: Value| {
+        let port = c.port;
+        async move { raw(port, "POST", "/pool/register", Some(&b), &[]).await.0 }
+    };
+    assert_eq!(post(body.clone()).await, 403);
+    assert_eq!(post(json!({"name": "x", "url": "http://127.0.0.1:1", "token": "t".repeat(30), "invite": "bri_forged"})).await, 403);
+    let inv = c.db.create_invite(1, 1.0, false).unwrap();
+    let mut with = body.clone();
+    with["invite"] = json!(inv);
+    assert_eq!(post(with.clone()).await, 200);
+    with["name"] = json!("y");
+    assert_eq!(post(with).await, 403);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_invite_rejected() {
+    let mut c = Cluster::new().await;
+    let inv = c.db.create_invite(1, -1.0, false).unwrap();
+    let body =
+        json!({"name": "x", "url": "http://127.0.0.1:1", "token": "t".repeat(30), "invite": inv});
+    assert_eq!(
+        raw(c.port, "POST", "/pool/register", Some(&body), &[])
+            .await
+            .0,
+        403
+    );
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn name_cannot_be_hijacked_without_its_token() {
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    let inv = c.db.create_invite(1, 1.0, false).unwrap();
+    let body =
+        json!({"name": "a", "url": "http://127.0.0.1:2", "token": "z".repeat(30), "invite": inv});
+    assert_eq!(
+        raw(c.port, "POST", "/pool/register", Some(&body), &[])
+            .await
+            .0,
+        403
+    );
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leave_needs_the_members_token() {
+    let mut c = Cluster::new().await;
+    let tok = c.add("a").await.token();
+    let b = json!({"name": "a"});
+    assert_eq!(
+        raw(c.port, "POST", "/pool/leave", Some(&b), &[]).await.0,
+        401
+    );
+    assert_eq!(
+        raw(c.port, "POST", "/pool/leave", Some(&b), &bearer("wrong"))
+            .await
+            .0,
+        401
+    );
+    assert!(c.db.member("a").is_some());
+    assert_eq!(
+        raw(c.port, "POST", "/pool/leave", Some(&b), &bearer(&tok))
+            .await
+            .0,
+        200
+    );
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_quota_enforced() {
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    c.refresh().await;
+    let k =
+        c.db.create_key(
+            "limited",
+            barnraise::db::NewKey {
+                daily_requests: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut got = vec![];
+    for _ in 0..3 {
+        got.push(c.request(&chat(), Some(&k), &[]).await.0);
+    }
+    assert_eq!(got, [200, 200, 429]);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn token_quota_enforced() {
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    c.refresh().await;
+    // each request spends 7 + 4 = 11
+    let k =
+        c.db.create_key(
+            "small",
+            barnraise::db::NewKey {
+                daily_tokens: 15,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut got = vec![];
+    for _ in 0..3 {
+        got.push(c.request(&chat(), Some(&k), &[]).await.0);
+    }
+    assert_eq!(got, [200, 200, 429]);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoked_key_stops_working() {
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    c.refresh().await;
+    let k = c.db.create_key("temp", Default::default()).unwrap();
+    assert_eq!(c.request(&chat(), Some(&k), &[]).await.0, 200);
+    c.db.revoke_key("temp");
+    assert_eq!(c.request(&chat(), Some(&k), &[]).await.0, 401);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn per_key_concurrency_cap() {
+    let mut c = Cluster::new().await;
+    c.add_with(
+        "a",
+        AddOpts {
+            max_concurrent: 4,
+            backend: bo(|b| b.delay = 0.6),
+            ..Default::default()
+        },
+    )
+    .await;
+    c.refresh().await;
+    let k =
+        c.db.create_key(
+            "greedy",
+            barnraise::db::NewKey {
+                max_concurrent: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let body = chat();
+    let (a, b) = tokio::join!(
+        c.request(&body, Some(&k), &[]),
+        c.request(&body, Some(&k), &[])
+    );
+    let mut out = [a.0, b.0];
+    out.sort();
+    assert_eq!(out, [200, 429]);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_are_stored_hashed() {
+    let mut c = Cluster::new().await;
+    let secret = c.db.create_key("secretive", Default::default()).unwrap();
+    assert!(!contains(&db_bytes(c.dir.path()), secret.as_bytes()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&c.db.path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_local_key_routes_only_to_own_machines() {
+    let mut c = Cluster::new().await;
+    c.add_with(
+        "friend",
+        AddOpts {
+            backend: bo(|b| b.loaded = vec!["m1"]),
+            ..Default::default()
+        },
+    )
+    .await; // would win on ranking
+    c.add_with(
+        "mine",
+        AddOpts {
+            own: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    c.refresh().await;
+    let k =
+        c.db.create_key(
+            "private",
+            barnraise::db::NewKey {
+                keep_local: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for _ in 0..4 {
+        let (s, h, _) = c.request(&chat(), Some(&k), &[]).await;
+        assert!(s == 200 && h["x-barnraise-member"] == "mine");
+    }
+    assert_eq!(c.members["friend"].backend.requests(), 0);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_local_header_and_no_fallback() {
+    let mut c = Cluster::new().await;
+    c.add("friend").await;
+    c.refresh().await;
+    let (s, _, body) = c
+        .request(&chat(), None, &[("X-Barnraise-Keep-Local", "1")])
+        .await;
+    assert!(s == 404 && contains(&body, b"your own machines"));
+    assert_eq!(c.members["friend"].backend.requests(), 0);
+    assert_eq!(c.chat().await.0, 200); // without the flag the friend serves it
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_local_hides_other_members_models() {
+    let mut c = Cluster::new().await;
+    c.add_with(
+        "friend",
+        AddOpts {
+            backend: bo(|b| b.has = vec!["fm"]),
+            ..Default::default()
+        },
+    )
+    .await;
+    c.add_with(
+        "mine",
+        AddOpts {
+            own: true,
+            backend: bo(|b| b.has = vec!["mm"]),
+            ..Default::default()
+        },
+    )
+    .await;
+    c.refresh().await;
+    let (_, d) = c
+        .get("/v1/models", &[("X-Barnraise-Keep-Local", "1")])
+        .await;
+    assert_eq!(d["data"].as_array().unwrap().len(), 1);
+    assert_eq!(d["data"][0]["id"], "mm");
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_only_is_respected() {
+    let mut c = Cluster::new().await;
+    let idle = Arc::new(std::sync::Mutex::new(Some(10.0)));
+    let m = c
+        .add_with(
+            "a",
+            AddOpts {
+                idle_only: 300,
+                idle: idle.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    let (port, tok) = (m.port, m.token());
+    c.refresh().await;
+    assert_eq!(c.chat().await.0, 503); // owner is at the keyboard
+    // the agent itself refuses, not just the pool
+    let (s, data) = raw(
+        port,
+        "POST",
+        "/v1/chat/completions",
+        Some(&chat()),
+        &bearer(&tok),
+    )
+    .await;
+    assert!(s == 503 && contains(&data, b"owner is using"));
+    assert_eq!(c.members["a"].backend.requests(), 0);
+    *idle.lock().unwrap() = Some(900.0);
+    c.refresh().await;
+    assert_eq!(c.chat().await.0, 200);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_only_fails_closed_when_idle_unknown() {
+    let mut c = Cluster::new().await;
+    c.add_with(
+        "a",
+        AddOpts {
+            idle_only: 300,
+            idle: Arc::new(std::sync::Mutex::new(None)),
+            ..Default::default()
+        },
+    )
+    .await;
+    c.refresh().await;
+    assert_eq!(c.chat().await.0, 503);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schedule_is_respected() {
+    let at = |d, h, m| {
+        NaiveDate::from_ymd_opt(2026, 1, d)
+            .unwrap()
+            .and_hms_opt(h, m, 0)
+            .unwrap()
+    };
+    let mut c = Cluster::new().await;
+    let clock = Arc::new(std::sync::Mutex::new(at(1, 14, 0)));
+    c.add_with(
+        "a",
+        AddOpts {
+            schedule: Some("22:00-07:00"),
+            now: clock.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+    c.refresh().await;
+    assert_eq!(c.chat().await.0, 503);
+    *clock.lock().unwrap() = at(1, 23, 30);
+    c.refresh().await;
+    assert_eq!(c.chat().await.0, 200);
+    *clock.lock().unwrap() = at(2, 6, 59);
+    c.refresh().await;
+    assert_eq!(c.chat().await.0, 200);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_max_concurrent_enforced() {
+    let mut c = Cluster::new().await;
+    let m = c
+        .add_with(
+            "a",
+            AddOpts {
+                max_concurrent: 1,
+                backend: bo(|b| b.delay = 0.8),
+                ..Default::default()
+            },
+        )
+        .await;
+    let (port, tok) = (m.port, m.token());
+    let body = chat();
+    let one = || async {
+        raw(
+            port,
+            "POST",
+            "/v1/chat/completions",
+            Some(&body),
+            &bearer(&tok),
+        )
+        .await
+        .0
+    };
+    let first = one();
+    let second = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        one().await
+    };
+    let (first, second) = tokio::join!(first, second);
+    let mut out = [first, second];
+    out.sort();
+    assert_eq!(out, [200, 503]);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_member_overflows_to_another() {
+    let mut c = Cluster::new().await;
+    for n in ["a", "b"] {
+        c.add_with(
+            n,
+            AddOpts {
+                max_concurrent: 1,
+                backend: bo(|b| b.delay = 0.8),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    c.refresh().await;
+    let first = c.chat();
+    let second = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        c.chat().await
+    };
+    let (a, b) = tokio::join!(first, second);
+    assert!(a.0 == 200 && b.0 == 200);
+    let mut names = [
+        a.1["x-barnraise-member"].clone(),
+        b.1["x-barnraise-member"].clone(),
+    ];
+    names.sort();
+    assert_eq!(names, ["a", "b"]);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_and_resume() {
+    let mut c = Cluster::new().await;
+    let m = c.add("a").await;
+    let (port, ctl) = (m.port, m.control_token());
+    c.refresh().await;
+    raw(
+        port,
+        "POST",
+        "/barnraise/control/pause",
+        Some(&json!({})),
+        &bearer(&ctl),
+    )
+    .await;
+    c.refresh().await;
+    assert_eq!(c.chat().await.0, 503);
+    raw(
+        port,
+        "POST",
+        "/barnraise/control/resume",
+        Some(&json!({})),
+        &bearer(&ctl),
+    )
+    .await;
+    c.refresh().await;
+    assert_eq!(c.chat().await.0, 200);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_removes_member_at_once() {
+    let mut c = Cluster::new().await;
+    c.add_with(
+        "a",
+        AddOpts {
+            backend: bo(|b| b.loaded = vec!["m1"]),
+            ..Default::default()
+        },
+    )
+    .await;
+    c.add("b").await;
+    c.refresh().await;
+    assert_eq!(c.chat().await.1["x-barnraise-member"], "a");
+    let a = c.members["a"].agent.clone();
+    a.leave().await; // no poll in between: removal must be immediate
+    assert!(c.db.member("a").is_none());
+    for _ in 0..3 {
+        assert_eq!(c.chat().await.1["x-barnraise-member"], "b");
+    }
+    // and the agent refuses by itself even when called directly
+    let (s, data) = raw(
+        c.members["a"].port,
+        "POST",
+        "/v1/chat/completions",
+        Some(&chat()),
+        &bearer(&a.cfg().token),
+    )
+    .await;
+    assert!(s == 503 && contains(&data, b"left the pool"));
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leave_works_when_pool_is_unreachable() {
+    let mut c = Cluster::new().await;
+    let m = c.add("a").await;
+    m.agent.cfg.lock().unwrap().pool_urls = vec!["http://127.0.0.1:9".into()];
+    m.agent.leave().await;
+    assert_eq!(m.agent.evaluate(), (false, "left the pool".to_string()));
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pool_side_removal_is_immediate() {
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    c.refresh().await;
+    c.db.remove_member("a");
+    assert_eq!(c.chat().await.0, 404);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_request_rejected() {
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    let h = [
+        ("Authorization", format!("Bearer {}", c.key)),
+        ("Content-Type", "application/json".into()),
+        ("Content-Length", (50 * 1024 * 1024).to_string()),
+    ];
+    let (s, _, _) = tcp(c.port, "POST", "/v1/chat/completions", &h, b"").await;
+    assert_eq!(s, 413);
+    c.close().await;
+}

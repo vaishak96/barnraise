@@ -1,0 +1,343 @@
+//! Small shared helpers: tokens, hashing, invites, state files, JSON errors, bind addresses.
+
+use axum::Json;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use subtle::ConstantTimeEq;
+
+pub const MAX_BODY: usize = 8 * 1024 * 1024;
+
+/// `^[A-Za-z0-9._-]{1,40}$`
+pub fn valid_name(s: &str) -> bool {
+    (1..=40).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// State directory: `$BARNRAISE_HOME`, else `~/.barnraise` (mode 700).
+pub fn home() -> PathBuf {
+    let p = std::env::var_os("BARNRAISE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".barnraise")))
+        .unwrap_or_else(|| PathBuf::from(".barnraise"));
+    let _ = std::fs::create_dir_all(&p);
+    set_mode(&p, 0o700);
+    p
+}
+
+#[cfg(unix)]
+pub fn set_mode(p: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
+}
+#[cfg(not(unix))]
+pub fn set_mode(_p: &Path, _mode: u32) {}
+
+pub fn new_secret(prefix: &str) -> String {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).expect("system randomness");
+    format!("{prefix}{}", URL_SAFE_NO_PAD.encode(b))
+}
+
+pub fn sha(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Constant-time string comparison.
+pub fn same(a: &str, b: &str) -> bool {
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+pub fn now_ts() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+pub fn read_json_file<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Atomic write, mode 600 (files hold tokens).
+pub fn write_json_file<T: Serialize>(path: &Path, data: &T) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = dir.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("f"),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(data)?)?;
+    set_mode(&tmp, 0o600);
+    std::fs::rename(&tmp, path)
+}
+
+// ---- invites ------------------------------------------------------------
+#[derive(Debug, PartialEq, Eq)]
+pub struct Invite {
+    pub urls: Vec<String>,
+    pub secret: String,
+    pub name: String,
+}
+
+pub fn encode_invite(urls: &[String], secret: &str, pool_name: &str) -> String {
+    let raw = serde_json::json!({"u": urls, "s": secret, "n": pool_name}).to_string();
+    format!("br1_{}", URL_SAFE_NO_PAD.encode(raw))
+}
+
+pub fn decode_invite(code: &str) -> Result<Invite, String> {
+    let code = code.trim();
+    let body = code
+        .strip_prefix("br1_")
+        .ok_or("not a barnraise invite (expected br1_...)")?;
+    let damaged = || "invite code is damaged".to_string();
+    let body = body.trim_end_matches('=');
+    let raw = URL_SAFE_NO_PAD.decode(body).map_err(|_| damaged())?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| damaged())?;
+    let secret = v["s"].as_str().ok_or_else(damaged)?.to_string();
+    let urls = v["u"]
+        .as_array()
+        .ok_or_else(damaged)?
+        .iter()
+        .map(|u| {
+            u.as_str()
+                .map(String::from)
+                .unwrap_or_else(|| u.to_string())
+        })
+        .collect();
+    let name = v["n"].as_str().unwrap_or("").to_string();
+    Ok(Invite { urls, secret, name })
+}
+
+// ---- addresses ------------------------------------------------------------
+/// Address of the primary LAN interface (UDP connect sends no packets).
+pub fn lan_ip() -> Option<String> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("10.255.255.255:9").ok()?;
+    match s.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() => Some(ip.to_string()),
+        _ => None,
+    }
+}
+
+/// 'lan' -> LAN interface address, 'loopback' -> 127.0.0.1, else the literal address.
+pub fn resolve_bind(spec: &str, default: &str) -> String {
+    match spec {
+        "lan" => lan_ip().unwrap_or_else(|| default.to_string()),
+        "loopback" | "local" => "127.0.0.1".into(),
+        other => other.into(),
+    }
+}
+
+/// Split `http(s)://host[:port]` into (host, port).
+pub fn split_url(url: &str) -> Result<(String, u16), String> {
+    let bad = || format!("bad url: {url:?}");
+    let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
+    let default = match scheme {
+        "http" => 80,
+        "https" => 443,
+        _ => return Err(bad()),
+    };
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let auth = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+    if auth.is_empty() {
+        return Err(bad());
+    }
+    if let Some(v6) = auth.strip_prefix('[') {
+        let (h, tail) = v6.split_once(']').ok_or_else(bad)?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p.parse().map_err(|_| bad())?,
+            None => default,
+        };
+        return Ok((h.to_string(), port));
+    }
+    match auth.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() => Ok((h.to_string(), p.parse().map_err(|_| bad())?)),
+        Some(_) => Err(bad()),
+        None => Ok((auth.to_string(), default)),
+    }
+}
+
+pub fn is_loopback(addr: &SocketAddr) -> bool {
+    addr.ip().to_canonical().is_loopback()
+}
+
+// ---- HTTP helpers -------------------------------------------------------
+pub struct ApiError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(status: u16, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(serde_json::json!({"error": {"message": self.message}})),
+        )
+            .into_response()
+    }
+}
+
+pub type ApiResult = Result<Response, ApiError>;
+
+pub fn json_response(status: u16, v: &serde_json::Value) -> Response {
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+        [("content-type", "application/json")],
+        v.to_string(),
+    )
+        .into_response()
+}
+
+pub fn bearer(h: &HeaderMap) -> String {
+    let v = h
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer ") {
+        v[7..].trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
+pub fn header<'a>(h: &'a HeaderMap, name: &str) -> &'a str {
+    h.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
+}
+
+/// Read a request body, refusing anything over `cap` bytes (checked on Content-Length first).
+pub async fn read_body(
+    headers: &HeaderMap,
+    body: axum::body::Body,
+    cap: usize,
+) -> Result<bytes::Bytes, ApiError> {
+    if let Some(v) = headers.get("content-length") {
+        match v.to_str().ok().and_then(|s| s.trim().parse::<i64>().ok()) {
+            None => return Err(ApiError::new(400, "bad Content-Length")),
+            Some(n) if n < 0 || n as usize > cap => {
+                return Err(ApiError::new(413, format!("body over {cap} bytes")));
+            }
+            _ => {}
+        }
+    }
+    axum::body::to_bytes(body, cap)
+        .await
+        .map_err(|_| ApiError::new(413, format!("body over {cap} bytes")))
+}
+
+/// JSON-only bodies: Content-Type must be application/json, the body an object.
+pub async fn read_json(
+    headers: &HeaderMap,
+    body: axum::body::Body,
+    cap: usize,
+) -> Result<serde_json::Map<String, serde_json::Value>, ApiError> {
+    let ctype = header(headers, "content-type")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if ctype != "application/json" {
+        return Err(ApiError::new(415, "Content-Type must be application/json"));
+    }
+    let raw = read_body(headers, body, cap).await?;
+    let v: serde_json::Value = if raw.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_slice(&raw).map_err(|_| ApiError::new(400, "invalid JSON"))?
+    };
+    match v {
+        serde_json::Value::Object(m) => Ok(m),
+        _ => Err(ApiError::new(400, "JSON object expected")),
+    }
+}
+
+/// HTTP client for hops inside a pool: no proxies from the environment, bounded connect time.
+pub fn http_client(connect_secs: f64, read_secs: f64) -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(std::time::Duration::from_secs_f64(connect_secs))
+        .read_timeout(std::time::Duration::from_secs_f64(read_secs))
+        .build()
+        .expect("http client")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invite_roundtrip_and_damage() {
+        let code = encode_invite(&["http://10.0.0.5:8740".into()], "bri_x", "home");
+        assert_eq!(
+            decode_invite(&code).unwrap(),
+            Invite {
+                urls: vec!["http://10.0.0.5:8740".into()],
+                secret: "bri_x".into(),
+                name: "home".into()
+            }
+        );
+        for bad in ["nope", "br1_@@@", "br1_e30"] {
+            assert!(decode_invite(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn python_invites_decode() {
+        // produced by the Python implementation: {"u":["http://a:1"],"s":"bri_s","n":"p"}
+        let code = "br1_eyJ1IjpbImh0dHA6Ly9hOjEiXSwicyI6ImJyaV9zIiwibiI6InAifQ";
+        assert_eq!(decode_invite(code).unwrap().secret, "bri_s");
+    }
+
+    #[test]
+    fn names_and_urls() {
+        assert!(
+            valid_name("a.b_c-9")
+                && !valid_name("")
+                && !valid_name("a b")
+                && !valid_name(&"x".repeat(41))
+        );
+        assert_eq!(
+            split_url("http://127.0.0.1:8740").unwrap(),
+            ("127.0.0.1".into(), 8740)
+        );
+        assert_eq!(split_url("https://h").unwrap(), ("h".into(), 443));
+        assert!(split_url("ftp://h").is_err() && split_url("nonsense").is_err());
+    }
+
+    #[test]
+    fn secrets_and_hashes() {
+        let s = new_secret("br-");
+        assert!(s.starts_with("br-") && s.len() == 3 + 43);
+        assert_eq!(sha("abc").len(), 64);
+        assert!(same("a", "a") && !same("a", "b") && !same("a", "ab"));
+    }
+
+    #[test]
+    fn bearer_parsing() {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer  tok ".parse().unwrap());
+        assert_eq!(bearer(&h), "tok");
+        h.insert("authorization", "Basic x".parse().unwrap());
+        assert_eq!(bearer(&h), "");
+    }
+}

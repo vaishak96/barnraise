@@ -1,0 +1,113 @@
+//! Talk to the local inference backend: Ollama (/api/tags, /api/ps) or llama.cpp llama-server.
+
+use crate::util::split_url;
+use serde_json::Value;
+use std::sync::Mutex;
+use std::time::Duration;
+
+pub struct Backend {
+    pub url: String,
+    kind: Mutex<String>,
+    api_key: Option<String>,
+    client: reqwest::Client,
+}
+
+impl Backend {
+    pub fn new(
+        url: &str,
+        kind: &str,
+        api_key: Option<String>,
+        client: reqwest::Client,
+    ) -> Result<Self, String> {
+        let url = url.trim_end_matches('/').to_string();
+        split_url(&url)?;
+        Ok(Self {
+            url,
+            kind: Mutex::new(kind.to_string()),
+            api_key,
+            client,
+        })
+    }
+
+    pub fn kind(&self) -> String {
+        self.kind.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let mut r = self
+            .client
+            .request(method, format!("{}{path}", self.url))
+            .header("content-type", "application/json");
+        if let Some(k) = &self.api_key {
+            r = r.bearer_auth(k);
+        }
+        r
+    }
+
+    pub async fn get_json(&self, path: &str) -> Option<Value> {
+        let r = self
+            .request(reqwest::Method::GET, path)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .ok()?;
+        if r.status() != 200 {
+            return None;
+        }
+        r.json().await.ok()
+    }
+
+    /// Ollama if /api/tags answers, llama.cpp if /v1/models does; unknown stays "auto".
+    pub async fn detect(&self) -> String {
+        let k = self.kind();
+        if k != "auto" {
+            return k;
+        }
+        let found = if self.get_json("/api/tags").await.is_some() {
+            "ollama"
+        } else if self.get_json("/v1/models").await.is_some() {
+            "llamacpp"
+        } else {
+            return k;
+        };
+        *self.kind.lock().unwrap_or_else(|e| e.into_inner()) = found.to_string();
+        found.to_string()
+    }
+
+    /// Installed model names, or `None` when the backend is unreachable.
+    pub async fn models(&self) -> Option<Vec<String>> {
+        let (path, key) = if self.detect().await == "ollama" {
+            ("/api/tags", ("models", "name"))
+        } else {
+            ("/v1/models", ("data", "id"))
+        };
+        let d = self.get_json(path).await?;
+        Some(
+            d[key.0]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|m| m[key.1].as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Models already in memory. llama-server serves one model, always loaded.
+    pub async fn loaded(&self, installed: &[String]) -> Vec<String> {
+        if self.kind() == "ollama" {
+            let d = self.get_json("/api/ps").await.unwrap_or(Value::Null);
+            d["models"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|m| m["name"].as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            installed.to_vec()
+        }
+    }
+}
