@@ -46,7 +46,7 @@ Threat model and details: [docs/specs/06-security-privacy.md](docs/specs/06-secu
 Python 3.10+. Ollama (or `llama-server`) on every member. Nothing leaves localhost until you say so.
 
 ```bash
-pip install "barnraise[mdns]"     # zeroconf is optional; without it you paste URLs instead of auto-discovery
+pip install "barnraise[mdns] @ git+https://github.com/vaishak96/barnraise"   # not on PyPI yet; zeroconf (mdns) is optional
 
 # on the pool host
 barnraise init --name home

@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>barnraise: many machines, one endpoint</title>
 <meta name="description" content="Pool the computers you and your friends already own into one OpenAI-compatible LLM endpoint. Each owner stays in control.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 18%27%3E%3Cpath d=%27M8 0L0 6v12h6v-6h4v6h6V6z%27 fill=%27%23f2f2f2%27/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
@@ -42,6 +43,46 @@ h1 span{display:block;color:var(--mute)}
   .copy{top:20%}
   .foot{gap:14px 24px;font-size:13px}
 }
+html{scroll-behavior:smooth}
+.wrap{max-width:1080px;margin:0 auto;padding:0 clamp(20px,5vw,40px)}
+.band{padding:clamp(72px,12vh,128px) 0;border-top:1px solid rgba(255,255,255,.08)}
+.kicker{font-size:12px;font-weight:500;letter-spacing:.14em;text-transform:uppercase;color:var(--mute)}
+.band h2{margin-top:12px;font-weight:500;letter-spacing:-.03em;line-height:1.08;font-size:clamp(30px,3vw,46px);max-width:20ch}
+.band h2 span{color:var(--mute)}
+.lead{margin-top:16px;max-width:60ch;color:var(--sub);font-size:clamp(15px,1.1vw,17px);line-height:1.55}
+.grid{display:grid;gap:16px;margin-top:44px}
+.g3{grid-template-columns:repeat(3,1fr)}.g2{grid-template-columns:repeat(2,1fr)}
+.card{padding:24px;border:1px solid rgba(255,255,255,.09);border-radius:14px;background:rgba(255,255,255,.025)}
+.card h3{font-size:16px;font-weight:600;letter-spacing:-.01em}
+.card p{margin-top:8px;color:var(--sub);font-size:14.5px;line-height:1.55}
+.num{display:inline-grid;place-items:center;width:28px;height:28px;margin-bottom:16px;border-radius:50%;border:1px solid rgba(255,255,255,.2);font-size:13px;color:#cfd3dc}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.card code,.lead code,.faq code{font-size:.9em;color:#dfe3ff;background:rgba(255,255,255,.06);padding:1px 6px;border-radius:5px}
+.flow{margin-top:44px;padding:22px 24px;border:1px dashed rgba(255,255,255,.14);border-radius:14px;color:#cfd3dc;font-size:14px;overflow-x:auto;white-space:pre}
+.shot{margin-top:44px;border-radius:14px;border:1px solid rgba(255,255,255,.1);width:100%;height:auto;display:block}
+.warn{margin-top:36px;padding:20px 24px;border-radius:14px;border:1px solid rgba(255,207,90,.35);background:rgba(255,207,90,.06);color:#f3e6c4;font-size:15px;line-height:1.55}
+.warn strong{color:#ffe3a1}
+ul.ticks{list-style:none;margin-top:28px;display:grid;gap:12px;max-width:72ch}
+ul.ticks li{position:relative;padding-left:26px;color:var(--sub);line-height:1.55}
+ul.ticks li::before{content:"";position:absolute;left:4px;top:.6em;width:7px;height:7px;border-radius:50%;background:#a9c8ff;box-shadow:0 0 10px #a9c8ff}
+.code{position:relative;margin-top:36px;border-radius:14px;border:1px solid rgba(255,255,255,.1);background:#070a14}
+.code pre{padding:22px 24px;overflow-x:auto;font-size:13.5px;line-height:1.7;color:#dfe3ff}
+.code pre .c{color:#5f6676}
+.copybtn{position:absolute;top:12px;right:12px;font:500 12px Inter,system-ui,sans-serif;color:#cfd3dc;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);border-radius:999px;padding:5px 12px;cursor:pointer}
+.copybtn:hover{color:#fff;border-color:rgba(255,255,255,.4)}
+.copybtn:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.faq{margin-top:36px;border-top:1px solid rgba(255,255,255,.09)}
+.faq details{border-bottom:1px solid rgba(255,255,255,.09)}
+.faq summary{cursor:pointer;list-style:none;padding:20px 0;font-size:16.5px;font-weight:500;display:flex;justify-content:space-between;gap:16px}
+.faq summary::-webkit-details-marker{display:none}
+.faq summary::after{content:"+";color:var(--mute);font-weight:400}
+.faq details[open] summary::after{content:"\2212"}
+.faq details p{padding:0 0 22px;color:var(--sub);line-height:1.6;max-width:70ch}
+.faq summary:focus-visible{outline:2px solid #fff;outline-offset:4px}
+footer{padding:48px 0 56px;border-top:1px solid rgba(255,255,255,.08);color:var(--mute);font-size:13.5px}
+footer .wrap{display:flex;flex-wrap:wrap;gap:12px 28px;justify-content:space-between}
+footer a{color:#b9bcc4;text-decoration:none}footer a:hover{color:#fff}
+@media (max-width:860px){.g3,.g2{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -49,16 +90,17 @@ h1 span{display:block;color:var(--mute)}
   <canvas id="dots" aria-hidden="true"></canvas>
   <nav>
     <a class="brand" href="./"><svg width="16" height="18" viewBox="0 0 16 18" aria-hidden="true"><path d="M8 0L0 6v12h6v-6h4v6h6V6z" fill="currentColor"/></svg>barnraise</a>
-    <a href="https://github.com/vaishak96/barnraise#quickstart-one-pool-host-two-machines">Quickstart</a>
-    <a href="https://github.com/vaishak96/barnraise#what-it-is-and-is-not">How it works</a>
-    <a href="https://github.com/vaishak96/barnraise/blob/main/docs/specs/06-security-privacy.md">Security</a>
-    <a href="https://github.com/vaishak96/barnraise/blob/main/docs/research.md">Research</a>
+    <a href="#how">How it works</a>
+    <a href="#controls">Owner controls</a>
+    <a href="#trust">Trust</a>
+    <a href="#quickstart">Quickstart</a>
+    <a href="#faq">FAQ</a>
     <a class="pill" href="https://github.com/vaishak96/barnraise">GitHub</a>
   </nav>
   <div class="copy">
     <h1><span>Many machines.</span>One endpoint.</h1>
     <p>Pool the computers you and your friends already own into one OpenAI-compatible LLM endpoint. Each owner stays in control.</p>
-    <div class="cta"><a href="https://github.com/vaishak96/barnraise#quickstart-one-pool-host-two-machines">Raise a pool</a></div>
+    <div class="cta"><a href="#quickstart">Raise a pool</a></div>
   </div>
   <h2 class="sr">Works with</h2>
   <ul class="foot">
@@ -70,6 +112,105 @@ h1 span{display:block;color:var(--mute)}
     <li><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 15c0-7 5-12 14-12-1 9-6 14-13 13l-1 2-2-1z"/></svg>Apache-2.0</li>
   </ul>
 </section>
+<main>
+  <section class="band" id="how"><div class="wrap">
+    <div class="kicker">How it works</div>
+    <h2>Each request goes to <span>one machine that can serve it.</span></h2>
+    <p class="lead">Every member keeps running Ollama or a llama.cpp server. barnraise sends each whole request to the best available machine that has the model you asked for, with health checks, failover and streaming. Point any OpenAI client at the pool.</p>
+    <div class="grid g3">
+      <div class="card"><span class="num">1</span><h3>Start a pool</h3><p>One machine runs the pool. It holds the keys, the quotas and the ledger, and binds to <code>127.0.0.1</code> until you say otherwise.</p></div>
+      <div class="card"><span class="num">2</span><h3>Invite machines</h3><p>Print an invite code and send it privately. A member joins with it, chooses which models to share, and its agent registers with the pool.</p></div>
+      <div class="card"><span class="num">3</span><h3>Call one endpoint</h3><p>Use <code>/v1/chat/completions</code> with your API key. The response header <code>X-Barnraise-Member</code> says who served it.</p></div>
+    </div>
+    <div class="flow">your tools  --(API key)-->  POOL  --(agent token)-->  member agent  -->  Ollama / llama-server (localhost only)</div>
+    <ul class="ticks">
+      <li><strong>Routing:</strong> a member must list the model, be healthy, be accepting and have a free slot. Among those, the least loaded wins, and a machine with the model already loaded is preferred.</li>
+      <li><strong>Failover:</strong> if a member dies or errors before the first byte, the request moves to another member. <code>X-Barnraise-Attempts</code> above 1 means that happened.</li>
+      <li><strong>Discovery:</strong> on a LAN, agents announce themselves over mDNS (names and ports only, never secrets). Off the LAN, bring your own Tailscale.</li>
+    </ul>
+  </div></section>
+
+  <section class="band" id="controls"><div class="wrap">
+    <div class="kicker">Owner controls</div>
+    <h2>Your machine, <span>your switches.</span></h2>
+    <p class="lead">Every owner keeps control of their own computer. None of these settings can be changed by the pool.</p>
+    <div class="grid g3">
+      <div class="card"><h3>Pause and leave</h3><p><code>pause</code> stops new work at once. <code>leave</code> stops serving and removes the machine from the pool, even if the pool is unreachable.</p></div>
+      <div class="card"><h3>Idle-only</h3><p>On macOS, serve only after the keyboard and mouse have been idle for a set time. When idle time is unknown, it refuses.</p></div>
+      <div class="card"><h3>Schedule</h3><p>Share only in set hours, for example <code>--schedule 22:00-07:00</code>.</p></div>
+      <div class="card"><h3>Max concurrent</h3><p>Cap how many requests your machine runs at the same time.</p></div>
+      <div class="card"><h3>Model allowlist</h3><p>Share only the models you choose with <code>--models</code>, or all of them with <code>--all-models</code>.</p></div>
+      <div class="card"><h3>Keep local</h3><p>A key or request marked keep-local is routed only to machines you marked as yours. It never falls back to others; it fails instead.</p></div>
+    </div>
+  </div></section>
+
+  <section class="band" id="fair"><div class="wrap">
+    <div class="kicker">Fair use</div>
+    <h2>Keys, quotas <span>and a ledger.</span></h2>
+    <p class="lead">Each person gets their own API key with a daily token quota, a daily request quota and a concurrency cap. The ledger records token counts per key and per member, never prompt text. The local dashboard shows members, load, models and usage per key.</p>
+    <img class="shot" src="dashboard.png" alt="The barnraise dashboard in a black-and-white terminal style: two members accepting, one model, and usage for one API key." width="1400" height="957">
+  </div></section>
+
+  <section class="band" id="trust"><div class="wrap">
+    <div class="kicker">Trust and privacy</div>
+    <h2>Pool only with <span>people you trust.</span></h2>
+    <div class="warn"><strong>Every member machine can read the prompts it serves and the answers it produces.</strong> The model runs on their computer, and barnraise cannot hide that. A member could also log prompts, return wrong answers, or lie about which model it runs. Do not send secrets or client data to a pool whose members you would not hand them to.</div>
+    <ul class="ticks">
+      <li>A token is required on every hop. There is no open proxy.</li>
+      <li>Invites work once and expire after 24 hours by default.</li>
+      <li>API keys are stored hashed. The ledger never stores prompt text.</li>
+      <li>The dashboard listens on loopback only and rejects requests from other hosts and origins.</li>
+      <li>Traffic between machines is plain HTTP in v0.1, so use it on a trusted LAN or over a VPN such as Tailscale.</li>
+    </ul>
+  </div></section>
+
+  <section class="band" id="not"><div class="wrap">
+    <div class="kicker">What it is not</div>
+    <h2>Request pooling, <span>not model sharding.</span></h2>
+    <p class="lead">A model must fit on one member. To run one huge model across several machines, use a sharding tool such as <a href="https://github.com/exo-explore/exo" style="color:#dfe3ff">exo</a>, <a href="https://github.com/bigscience-workshop/petals" style="color:#dfe3ff">Petals</a> or llama.cpp RPC. barnraise trades model size for simplicity and per-owner control: N machines serve N requests at once, and a dead one is routed around.</p>
+  </div></section>
+
+  <section class="band" id="quickstart"><div class="wrap">
+    <div class="kicker">Quickstart</div>
+    <h2>One pool host, <span>two machines.</span></h2>
+    <p class="lead">Python 3.10 or newer, and Ollama (or <code>llama-server</code>) on every member. Nothing leaves localhost until you say so.</p>
+    <div class="code"><button class="copybtn" type="button">Copy</button><pre id="qs"><span class="c"># install (not on PyPI yet)</span>
+pip install "barnraise[mdns] @ git+https://github.com/vaishak96/barnraise"
+
+<span class="c"># on the pool host</span>
+barnraise init --name home
+barnraise keys create me --daily-tokens 200000
+barnraise serve --bind lan
+barnraise invite --own --url http://&lt;lan-ip&gt;:8740
+
+<span class="c"># on each member</span>
+barnraise join br1_... --models qwen3.5:4b --max-concurrent 1 --idle-only
+barnraise agent
+
+<span class="c"># use it</span>
+curl http://&lt;lan-ip&gt;:8740/v1/chat/completions \
+  -H "Authorization: Bearer br-..." -H "Content-Type: application/json" \
+  -d '{"model":"qwen3.5:4b","messages":[{"role":"user","content":"hello"}]}'</pre></div>
+  </div></section>
+
+  <section class="band" id="faq"><div class="wrap">
+    <div class="kicker">FAQ</div>
+    <h2>Questions.</h2>
+    <div class="faq">
+      <details><summary>Why not just use a load balancer?</summary><p>Tools such as LiteLLM or Olla assume one operator who edits a config. barnraise adds invite joining, LAN discovery, controls that stay with each owner, per-key quotas and a ledger.</p></details>
+      <details><summary>Does it make a single request faster?</summary><p>No. Each request runs on one machine, so its speed is that machine's speed. The pool lets more requests run at once and routes around busy or dead machines.</p></details>
+      <details><summary>What happens if a machine dies mid-answer?</summary><p>Before the first byte, the request moves to another member and the client never notices. After streaming has started, the client gets an error event and can retry.</p></details>
+      <details><summary>Can friends outside my home network join?</summary><p>Yes, over a VPN such as Tailscale. barnraise does not run a relay, because a relay would be infrastructure to run and would see every prompt.</p></details>
+      <details><summary>Which clients work?</summary><p>Any OpenAI-compatible client: set the base URL to <code>http://&lt;pool&gt;:8740/v1</code> and use your barnraise key.</p></details>
+    </div>
+  </div></section>
+</main>
+<footer><div class="wrap">
+  <span>barnraise · Apache-2.0 · built by <a href="https://vaishak96.github.io">Vaishak D A</a></span>
+  <span><a href="https://github.com/vaishak96/barnraise">GitHub</a> · <a href="https://github.com/vaishak96/barnraise/blob/main/docs/research.md">Research</a> · <a href="https://github.com/vaishak96/barnraise/blob/main/docs/specs/06-security-privacy.md">Security spec</a></span>
+  <span>Hands: Michelangelo, <i>The Creation of Adam</i> (public domain)</span>
+</div></footer>
+
 <script>
 (() => {
   // Hands: Michelangelo, The Creation of Adam (public domain), background removed. Sheet is 1420x420.
@@ -173,7 +314,11 @@ h1 span{display:block;color:var(--mute)}
   };
   img.src = 'hands.png';
   resize(); addEventListener('resize', () => { resize(); if (reduce) render(1); });
-  if (!reduce) { const t0 = performance.now(); const loop = now => { render((now - t0) / 1000); requestAnimationFrame(loop); }; requestAnimationFrame(loop); }
+  let visible = true;
+  new IntersectionObserver(e => { visible = e[0].isIntersecting; }).observe(cv);
+  if (!reduce) { const t0 = performance.now(); const loop = now => { if (visible) render((now - t0) / 1000); requestAnimationFrame(loop); }; requestAnimationFrame(loop); }
+  const cb = document.querySelector('.copybtn');
+  cb.addEventListener('click', () => navigator.clipboard.writeText(document.getElementById('qs').innerText.replace(/^# .*\n/gm, '')).then(() => { cb.textContent = 'Copied'; setTimeout(() => cb.textContent = 'Copy', 1500); }));
 })();
 </script>
 </body>
