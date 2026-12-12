@@ -57,3 +57,11 @@ Why 60 bits is enough:
 - The fetched invite stays inside the app process; the page only sees the pool name, the four words and the fingerprint.
 
 Tests: `tests/app.rs` (success, reuse, expiry, brute-force lockout, CSRF and Origin on the new actions) and the unit tests in `src/joincode.rs`.
+
+## One-window layout (UX pass)
+
+- Tabs: Ask, My machine, Pool, Invite. The app never links to the separate dashboard; the Pool tab carries everything it shows.
+- Ask streams an answer and prints "answered by <machine> · N in + M out = T tokens · S s". The owner's key "app" is made automatically and held in memory; a member pastes the owner's key once.
+- Pool tab per role: the owner sees keys, usage, machines, models and the live feed. A member sees a read-only view fetched over mutual TLS from `GET /pool/overview` (pinned member certificate plus agent token): pool name, machines, models, today's totals, this machine's share and a feed with machine names and token counts only. No key names, per-key usage or prompt text leave the pool. Someone with neither role gets one sentence and Start/Join buttons.
+- Stop, remove and revoke use an inline confirmation that says what will happen. Revoked keys sit in a collapsed "Revoked keys" section.
+- Text is 24 px VT323 (rendered larger than 18 px sans), text colours at #b0b0b0 or brighter, bordered buttons with a hover invert.

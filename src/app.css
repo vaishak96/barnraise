@@ -60,3 +60,4 @@ details>summary{cursor:pointer;padding:.3em 0}
 .tabs button.cur{background:#e8e8e8;color:#000}
 .dim,.hint,th{color:#b0b0b0}
 .bar{width:100px;height:16px}
+@media (max-width:700px){.bigcode{font-size:1.7em;letter-spacing:.04em}.words{font-size:1.3em}}
