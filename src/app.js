@@ -144,8 +144,13 @@ function poolView(v) {
   const kreq = h('input', { type: 'number', value: '0', min: '0' });
   const kconc = h('input', { type: 'number', value: '4', min: '1' });
   const klocal = checkbox('Only my own machines may answer for this key', false);
-  const mem = h('div'), models = h('div'), keys = h('div'), extra = h('div'), live = h('div'), today = h('div', { class: 'stats' });
-  v.append(head,
+  const conf = h('div'), mem = h('div'), models = h('div'), keys = h('div'), extra = h('div'), live = h('div'), today = h('div', { class: 'stats' });
+  const sure = (msg, yes, fn) => {
+    conf.textContent = '';
+    conf.append(h('div', { class: 'err' }, msg, ' ', btn(yes, () => { conf.textContent = ''; go(fn); }), ' ', btn('Cancel', () => { conf.textContent = ''; })));
+    conf.scrollIntoView({ block: 'nearest' });
+  };
+  v.append(head, conf,
     h('h2', {}, 'Keys for apps'),
     h('div', { class: 'card' },
       h('div', { class: 'grid2' }, field('Key name', kname), field('Most requests at once', kconc),
@@ -166,7 +171,7 @@ function poolView(v) {
     head.append(h('div', {}, h('span', { class: 'on' }, p.pool), '  ', h('span', { class: 'dim' }, p.mode === 'local' ? 'this machine only' : p.mode)),
       h('div', {}, 'Address: ', h('span', { class: 'on' }, p.url + '/v1')),
       h('details', {}, h('summary', {}, 'Details'), h('div', {}, 'Fingerprint (a machine joining checks this): ', h('span', { class: 'fp' }, fpFmt(p.fingerprint))), h('div', {}, 'Four check words: ', h('span', { class: 'on' }, S.pool.words || ''))),
-      h('div', { class: 'row' }, btn('Stop pool', () => { if (confirm('Stop the pool? Machines stop serving until you start it again.')) go(() => call('pool-stop')); })));
+      h('div', { class: 'row' }, btn('Stop pool', () => sure('Stop the pool? Every machine stops serving and every app using a key gets errors until you start it again. Nothing is deleted.', 'Yes, stop the pool', () => call('pool-stop')))));
     const rq = p.keys.reduce((n, k) => n + k.requests_today, 0), tk = p.keys.reduce((n, k) => n + k.tokens_today, 0);
     today.textContent = '';
     today.append(h('span', {}, 'Today: '), h('b', {}, rq), ' requests, ', h('b', {}, tk), ' tokens');
@@ -178,19 +183,25 @@ function poolView(v) {
         m.accepting ? 'accepting' : (m.healthy ? 'refusing: ' + m.reason : 'down: ' + m.reason),
         m.own ? 'yes' : 'no', [bar(m.in_flight, m.max_concurrent), ` ${m.in_flight}/${m.max_concurrent}`],
         m.latency_ms == null ? '-' : m.latency_ms + ' ms', `${m.served.requests} requests, ${m.served.tokens} tokens`,
-        m.models.join(', '), btn('remove', () => { if (confirm('Remove ' + m.name + '?')) go(() => call('member-remove', { name: m.name })); })]))
+        m.models.join(', '), btn('Remove', () => sure(`Remove the machine "${m.name}" from the pool? It stops serving at once and needs a new join code to come back. Its past usage stays in the totals.`, 'Yes, remove it', () => call('member-remove', { name: m.name })))]))
       : h('div', { class: 'dim' }, 'No machines yet. Go to Invite and send the code to a friend.'));
     const by = {};
     p.members.forEach(m => m.models.forEach(x => { by[x] = by[x] || { n: 0, w: 0 }; if (m.accepting) by[x].n++; if (m.accepting && m.loaded.includes(x)) by[x].w++; }));
     models.textContent = '';
     models.append(Object.keys(by).length ? table(['model', 'machines that have it', 'ready to answer now'], Object.keys(by).sort().map(k => [k, by[k].n, by[k].w])) : h('div', { class: 'dim' }, 'No models yet. They appear when a machine joins and shares one.'));
     keys.textContent = '';
-    keys.append(h('h2', {}, 'Keys'), p.keys.length ? table(['key', 'tokens today', 'requests today', 'daily limit', 'own machines only', 'tokens in total', 'waiting', 'longest wait', ''],
-      p.keys.map(k => [k.name + (k.revoked ? ' (revoked)' : ''), k.tokens_today, k.requests_today,
-        (k.daily_tokens ? k.daily_tokens + ' tokens' : 'no token limit') + ', ' + (k.daily_requests ? k.daily_requests + ' requests' : 'no request limit'),
-        k.keep_local ? 'yes' : 'no', k.tokens_total, k.queued, k.queued ? (k.oldest_wait_ms / 1000).toFixed(1) + ' s' : '-',
-        k.revoked ? '' : btn('revoke', () => { if (confirm('Revoke key ' + k.name + '?')) go(() => call('key-revoke', { name: k.name })); })]))
+    const row = k => [k.name, k.tokens_today, k.requests_today,
+      (k.daily_tokens ? k.daily_tokens + ' tokens' : 'no token limit') + ', ' + (k.daily_requests ? k.daily_requests + ' requests' : 'no request limit'),
+      k.keep_local ? 'yes' : 'no', k.tokens_total, k.queued, k.queued ? (k.oldest_wait_ms / 1000).toFixed(1) + ' s' : '-',
+      k.revoked ? '' : btn('Revoke', () => sure(`Revoke the key "${k.name}"? Any app using it stops working at once, and this cannot be undone. You can make a new key.`, 'Yes, revoke it', () => call('key-revoke', { name: k.name })))];
+    const head7 = ['key', 'tokens today', 'requests today', 'daily limit', 'own machines only', 'tokens in total', 'waiting', 'longest wait', ''];
+    const live7 = p.keys.filter(k => !k.revoked), dead = p.keys.filter(k => k.revoked);
+    const rev = h('details', {}, h('summary', {}, `Revoked keys (${dead.length})`), table(head7, dead.map(row)));
+    if (ui.revOpen) rev.open = true;
+    rev.addEventListener('toggle', () => { ui.revOpen = rev.open; });
+    keys.append(h('h2', {}, 'Keys'), live7.length ? table(head7, live7.map(row))
       : h('div', { class: 'dim' }, 'No keys yet. Make one under Keys for apps so a program can use this pool.'),
+      dead.length ? rev : h('span'),
       h('div', { class: 'dim' }, `Waiting line: ${p.queue.depth} requests waiting now; each key can have ${p.queue.cap_per_key} waiting, each for up to ${p.queue.max_wait_s} s.`));
     extra.textContent = '';
     const sh = p.shard, sb = p.standby || {};
