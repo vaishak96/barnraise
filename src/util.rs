@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
 
 pub const MAX_BODY: usize = 8 * 1024 * 1024;
+/// How long a client may take to deliver a request body.
+pub const BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// `^[A-Za-z0-9._-]{1,40}$`
 pub fn valid_name(s: &str) -> bool {
@@ -21,10 +23,19 @@ pub fn valid_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// State directory: `$BARNRAISE_HOME`, else `~/.barnraise` (mode 700).
+static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// `--home DIR` (set once, before any state is touched).
+pub fn set_home(p: PathBuf) {
+    let _ = HOME.set(p);
+}
+
+/// State directory: `--home`, else `$BARNRAISE_HOME`, else `~/.barnraise` (mode 700).
 pub fn home() -> PathBuf {
-    let p = std::env::var_os("BARNRAISE_HOME")
-        .map(PathBuf::from)
+    let p = HOME
+        .get()
+        .cloned()
+        .or_else(|| std::env::var_os("BARNRAISE_HOME").map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".barnraise")))
         .unwrap_or_else(|| PathBuf::from(".barnraise"));
     let _ = std::fs::create_dir_all(&p);
@@ -46,11 +57,15 @@ pub fn new_secret(prefix: &str) -> String {
     format!("{prefix}{}", URL_SAFE_NO_PAD.encode(b))
 }
 
-pub fn sha(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
+pub fn sha_bytes(data: &[u8]) -> String {
+    Sha256::digest(data)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+pub fn sha(text: &str) -> String {
+    sha_bytes(text.as_bytes())
 }
 
 /// Constant-time string comparison.
@@ -88,10 +103,12 @@ pub struct Invite {
     pub urls: Vec<String>,
     pub secret: String,
     pub name: String,
+    /// SHA-256 fingerprint of the pool's certificate, bound into the invite ("" in old invites).
+    pub fp: String,
 }
 
-pub fn encode_invite(urls: &[String], secret: &str, pool_name: &str) -> String {
-    let raw = serde_json::json!({"u": urls, "s": secret, "n": pool_name}).to_string();
+pub fn encode_invite(urls: &[String], secret: &str, pool_name: &str, fp: &str) -> String {
+    let raw = serde_json::json!({"u": urls, "s": secret, "n": pool_name, "f": fp}).to_string();
     format!("br1_{}", URL_SAFE_NO_PAD.encode(raw))
 }
 
@@ -116,7 +133,13 @@ pub fn decode_invite(code: &str) -> Result<Invite, String> {
         })
         .collect();
     let name = v["n"].as_str().unwrap_or("").to_string();
-    Ok(Invite { urls, secret, name })
+    let fp = v["f"].as_str().unwrap_or("").to_string();
+    Ok(Invite {
+        urls,
+        secret,
+        name,
+        fp,
+    })
 }
 
 // ---- addresses ------------------------------------------------------------
@@ -239,9 +262,12 @@ pub async fn read_body(
             _ => {}
         }
     }
-    axum::body::to_bytes(body, cap)
-        .await
-        .map_err(|_| ApiError::new(413, format!("body over {cap} bytes")))
+    // a client that stops sending mid-body is cut off (slowloris)
+    match tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, cap)).await {
+        Ok(Ok(b)) => Ok(b),
+        Ok(Err(_)) => Err(ApiError::new(413, format!("body over {cap} bytes"))),
+        Err(_) => Err(ApiError::new(408, "request body too slow")),
+    }
 }
 
 /// JSON-only bodies: Content-Type must be application/json, the body an object.
@@ -273,6 +299,7 @@ pub async fn read_json(
 
 /// HTTP client for hops inside a pool: no proxies from the environment, bounded connect time.
 pub fn http_client(connect_secs: f64, read_secs: f64) -> reqwest::Client {
+    crate::tls::init();
     reqwest::Client::builder()
         .no_proxy()
         .connect_timeout(std::time::Duration::from_secs_f64(connect_secs))
@@ -287,13 +314,19 @@ mod tests {
 
     #[test]
     fn invite_roundtrip_and_damage() {
-        let code = encode_invite(&["http://10.0.0.5:8740".into()], "bri_x", "home");
+        let code = encode_invite(
+            &["https://10.0.0.5:8740".into()],
+            "bri_x",
+            "home",
+            &"a".repeat(64),
+        );
         assert_eq!(
             decode_invite(&code).unwrap(),
             Invite {
-                urls: vec!["http://10.0.0.5:8740".into()],
+                urls: vec!["https://10.0.0.5:8740".into()],
                 secret: "bri_x".into(),
-                name: "home".into()
+                name: "home".into(),
+                fp: "a".repeat(64)
             }
         );
         for bad in ["nope", "br1_@@@", "br1_e30"] {
@@ -305,7 +338,12 @@ mod tests {
     fn python_invites_decode() {
         // produced by the Python implementation: {"u":["http://a:1"],"s":"bri_s","n":"p"}
         let code = "br1_eyJ1IjpbImh0dHA6Ly9hOjEiXSwicyI6ImJyaV9zIiwibiI6InAifQ";
-        assert_eq!(decode_invite(code).unwrap().secret, "bri_s");
+        let i = decode_invite(code).unwrap();
+        assert_eq!(
+            (i.secret.as_str(), i.fp.as_str()),
+            ("bri_s", ""),
+            "old invites carry no fingerprint"
+        );
     }
 
     #[test]

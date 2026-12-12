@@ -11,7 +11,7 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS members(
   name TEXT PRIMARY KEY, url TEXT NOT NULL, token TEXT NOT NULL, own INTEGER NOT NULL DEFAULT 0,
-  joined REAL NOT NULL);
+  joined REAL NOT NULL, fp TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS keys(
   id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, hash TEXT UNIQUE NOT NULL,
   daily_tokens INTEGER NOT NULL DEFAULT 0, daily_requests INTEGER NOT NULL DEFAULT 0,
@@ -38,6 +38,8 @@ pub struct Member {
     pub url: String,
     pub token: String,
     pub own: bool,
+    /// SHA-256 of the member's pinned certificate (hex).
+    pub fp: String,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +116,16 @@ impl Db {
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         conn.execute_batch(SCHEMA)?;
+        // databases created by the Python version have no `fp` column
+        let has_fp: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('members') WHERE name='fp'")?
+            .exists([])?;
+        if !has_fp {
+            conn.execute(
+                "ALTER TABLE members ADD COLUMN fp TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         set_mode(path, 0o600);
         Ok(Db {
             path: path.to_path_buf(),
@@ -149,6 +161,7 @@ impl Db {
             url: r.get("url")?,
             token: r.get("token")?,
             own: r.get::<_, i64>("own")? != 0,
+            fp: r.get("fp")?,
         })
     }
 
@@ -174,13 +187,25 @@ impl Db {
             .flatten()
     }
 
-    pub fn upsert_member(&self, name: &str, url: &str, token: &str, own: bool) -> R<()> {
+    pub fn upsert_member(&self, m: &Member) -> R<()> {
         self.c().execute(
-            "INSERT INTO members(name,url,token,own,joined) VALUES(?,?,?,?,?) \
-             ON CONFLICT(name) DO UPDATE SET url=excluded.url, token=excluded.token",
-            params![name, url, token, own as i64, now_ts()],
+            "INSERT INTO members(name,url,token,own,joined,fp) VALUES(?,?,?,?,?,?) \
+             ON CONFLICT(name) DO UPDATE SET url=excluded.url, token=excluded.token, fp=excluded.fp",
+            params![m.name, m.url, m.token, m.own as i64, now_ts(), m.fp],
         )?;
         Ok(())
+    }
+
+    /// Is `fp` the pinned certificate of any member? (TLS client-certificate check.)
+    pub fn has_member_fp(&self, fp: &str) -> bool {
+        !fp.is_empty()
+            && self
+                .c()
+                .query_row("SELECT 1 FROM members WHERE fp=?", [fp], |_| Ok(()))
+                .optional()
+                .ok()
+                .flatten()
+                .is_some()
     }
 
     pub fn remove_member(&self, name: &str) -> bool {

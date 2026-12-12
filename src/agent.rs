@@ -1,9 +1,16 @@
 //! Member agent: enforces the owner's rules in front of a local Ollama / llama.cpp backend.
+//!
+//! Two ways to be reachable: `tunnel` (default) dials OUT to the pool and keeps one mutual-TLS
+//! HTTP/2 connection open, so the machine needs no open port; `listen` serves mutual TLS on a
+//! LAN address and the pool dials in. Either way only the pool's pinned certificate gets in.
 
 use crate::backend::Backend;
 use crate::discover;
 use crate::idle::{idle_seconds, in_schedule};
+use crate::shard::AgentShard;
+use crate::tls::{self, Identity, TUNNEL_ALPN, allow_one};
 use crate::util::*;
+use crate::{link, serve};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Request, State};
@@ -19,7 +26,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -36,8 +44,11 @@ fn auto() -> String {
 fn one() -> usize {
     1
 }
+fn default_mode() -> String {
+    "listen".into()
+}
 
-/// `agent.json`: same keys and meaning as the Python implementation.
+/// `agent.json`: same keys and meaning as the Python implementation, plus the TLS and shard fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentCfg {
     pub name: String,
@@ -74,6 +85,25 @@ pub struct AgentCfg {
     pub registered: bool,
     #[serde(default)]
     pub timeout: Option<f64>,
+    /// SHA-256 of the pool's certificate, from the invite: the only certificate this agent
+    /// will talk to, as a server or as a tunnel peer.
+    #[serde(default)]
+    pub pool_fp: String,
+    /// "tunnel": dial out to the pool, no open port. "listen": the pool dials this agent.
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    /// The owner opted in to take part in a sharded model (`--allow-shard`).
+    #[serde(default)]
+    pub allow_shard: bool,
+    /// Most memory (MB) this machine offers to a shard (`--shard-mem`).
+    #[serde(default)]
+    pub shard_mem: Option<u64>,
+    /// Path of llama.cpp's `rpc-server` (default: found on PATH).
+    #[serde(default)]
+    pub rpc_bin: Option<String>,
+    /// Use an `rpc-server` the owner already runs on this loopback port instead of starting one.
+    #[serde(default)]
+    pub rpc_port: Option<u16>,
 }
 
 type IdleFn = Box<dyn Fn() -> Option<f64> + Send + Sync>;
@@ -86,14 +116,17 @@ pub struct Agent {
     save: SaveFn,
     idle_fn: IdleFn,
     now_fn: NowFn,
-    backend: Backend,
-    client: reqwest::Client,
+    pub backend: Backend,
+    pub identity: Identity,
     in_flight: Mutex<usize>,
     pub registered: AtomicBool,
+    pub tunnel_up: AtomicBool,
+    pub tunnel_error: Mutex<String>,
     pub register_error: Mutex<String>,
     stop: Notify,
     stopped: AtomicBool,
     pub announcement: Mutex<Option<discover::Announcement>>,
+    pub shard: AgentShard,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -103,6 +136,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Agent {
     pub fn new(
         cfg: AgentCfg,
+        identity: Identity,
         save: SaveFn,
         idle_fn: IdleFn,
         now_fn: NowFn,
@@ -121,20 +155,24 @@ impl Agent {
             idle_fn,
             now_fn,
             backend,
-            client: http_client(5.0, 5.0),
+            identity,
             in_flight: Mutex::new(0),
+            tunnel_up: AtomicBool::new(false),
+            tunnel_error: Mutex::new(String::new()),
             register_error: Mutex::new(String::new()),
             stop: Notify::new(),
             stopped: AtomicBool::new(false),
             announcement: Mutex::new(None),
+            shard: AgentShard::default(),
         }))
     }
 
     /// Real idle source, wall clock, persists to `agent.json`.
-    pub fn standard(cfg: AgentCfg) -> Result<Arc<Self>, String> {
+    pub fn standard(cfg: AgentCfg, identity: Identity) -> Result<Arc<Self>, String> {
         let path = agent_file();
         Self::new(
             cfg,
+            identity,
             Box::new(move |c| {
                 let _ = write_json_file(&path, c);
             }),
@@ -200,8 +238,7 @@ impl Agent {
 
     pub async fn info(&self) -> Value {
         let (mut ok, mut reason) = self.evaluate();
-        let installed = self.backend.models().await;
-        let (models, loaded) = match installed {
+        let (models, loaded) = match self.backend.models().await {
             Some(i) => {
                 let names = self.allow(i);
                 let loaded = self.backend.loaded(&names).await;
@@ -214,10 +251,14 @@ impl Agent {
                 (vec![], vec![])
             }
         };
+        if !ok {
+            self.shard.stop(); // a machine that is paused, busy or outside its schedule leaves any shard
+        }
         let c = lock(&self.cfg);
         json!({"name": c.name, "version": VERSION, "backend": self.backend.kind(), "models": models,
                "loaded": loaded, "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent,
-               "accepting": ok, "reason": reason})
+               "accepting": ok, "reason": reason,
+               "shard": {"allowed": c.allow_shard, "mem_mb": c.shard_mem, "active": self.shard.active()}})
     }
 
     fn acquire(self: &Arc<Self>) -> Result<Slot, ApiError> {
@@ -233,46 +274,60 @@ impl Agent {
         Ok(Slot(Some(self.clone())))
     }
 
-    // ---- registration with the pool ---------------------------------
-    pub fn pool_urls(&self) -> Vec<String> {
-        let c = lock(&self.cfg);
+    // ---- pool links ----------------------------------------------------
+    /// Pool addresses from the invite, or found by mDNS when the invite carried none.
+    async fn pool_urls(&self) -> Vec<String> {
+        let c = self.cfg();
         if !c.pool_urls.is_empty() {
-            return c.pool_urls.clone();
+            return c.pool_urls;
         }
-        let want = c.pool_name.clone();
-        drop(c);
-        discover::browse("pool", 3.0)
-            .into_iter()
-            .filter(|s| want.is_empty() || s.name == want)
-            .map(|s| format!("http://{}:{}", s.host, s.port))
-            .collect()
+        tokio::task::spawn_blocking(move || {
+            discover::browse("pool", 3.0)
+                .into_iter()
+                .filter(|s| c.pool_name.is_empty() || s.name == c.pool_name)
+                .map(|s| format!("https://{}:{}", s.host, s.port))
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// HTTP client for one pool URL: https is pinned to the invite's fingerprint; plain http is
+    /// accepted for loopback only.
+    fn pool_client(&self, url: &str) -> Result<reqwest::Client, String> {
+        let (host, _) = split_url(url)?;
+        if url.starts_with("https://") {
+            let fp = self.cfg().pool_fp;
+            if !tls::valid_fp(&fp) {
+                return Err("this machine has no pinned pool certificate (old invite): ask for a new invite".into());
+            }
+            tls::pinned_reqwest(&fp, 5.0, 5.0)
+        } else if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+            Ok(http_client(5.0, 5.0))
+        } else {
+            Err("refusing plain http to a non-loopback pool".into())
+        }
     }
 
     pub async fn register_once(&self) -> bool {
         let c = self.cfg();
-        let mut body = json!({"name": c.name, "url": c.advertise, "token": c.token});
+        let url = if c.mode == "tunnel" {
+            "tunnel".to_string()
+        } else {
+            c.advertise.clone()
+        };
+        let mut body =
+            json!({"name": c.name, "url": url, "token": c.token, "fp": self.identity.fp});
         if let Some(inv) = &c.invite_secret {
             body["invite"] = json!(inv);
         }
-        let urls = if c.pool_urls.is_empty() {
-            tokio::task::spawn_blocking({
-                let want = c.pool_name.clone();
-                move || {
-                    discover::browse("pool", 3.0)
-                        .into_iter()
-                        .filter(|s| want.is_empty() || s.name == want)
-                        .map(|s| format!("http://{}:{}", s.host, s.port))
-                        .collect::<Vec<_>>()
-                }
-            })
-            .await
-            .unwrap_or_default()
-        } else {
-            c.pool_urls.clone()
-        };
-        for url in urls {
-            let Ok(r) = self
-                .client
+        for url in self.pool_urls().await {
+            let Ok(client) = self.pool_client(&url) else {
+                *lock(&self.register_error) =
+                    "no usable pool address (need https with a pinned fingerprint)".into();
+                continue;
+            };
+            let Ok(r) = client
                 .post(format!("{url}/pool/register"))
                 .json(&body)
                 .send()
@@ -293,7 +348,7 @@ impl Agent {
                 lock(&self.register_error).clear();
                 return true;
             }
-            if status == 401 || status == 403 {
+            if matches!(status, 401 | 403 | 429) {
                 let short: String = data.chars().take(120).collect();
                 *lock(&self.register_error) = format!("pool rejected registration: {short}");
                 return false;
@@ -311,18 +366,85 @@ impl Agent {
         }
     }
 
+    /// Keep one outbound tunnel to the pool, reconnecting with exponential backoff and jitter.
+    pub async fn tunnel_loop(self: Arc<Self>, app: Router) {
+        let mut backoff = 1.0f64;
+        while !self.stopped.load(Ordering::SeqCst) && !lock(&self.cfg).left {
+            if !lock(&self.cfg).registered {
+                // the tunnel is only accepted once the pool has pinned this machine
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(300), self.stop.notified()).await;
+                continue;
+            }
+            let t0 = Instant::now();
+            match self.tunnel_once(&app).await {
+                Ok(()) => lock(&self.tunnel_error).clear(),
+                Err(e) => *lock(&self.tunnel_error) = e,
+            }
+            self.tunnel_up.store(false, Ordering::SeqCst);
+            if t0.elapsed() > Duration::from_secs(10) {
+                backoff = 1.0;
+            }
+            let wait = backoff_wait(backoff);
+            backoff = (backoff * 2.0).min(30.0);
+            let _ = tokio::time::timeout(wait, self.stop.notified()).await;
+        }
+    }
+
+    async fn tunnel_once(&self, app: &Router) -> Result<(), String> {
+        let c = self.cfg();
+        let cfg = Arc::new(tls::client_config(
+            allow_one(&c.pool_fp),
+            Some(&self.identity),
+            &[TUNNEL_ALPN],
+        )?);
+        let mut last = "no pool address".to_string();
+        for url in self.pool_urls().await {
+            if !url.starts_with("https://") {
+                last = "the tunnel needs an https pool address".into();
+                continue;
+            }
+            let (host, port) = split_url(&url)?;
+            let mut io =
+                match link::dial_tls(&host, port, cfg.clone(), Duration::from_secs(5)).await {
+                    Ok(io) => io,
+                    Err(e) => {
+                        last = e;
+                        continue;
+                    }
+                };
+            io.write_all(format!("BARNRAISE-TUNNEL/1 {} {}\n", c.name, c.token).as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            self.tunnel_up.store(true, Ordering::SeqCst);
+            serve::serve_h2(io, app.clone()).await;
+            return Ok(());
+        }
+        Err(last)
+    }
+
     /// Stop serving at once (persisted) and tell the pool, best effort.
     pub async fn leave(&self) {
         lock(&self.cfg).left = true;
         self.persist();
+        self.shard.stop();
         notify_pool_leave(&self.cfg()).await;
     }
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.stop.notify_waiters();
+        self.shard.stop();
         lock(&self.announcement).take();
     }
+}
+
+/// Reconnect delay: `base` seconds with +/-25% jitter.
+pub fn backoff_wait(base: f64) -> Duration {
+    let mut b = [0u8; 4];
+    let _ = getrandom::fill(&mut b);
+    let unit = f64::from(u32::from_le_bytes(b)) / (f64::from(u32::MAX) + 1.0);
+    Duration::from_secs_f64(base * (0.75 + 0.5 * unit))
 }
 
 /// One in-flight request; the slot is freed on drop (or earlier, when the body ends).
@@ -337,8 +459,18 @@ impl Drop for Slot {
 }
 
 pub async fn notify_pool_leave(cfg: &AgentCfg) -> bool {
-    let client = http_client(3.0, 3.0);
     for url in &cfg.pool_urls {
+        let client = if url.starts_with("https://") && tls::valid_fp(&cfg.pool_fp) {
+            tls::pinned_reqwest(&cfg.pool_fp, 3.0, 3.0)
+        } else if split_url(url)
+            .is_ok_and(|(h, _)| matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1"))
+            && url.starts_with("http://")
+        {
+            Ok(http_client(3.0, 3.0))
+        } else {
+            continue;
+        };
+        let Ok(client) = client else { continue };
         let r = client
             .post(format!("{url}/pool/leave"))
             .bearer_auth(&cfg.token)
@@ -360,6 +492,7 @@ pub fn router(agent: Arc<Agent>) -> Router {
         .route("/barnraise/info", get(info))
         .route("/barnraise/control/status", get(control_status))
         .route("/barnraise/control/{act}", post(control))
+        .route("/barnraise/shard/{act}", post(shard_act))
         .route(CHAT, post(chat))
         .fallback(|| async { ApiError::new(404, "not found") })
         .with_state(agent)
@@ -395,6 +528,10 @@ async fn control_status(
     let mut v = a.info().await;
     v["registered"] = json!(a.registered.load(Ordering::SeqCst));
     v["register_error"] = json!(lock(&a.register_error).clone());
+    v["mode"] = json!(lock(&a.cfg).mode.clone());
+    v["tunnel_up"] = json!(a.tunnel_up.load(Ordering::SeqCst));
+    v["tunnel_error"] = json!(lock(&a.tunnel_error).clone());
+    v["fingerprint"] = json!(a.identity.fp);
     Ok(json_response(200, &v))
 }
 
@@ -412,12 +549,61 @@ async fn control(
         "pause" | "resume" => {
             lock(&a.cfg).paused = act == "pause";
             a.persist();
+            if act == "pause" {
+                a.shard.stop(); // pausing removes this machine from any shard group
+            }
         }
         _ => return Err(ApiError::new(404, "unknown action")),
     }
     let mut v = a.info().await;
     v["ok"] = json!(true);
     Ok(json_response(200, &v))
+}
+
+/// Pool-side shard calls: start/stop this machine's `rpc-server`, and the byte pipe to it.
+async fn shard_act(State(a): S, Path(act): Path<String>, req: Request) -> ApiResult {
+    let (parts, body) = req.into_parts();
+    if !authed(&a, &parts.headers) {
+        return Err(ApiError::new(401, "agent token required"));
+    }
+    match act.as_str() {
+        "stop" => {
+            a.shard.stop();
+            Ok(json_response(200, &json!({"ok": true})))
+        }
+        "start" | "rpc" => {
+            let cfg = a.cfg();
+            let (ok, reason) = a.evaluate();
+            if !cfg.allow_shard {
+                return Err(ApiError::new(
+                    403,
+                    "the owner has not allowed sharding on this machine",
+                ));
+            }
+            if !ok {
+                return Err(ApiError::new(503, format!("not accepting: {reason}")));
+            }
+            if act == "start" {
+                let port = a
+                    .shard
+                    .start(&cfg)
+                    .await
+                    .map_err(|e| ApiError::new(503, e))?;
+                return Ok(json_response(200, &json!({"ok": true, "port": port})));
+            }
+            let body = a
+                .shard
+                .bridge(body)
+                .await
+                .map_err(|e| ApiError::new(503, e))?;
+            Ok(Response::builder()
+                .status(200)
+                .header("content-type", "application/octet-stream")
+                .body(body)
+                .unwrap_or_default())
+        }
+        _ => Err(ApiError::new(404, "unknown action")),
+    }
 }
 
 async fn chat(State(a): S, req: Request) -> ApiResult {
@@ -475,7 +661,7 @@ async fn proxy(a: &Arc<Agent>, body: Bytes, slot: Slot) -> ApiResult {
                     }
                 }
                 Err(e) => {
-                    // backend died mid-body: abort the connection so the pool sees truncation
+                    // backend died mid-body: abort the stream so the pool sees truncation
                     let _ = tx.send(Err(std::io::Error::other(e))).await;
                     return;
                 }
@@ -487,6 +673,18 @@ async fn proxy(a: &Arc<Agent>, body: Bytes, slot: Slot) -> ApiResult {
         .map_err(|e| ApiError::new(500, e.to_string()))
 }
 
+/// TLS settings for an agent's listener: only the pool's (or, for local control, its own)
+/// pinned certificate is accepted as a client.
+pub fn listener_tls(pool_fp: &str, own: &Identity) -> Result<Arc<rustls::ServerConfig>, String> {
+    let (p, o) = (pool_fp.to_string(), own.fp.clone());
+    let allow: tls::Allow = Arc::new(move |fp| (!p.is_empty() && same(fp, &p)) | same(fp, &o));
+    Ok(Arc::new(tls::server_config(
+        own,
+        tls::ClientAuth::Required(allow),
+        &[b"h2", b"http/1.1"],
+    )?))
+}
+
 /// Run an agent until Ctrl-C.
 pub async fn run_agent(host: &str, port: u16, mdns: bool) -> Result<(), String> {
     let cfg: AgentCfg = read_json_file(&agent_file())
@@ -496,12 +694,32 @@ pub async fn run_agent(host: &str, port: u16, mdns: bool) -> Result<(), String> 
             "this machine has left the pool; run `barnraise join` with a new invite".into(),
         );
     }
-    let agent = Agent::standard(cfg.clone())?;
+    let identity = Identity::load_or_create(&home(), "agent", &tls::default_sans())?;
+    let agent = Agent::standard(cfg.clone(), identity.clone())?;
+    // a tunnel agent binds loopback only: nothing on the network can reach it
+    let host = if cfg.mode == "tunnel" {
+        "127.0.0.1"
+    } else {
+        host
+    };
     let listener = tokio::net::TcpListener::bind((host, port))
         .await
         .map_err(|e| format!("cannot bind {host}:{port}: {e}"))?;
+    let app = router(agent.clone());
+    let mut server = serve::serve(
+        listener,
+        Some(listener_tls(&cfg.pool_fp, &identity)?),
+        app.clone(),
+        Arc::new(serve::NoGate),
+        serve::Opts {
+            max_conns: 64,
+            ..Default::default()
+        },
+    );
     tokio::spawn(agent.clone().register_loop());
-    if mdns {
+    if cfg.mode == "tunnel" {
+        tokio::spawn(agent.clone().tunnel_loop(app));
+    } else if mdns {
         let (name, host) = (cfg.name.clone(), host.to_string());
         let ann = tokio::task::spawn_blocking(move || {
             discover::announce("agent", &name, &host, port, &[("v", VERSION)])
@@ -517,11 +735,11 @@ pub async fn run_agent(host: &str, port: u16, mdns: bool) -> Result<(), String> 
         cfg.models.join(", ")
     };
     println!(
-        "agent {:?} on http://{host}:{port}  backend {}",
-        cfg.name, cfg.backend_url
+        "agent {:?} ({}) on https://{host}:{port}  backend {}",
+        cfg.name, cfg.mode, cfg.backend_url
     );
     println!(
-        "sharing: {shares}; max concurrent {}; idle-only {}; schedule {}",
+        "sharing: {shares}; max concurrent {}; idle-only {}; schedule {}; shard {}",
         cfg.max_concurrent,
         if cfg.idle_only > 0 {
             cfg.idle_only.to_string()
@@ -531,16 +749,16 @@ pub async fn run_agent(host: &str, port: u16, mdns: bool) -> Result<(), String> 
         cfg.schedule
             .as_deref()
             .filter(|s| !s.is_empty())
-            .unwrap_or("off")
+            .unwrap_or("off"),
+        if cfg.allow_shard { "allowed" } else { "off" }
     );
+    println!("certificate sha256: {}", identity.fp);
+    if cfg.mode == "tunnel" {
+        println!("no port is open to the network: this agent dials out to the pool.");
+    }
     println!("Reminder: the pool can read every prompt this machine serves.");
-    let app = router(agent.clone()).into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+    let _ = tokio::signal::ctrl_c().await;
     agent.stop();
+    server.stop().await;
     Ok(())
 }

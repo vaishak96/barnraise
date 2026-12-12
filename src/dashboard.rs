@@ -41,6 +41,7 @@ pub fn router(pool: Arc<Pool>, port: u16, mdns: bool) -> Router {
         .route("/api/lan", get(lan))
         .route("/api/members/remove", post(act))
         .route("/api/keys/revoke", post(act))
+        .route("/api/shard/{act}", post(shard_admin))
         .fallback(|State(d): S, h: HeaderMap| async move {
             match d.guarded(&h) {
                 Err(r) => r,
@@ -123,7 +124,7 @@ async fn lan(State(d): S, h: HeaderMap) -> Response {
             let joined: Vec<String> = d2.pool.db.members().into_iter().map(|m| m.url).collect();
             let seen: Vec<Seen> = discover::browse("agent", 2.0)
                 .into_iter()
-                .filter(|s| !joined.contains(&format!("http://{}:{}", s.host, s.port)))
+                .filter(|s| !joined.contains(&format!("https://{}:{}", s.host, s.port)))
                 .collect();
             *d2.lan.lock().unwrap_or_else(|e| e.into_inner()) = (Some(Instant::now()), seen);
         });
@@ -172,6 +173,45 @@ async fn act(State(d): S, req: Request) -> Response {
     match parts.uri.path() {
         "/api/members/remove" => js(200, &json!({"ok": d.pool.db.remove_member(&name)})),
         "/api/keys/revoke" => js(200, &json!({"ok": d.pool.db.revoke_key(&name)})),
+        _ => not_found(),
+    }
+}
+
+/// Operator shard control (`barnraise shard ...`). Needs the pool's admin token on top of the
+/// loopback-only Host check; browsers never get the token, so a web page cannot start a shard.
+async fn shard_admin(
+    State(d): S,
+    axum::extract::Path(act): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let h = &parts.headers;
+    if let Err(r) = d.guarded(h) {
+        return r;
+    }
+    let token = d
+        .pool
+        .admin_token
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if token.is_empty() || !same(&token, &bearer(h)) {
+        return js(401, &json!({"error": "unauthorized"}));
+    }
+    let raw = match read_body(h, body, 16384).await {
+        Ok(b) => b,
+        Err(_) => return js(400, &json!({"error": "bad request"})),
+    };
+    match act.as_str() {
+        "status" => js(200, &d.pool.shard_status()),
+        "stop" => js(200, &d.pool.shard_stop().await),
+        "start" => match serde_json::from_slice::<crate::shard::ShardReq>(&raw) {
+            Ok(r) => match d.pool.shard_start(r).await {
+                Ok(v) => js(200, &v),
+                Err(e) => js(409, &json!({"error": e})),
+            },
+            Err(_) => js(400, &json!({"error": "bad request"})),
+        },
         _ => not_found(),
     }
 }

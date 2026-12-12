@@ -7,7 +7,10 @@ use axum::extract::{Request, State};
 use axum::response::Response;
 use barnraise::agent::{self, Agent, AgentCfg};
 use barnraise::db::{Db, NewKey};
+use barnraise::guard::Limits;
 use barnraise::pool::{self, Pool};
+use barnraise::serve::{self, NoGate, Opts};
+use barnraise::tls::{self, Identity};
 use barnraise::util::new_secret;
 use bytes::Bytes;
 use chrono::NaiveDateTime;
@@ -23,6 +26,9 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 
 static SERIAL: Mutex<()> = Mutex::new(());
+/// Agent ports of the running cluster -> (pool identity, agent fingerprint), so `raw` can
+/// talk to an agent the way the pool does: mutual TLS with both certificates pinned.
+static AGENTS: Mutex<Vec<(u16, Identity, String)>> = Mutex::new(Vec::new());
 
 /// Tests share ports 8740-8749, so anything that binds one runs alone.
 pub fn serial() -> MutexGuard<'static, ()> {
@@ -231,7 +237,8 @@ pub struct Member {
     pub agent: Arc<Agent>,
     pub port: u16,
     pub backend: FakeBackend,
-    served: Served,
+    pub identity: Identity,
+    served: serve::Server,
 }
 
 impl Member {
@@ -287,7 +294,8 @@ pub struct Cluster {
     pub members: HashMap<String, Member>,
     pub dir: tempfile::TempDir,
     pub http: reqwest::Client,
-    served: Served,
+    pub identity: Identity,
+    served: serve::Server,
     _serial: MutexGuard<'static, ()>,
 }
 
@@ -296,12 +304,20 @@ pub type Resp = (u16, HashMap<String, String>, Vec<u8>);
 impl Cluster {
     pub async fn new() -> Cluster {
         let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        tls::init();
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Db::open(&dir.path().join("pool.db")).unwrap());
         db.set_meta("name", "testpool").unwrap();
-        let pool = Pool::new(db.clone(), 5.0, 60.0);
+        let identity = Identity::generate(&tls::default_sans()).unwrap();
+        let limits = Limits {
+            rate_per_sec: 0,
+            ..Limits::default()
+        };
+        let pool = Pool::new(db.clone(), identity.clone(), 5.0, 60.0, limits);
         let (l, port) = bind_free().await;
-        let served = Served::start(l, pool::router(pool.clone()));
+        // client -> pool is plain HTTP on loopback (`--plain-http-loopback`); every
+        // pool -> member hop in these tests is mutual TLS
+        let served = pool::serve_api(&pool, l, true, Opts::default()).unwrap();
         let key = db.create_key("tester", NewKey::default()).unwrap();
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -316,6 +332,7 @@ impl Cluster {
             members: HashMap::new(),
             dir,
             http,
+            identity,
             served,
             _serial: guard,
         }
@@ -336,6 +353,7 @@ impl Cluster {
     async fn add_inner(&mut self, name: &str, o: AddOpts, register: bool) -> &mut Member {
         let backend = FakeBackend::new(name, o.backend.clone()).await;
         let (l, port) = bind_free().await;
+        let identity = Identity::generate(&tls::default_sans()).unwrap();
         let cfg = AgentCfg {
             name: name.into(),
             backend_url: backend.url(),
@@ -347,7 +365,7 @@ impl Cluster {
             schedule: o.schedule.map(String::from),
             token: new_secret("bra_"),
             control_token: new_secret("brc_"),
-            advertise: format!("http://127.0.0.1:{port}"),
+            advertise: format!("https://127.0.0.1:{port}"),
             pool_urls: vec![format!("http://127.0.0.1:{}", self.port)],
             pool_name: String::new(),
             invite_secret: register.then(|| self.db.create_invite(1, 1.0, o.own).unwrap()),
@@ -357,16 +375,34 @@ impl Cluster {
             paused: false,
             registered: false,
             timeout: None,
+            pool_fp: self.identity.fp.clone(),
+            mode: "listen".into(),
+            allow_shard: false,
+            shard_mem: None,
+            rpc_bin: None,
+            rpc_port: None,
         };
         let (idle, now) = (o.idle.clone(), o.now.clone());
         let agent = Agent::new(
             cfg,
+            identity.clone(),
             Box::new(|_| {}),
             Box::new(move || *idle.lock().unwrap()),
             Box::new(move || *now.lock().unwrap()),
         )
         .unwrap();
-        let served = Served::start(l, agent::router(agent.clone()));
+        let tls_cfg = agent::listener_tls(&self.identity.fp, &identity).unwrap();
+        let served = serve::serve(
+            l,
+            Some(tls_cfg),
+            agent::router(agent.clone()),
+            Arc::new(NoGate),
+            Opts::default(),
+        );
+        AGENTS
+            .lock()
+            .unwrap()
+            .push((port, self.identity.clone(), identity.fp.clone()));
         if register {
             assert!(agent.register_once().await);
         }
@@ -376,6 +412,7 @@ impl Cluster {
                 agent,
                 port,
                 backend,
+                identity,
                 served,
             },
         );
@@ -428,6 +465,7 @@ impl Cluster {
             m.backend.close().await;
         }
         self.served.stop().await;
+        AGENTS.lock().unwrap().clear();
     }
 }
 
@@ -458,11 +496,27 @@ pub async fn raw(
     body: Option<&Value>,
     headers: &[(&str, String)],
 ) -> (u16, Vec<u8>) {
-    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+    tls::init();
+    let agent = AGENTS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|a| a.0 == port)
+        .map(|a| (a.1.clone(), a.2.clone()));
+    let (c, scheme) = match agent {
+        Some((pool_id, fp)) => (
+            tls::pinned_reqwest_mtls(&fp, &pool_id, 5.0, 30.0).unwrap(),
+            "https",
+        ),
+        None => (
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            "http",
+        ),
+    };
     let mut r = c
         .request(
             method.parse().unwrap(),
-            format!("http://127.0.0.1:{port}{path}"),
+            format!("{scheme}://127.0.0.1:{port}{path}"),
         )
         .header("content-type", "application/json");
     for (k, v) in headers {

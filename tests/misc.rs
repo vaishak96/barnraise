@@ -254,7 +254,7 @@ async fn cli_end_to_end_state() {
     assert!(secret.starts_with("br-"));
     let (_, listing) = run(&["keys"]);
     assert!(listing.contains("alice") && !listing.contains(&secret));
-    let (_, code) = run(&["invite", "--own", "--url", "http://10.0.0.5:8740"]);
+    let (_, code) = run(&["invite", "--own", "--url", "https://10.0.0.5:8740"]);
     let code = code.trim().to_string();
     assert!(code.starts_with("br1_"));
     assert!(
@@ -270,7 +270,7 @@ async fn cli_end_to_end_state() {
     );
     let cfg: Value =
         serde_json::from_slice(&std::fs::read(home.join("agent.json")).unwrap()).unwrap();
-    assert!(cfg["models"] == json!(["m1"]) && cfg["pool_urls"] == json!(["http://10.0.0.5:8740"]));
+    assert!(cfg["models"] == json!(["m1"]) && cfg["pool_urls"] == json!(["https://10.0.0.5:8740"]));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -308,6 +308,7 @@ async fn cli_leave_without_running_agent() {
     run(&[
         "join",
         &code,
+        "--listen",
         "--all-models",
         "--host",
         "loopback",

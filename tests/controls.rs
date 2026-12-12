@@ -111,13 +111,13 @@ async fn control_endpoints_need_the_local_control_token() {
 #[tokio::test(flavor = "multi_thread")]
 async fn registration_needs_a_valid_single_use_invite() {
     let mut c = Cluster::new().await;
-    let body = json!({"name": "x", "url": "http://127.0.0.1:1", "token": "t".repeat(30)});
+    let body = json!({"name": "x", "url": "https://127.0.0.1:1", "fp": "a".repeat(64), "token": "t".repeat(30)});
     let post = |b: Value| {
         let port = c.port;
         async move { raw(port, "POST", "/pool/register", Some(&b), &[]).await.0 }
     };
     assert_eq!(post(body.clone()).await, 403);
-    assert_eq!(post(json!({"name": "x", "url": "http://127.0.0.1:1", "token": "t".repeat(30), "invite": "bri_forged"})).await, 403);
+    assert_eq!(post(json!({"name": "x", "url": "https://127.0.0.1:1", "fp": "a".repeat(64), "token": "t".repeat(30), "invite": "bri_forged"})).await, 403);
     let inv = c.db.create_invite(1, 1.0, false).unwrap();
     let mut with = body.clone();
     with["invite"] = json!(inv);
@@ -131,8 +131,7 @@ async fn registration_needs_a_valid_single_use_invite() {
 async fn expired_invite_rejected() {
     let mut c = Cluster::new().await;
     let inv = c.db.create_invite(1, -1.0, false).unwrap();
-    let body =
-        json!({"name": "x", "url": "http://127.0.0.1:1", "token": "t".repeat(30), "invite": inv});
+    let body = json!({"name": "x", "url": "https://127.0.0.1:1", "fp": "a".repeat(64), "token": "t".repeat(30), "invite": inv});
     assert_eq!(
         raw(c.port, "POST", "/pool/register", Some(&body), &[])
             .await
@@ -147,8 +146,7 @@ async fn name_cannot_be_hijacked_without_its_token() {
     let mut c = Cluster::new().await;
     c.add("a").await;
     let inv = c.db.create_invite(1, 1.0, false).unwrap();
-    let body =
-        json!({"name": "a", "url": "http://127.0.0.1:2", "token": "z".repeat(30), "invite": inv});
+    let body = json!({"name": "a", "url": "https://127.0.0.1:2", "fp": "b".repeat(64), "token": "z".repeat(30), "invite": inv});
     assert_eq!(
         raw(c.port, "POST", "/pool/register", Some(&body), &[])
             .await

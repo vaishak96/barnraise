@@ -1,28 +1,53 @@
 //! Pool: OpenAI-compatible endpoint that routes whole requests to the best member, with failover.
+//!
+//! Members are reached over one mutual-TLS HTTP/2 link each: either an outbound tunnel the
+//! member opened (no open port on the member) or a connection the pool dials (LAN mode).
 
 use crate::db::{Db, Key, Member, Usage};
 use crate::discover;
+use crate::guard::{Guard, Limits, Verdict};
+use crate::link::{self, ReqBody, Send2};
+use crate::serve::{self, Gate};
+use crate::shard::ShardState;
+use crate::tls::{self, Identity, allow_one, valid_fp};
 use crate::util::*;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::{get, post};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc};
+use tokio_rustls::server::TlsStream;
 use tokio_stream::wrappers::ReceiverStream;
 
 pub const CHAT: &str = "/v1/chat/completions";
 pub const POLL_EVERY: f64 = 3.0;
 pub const QUARANTINE: f64 = 5.0;
 pub const CONNECT_TIMEOUT: f64 = 3.0;
+
+/// What a member's `/barnraise/info` reports about sharding.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ShardInfo {
+    #[serde(default)]
+    pub allowed: bool,
+    #[serde(default)]
+    pub mem_mb: Option<u64>,
+    #[serde(default)]
+    pub active: bool,
+}
 
 /// What a member's `/barnraise/info` reports.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -39,6 +64,8 @@ pub struct Info {
     pub max_concurrent: usize,
     #[serde(default)]
     pub in_flight: usize,
+    #[serde(default)]
+    pub shard: ShardInfo,
 }
 
 /// In-memory, per-member dynamic state. Membership itself lives in SQLite.
@@ -56,18 +83,26 @@ pub struct MemberState {
 }
 
 #[derive(Default)]
-struct Inner {
-    state: HashMap<String, MemberState>,
-    key_in_flight: HashMap<i64, i64>,
+pub(crate) struct Inner {
+    pub state: HashMap<String, MemberState>,
+    pub key_in_flight: HashMap<i64, i64>,
+    /// Outbound tunnels members opened to us: (id, link).
+    pub tunnels: HashMap<String, (u64, Send2)>,
+    /// Links we dialled (LAN mode): (pinned fingerprint, link).
+    pub links: HashMap<String, (String, Send2)>,
+    pub next_id: u64,
 }
 
 pub struct Pool {
     pub db: Arc<Db>,
+    pub identity: Identity,
+    pub guard: Guard,
+    pub(crate) inner: Mutex<Inner>,
+    pub shard: Mutex<Option<ShardState>>,
+    pub admin_token: Mutex<String>,
     start: Instant,
     poll_every: f64,
-    inner: Mutex<Inner>,
-    poll_client: reqwest::Client,
-    up_client: reqwest::Client,
+    pub(crate) read_timeout: Duration,
     stop: Notify,
     pub announcement: Mutex<Option<discover::Announcement>>,
 }
@@ -197,32 +232,66 @@ pub fn scan_sse(
 }
 
 // ---- pool ---------------------------------------------------------------
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A response from a member link or from the local sharded `llama-server`.
+pub enum Up {
+    Member(link::UpResp),
+    Local(reqwest::Response),
+}
+
+impl Up {
+    pub fn status(&self) -> u16 {
+        match self {
+            Up::Member(r) => r.status,
+            Up::Local(r) => r.status().as_u16(),
+        }
+    }
+
+    async fn bytes(self) -> Result<Bytes, String> {
+        match self {
+            Up::Member(r) => r.bytes().await,
+            Up::Local(r) => r.bytes().await.map_err(|e| e.to_string()),
+        }
+    }
+
+    fn stream(self) -> BoxStream<'static, Result<Bytes, String>> {
+        match self {
+            Up::Member(r) => r.stream().boxed(),
+            Up::Local(r) => r
+                .bytes_stream()
+                .map(|c| c.map_err(|e| e.to_string()))
+                .boxed(),
+        }
+    }
+}
+
 impl Pool {
-    pub fn new(db: Arc<Db>, read_timeout: f64, poll_every: f64) -> Arc<Pool> {
-        let up_client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs_f64(CONNECT_TIMEOUT))
-            .read_timeout(Duration::from_secs_f64(read_timeout))
-            .pool_idle_timeout(Duration::from_secs(10))
-            .build()
-            .expect("http client");
+    pub fn new(
+        db: Arc<Db>,
+        identity: Identity,
+        read_timeout: f64,
+        poll_every: f64,
+        limits: Limits,
+    ) -> Arc<Pool> {
         Arc::new(Pool {
             db,
+            identity,
+            guard: Guard::new(limits),
+            inner: Mutex::new(Inner::default()),
+            shard: Mutex::new(None),
+            admin_token: Mutex::new(String::new()),
             start: Instant::now(),
             poll_every,
-            inner: Mutex::new(Inner::default()),
-            poll_client: http_client(CONNECT_TIMEOUT, CONNECT_TIMEOUT),
-            up_client,
+            read_timeout: Duration::from_secs_f64(read_timeout),
             stop: Notify::new(),
             announcement: Mutex::new(None),
         })
     }
 
-    fn clock(&self) -> f64 {
+    pub fn clock(&self) -> f64 {
         self.start.elapsed().as_secs_f64()
     }
 
@@ -239,20 +308,141 @@ impl Pool {
         self.with_state(name, |s| s.in_flight = n);
     }
 
+    pub fn has_tunnel(&self, name: &str) -> bool {
+        lock(&self.inner)
+            .tunnels
+            .get(name)
+            .is_some_and(|t| !t.1.is_closed())
+    }
+
+    // ---- links ---------------------------------------------------------
+    pub(crate) async fn link(&self, m: &Member) -> Result<Send2, String> {
+        if m.url == "tunnel" {
+            return lock(&self.inner)
+                .tunnels
+                .get(&m.name)
+                .filter(|t| !t.1.is_closed())
+                .map(|t| t.1.clone())
+                .ok_or_else(|| "no tunnel (member offline)".to_string());
+        }
+        if let Some((fp, s)) = lock(&self.inner).links.get(&m.name)
+            && *fp == m.fp
+            && !s.is_closed()
+        {
+            return Ok(s.clone());
+        }
+        if !valid_fp(&m.fp) {
+            return Err("no pinned certificate for this member".into());
+        }
+        let (host, port) = split_url(&m.url)?;
+        let cfg = tls::client_config(allow_one(&m.fp), Some(&self.identity), &[b"h2"])?;
+        let io = link::dial_tls(
+            &host,
+            port,
+            Arc::new(cfg),
+            Duration::from_secs_f64(CONNECT_TIMEOUT),
+        )
+        .await?;
+        let (send, _driver) = link::h2_client(io).await?;
+        lock(&self.inner)
+            .links
+            .insert(m.name.clone(), (m.fp.clone(), send.clone()));
+        Ok(send)
+    }
+
+    /// One request to a member over its link, with the member's token as second factor.
+    pub async fn call(
+        &self,
+        m: &Member,
+        method: hyper::Method,
+        path: &str,
+        body: ReqBody,
+    ) -> Result<Up, String> {
+        let mut send = self.link(m).await?;
+        match link::call(&mut send, method, path, &m.token, body, self.read_timeout).await {
+            Ok(r) => Ok(Up::Member(r)),
+            Err(e) => {
+                lock(&self.inner).links.remove(&m.name);
+                Err(e)
+            }
+        }
+    }
+
+    fn drop_links(&self, name: &str) {
+        let mut i = lock(&self.inner);
+        i.links.remove(name);
+        i.tunnels.remove(name);
+    }
+
+    /// A member opened a tunnel: check its preamble and pinned certificate, then keep the link.
+    pub async fn accept_tunnel(
+        self: Arc<Self>,
+        mut io: TlsStream<TcpStream>,
+        peer: SocketAddr,
+        fp: Option<String>,
+    ) {
+        // never say why a tunnel was refused: nothing here may help an attacker
+        let reject = || self.guard.fail(peer.ip());
+        let mut line = Vec::with_capacity(128);
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), io.read_u8()).await {
+                Ok(Ok(b'\n')) => break,
+                Ok(Ok(b)) if line.len() < 300 => line.push(b),
+                _ => return reject(),
+            }
+        }
+        let text = String::from_utf8_lossy(&line).to_string();
+        let mut parts = text.split(' ');
+        let (Some("BARNRAISE-TUNNEL/1"), Some(name), Some(token), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return reject();
+        };
+        let member = self.db.member(name).filter(|m| {
+            m.url == "tunnel"
+                && same(&m.token, token)
+                && fp.as_deref().is_some_and(|f| same(f, &m.fp))
+        });
+        let Some(member) = member else {
+            return reject();
+        };
+        let Ok((send, driver)) = link::h2_client(io).await else {
+            return;
+        };
+        let id = {
+            let mut i = lock(&self.inner);
+            i.next_id += 1;
+            let id = i.next_id;
+            i.tunnels.insert(member.name.clone(), (id, send));
+            id
+        };
+        self.poll(&member).await; // healthy at once, not on the next tick
+        let _ = driver.await; // returns when the member's connection closes
+        let mut i = lock(&self.inner);
+        if i.tunnels.get(&member.name).is_some_and(|t| t.0 == id) {
+            i.tunnels.remove(&member.name);
+        }
+        drop(i);
+        self.with_state(&member.name, |s| {
+            s.healthy = false;
+            s.last_error = "tunnel closed".into();
+        });
+    }
+
     // ---- membership + health ----------------------------------------
     pub async fn poll(&self, m: &Member) {
         let res = async {
-            let r = self
-                .poll_client
-                .get(format!("{}/barnraise/info", m.url))
-                .bearer_auth(&m.token)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
+            let r = tokio::time::timeout(
+                Duration::from_secs_f64(CONNECT_TIMEOUT),
+                self.call(m, hyper::Method::GET, "/barnraise/info", link::empty()),
+            )
+            .await
+            .map_err(|_| "no answer".to_string())??;
             if r.status() != 200 {
-                return Err(format!("info returned {}", r.status().as_u16()));
+                return Err(format!("info returned {}", r.status()));
             }
-            r.json::<Info>().await.map_err(|e| e.to_string())
+            let b = r.bytes().await?;
+            serde_json::from_slice::<Info>(&b).map_err(|e| e.to_string())
         }
         .await;
         self.with_state(&m.name, |s| match res {
@@ -261,13 +451,17 @@ impl Pool {
         });
     }
 
-    pub async fn poll_all(&self) {
+    pub async fn poll_all(self: &Arc<Self>) {
         let members = self.db.members();
         futures_util::future::join_all(members.iter().map(|m| self.poll(m))).await;
         let names: HashSet<&str> = members.iter().map(|m| m.name.as_str()).collect();
-        lock(&self.inner)
-            .state
-            .retain(|k, _| names.contains(k.as_str()));
+        {
+            let mut i = lock(&self.inner);
+            i.state.retain(|k, _| names.contains(k.as_str()));
+            i.links.retain(|k, _| names.contains(k.as_str()));
+            i.tunnels.retain(|k, _| names.contains(k.as_str()));
+        }
+        self.shard_health().await;
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -286,6 +480,7 @@ impl Pool {
     pub fn stop(&self) {
         self.stop.notify_waiters();
         lock(&self.announcement).take();
+        self.shard_kill();
     }
 
     // ---- routing -----------------------------------------------------
@@ -324,6 +519,12 @@ impl Pool {
                 out.extend(s.info.models.iter().cloned());
             }
         }
+        drop(inner);
+        if let Some((alias, all_own)) = self.shard_running()
+            && (all_own || !keep_local)
+        {
+            out.insert(alias);
+        }
         out.into_iter().collect()
     }
 
@@ -332,6 +533,12 @@ impl Pool {
         let served = self.db.served_by_member();
         let members = self.db.members();
         let mut inner = lock(&self.inner);
+        let tunnels: HashSet<String> = inner
+            .tunnels
+            .iter()
+            .filter(|t| !t.1.1.is_closed())
+            .map(|t| t.0.clone())
+            .collect();
         let rows: Vec<Value> = members
             .iter()
             .map(|m| {
@@ -347,17 +554,19 @@ impl Pool {
                 json!({"name": m.name, "url": m.url, "own": m.own, "healthy": s.healthy,
                     "accepting": i.accepting && s.healthy, "reason": reason, "models": i.models,
                     "loaded": i.loaded, "in_flight": s.in_flight.max(i.in_flight),
-                    "max_concurrent": i.max_concurrent,
+                    "max_concurrent": i.max_concurrent, "via": if m.url == "tunnel" { "tunnel" } else { "dial" },
+                    "tunnel_up": tunnels.contains(&m.name),
                     "latency_ms": s.latency.map(|l| (l * 1000.0).round() as i64),
                     "served": served.get(&m.name).copied().unwrap_or_default()})
             })
             .collect();
         drop(inner);
         json!({"pool": self.db.get_meta("name").unwrap_or_else(|| "pool".into()), "members": rows,
-               "keys": self.db.keys_with_usage(), "time": now_ts()})
+               "keys": self.db.keys_with_usage(), "time": now_ts(), "fingerprint": self.identity.fp,
+               "shard": self.shard_status()})
     }
 
-    fn observe(&self, name: &str, t_req: Instant) {
+    pub(crate) fn observe(&self, name: &str, t_req: Instant) {
         let dt = t_req.elapsed().as_secs_f64();
         self.with_state(name, |s| {
             s.latency = Some(s.latency.map_or(dt, |l| 0.7 * l + 0.3 * dt))
@@ -373,15 +582,46 @@ impl Pool {
     }
 }
 
-/// Frees a member's in-flight slot on drop (idempotent through `Option`).
+/// Server hooks: refuse locked-out addresses early, count TLS failures, take over tunnels.
+pub struct PoolGate(pub Arc<Pool>);
+
+impl Gate for PoolGate {
+    fn locked(&self, ip: std::net::IpAddr) -> bool {
+        self.0.guard.is_locked(ip)
+    }
+    fn tls_failed(&self, ip: std::net::IpAddr) {
+        self.0.guard.fail(ip);
+    }
+    fn tunnel(&self, io: TlsStream<TcpStream>, peer: SocketAddr, peer_fp: Option<String>) {
+        tokio::spawn(self.0.clone().accept_tunnel(io, peer, peer_fp));
+    }
+}
+
+/// TLS for the pool's API port. A client certificate is optional (ordinary API clients have
+/// none) but, if offered, must belong to a registered member. Members use it to open tunnels.
+pub fn api_tls(pool: &Arc<Pool>) -> Result<Arc<rustls::ServerConfig>, String> {
+    let db = pool.db.clone();
+    let allow: tls::Allow = Arc::new(move |fp| db.has_member_fp(fp));
+    Ok(Arc::new(tls::server_config(
+        &pool.identity,
+        tls::ClientAuth::Optional(allow),
+        &[b"h2", b"http/1.1", tls::TUNNEL_ALPN],
+    )?))
+}
+
+/// Frees a member's in-flight slot on drop (`None` = the pool's own shard).
 struct MemberSlot {
     pool: Arc<Pool>,
-    name: String,
+    name: Option<String>,
 }
 impl Drop for MemberSlot {
     fn drop(&mut self) {
-        self.pool
-            .with_state(&self.name, |s| s.in_flight = s.in_flight.saturating_sub(1));
+        match &self.name {
+            Some(n) => self
+                .pool
+                .with_state(n, |s| s.in_flight = s.in_flight.saturating_sub(1)),
+            None => self.pool.shard_release(),
+        }
     }
 }
 
@@ -407,7 +647,40 @@ pub fn router(pool: Arc<Pool>) -> Router {
         .route("/pool/leave", post(leave))
         .route(CHAT, post(chat))
         .fallback(|| async { ApiError::new(404, "not found") })
+        .layer(axum::middleware::from_fn_with_state(pool.clone(), guard_mw))
         .with_state(pool)
+}
+
+/// Per-address rate limit and lockout. Failed authentications (401, refused registrations)
+/// count towards the lockout.
+async fn guard_mw(
+    State(p): S,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let ip = addr.ip();
+    if p.guard.check(ip) != Verdict::Ok {
+        return Response::builder()
+            .status(429)
+            .header("content-type", "application/json")
+            .header("retry-after", "60")
+            .body(Body::from(
+                json!({"error": {"message": "too many requests"}}).to_string(),
+            ))
+            .unwrap_or_default();
+    }
+    let register = req.uri().path() == "/pool/register";
+    let resp = next.run(req).await;
+    let st = resp.status().as_u16();
+    if st == 401 || (register && st == 403) {
+        p.guard.fail(ip);
+    }
+    resp
+}
+
+fn unauthorized() -> ApiError {
+    ApiError::new(401, "unauthorized")
 }
 
 fn key_of(p: &Pool, h: &HeaderMap) -> Result<Key, ApiError> {
@@ -415,7 +688,7 @@ fn key_of(p: &Pool, h: &HeaderMap) -> Result<Key, ApiError> {
     (!b.is_empty())
         .then(|| p.db.key_by_secret(&b))
         .flatten()
-        .ok_or_else(|| ApiError::new(401, "valid API key required (Authorization: Bearer br-...)"))
+        .ok_or_else(unauthorized)
 }
 
 fn keep_local(key: &Key, h: &HeaderMap) -> bool {
@@ -435,35 +708,47 @@ async fn models(State(p): S, h: HeaderMap) -> ApiResult {
 async fn register(State(p): S, req: Request) -> ApiResult {
     let (parts, body) = req.into_parts();
     let d = read_json(&parts.headers, body, 16384).await?;
-    let (name, url, token) = (
-        d.get("name").and_then(Value::as_str),
-        d.get("url").and_then(Value::as_str),
-        d.get("token").and_then(Value::as_str),
-    );
-    let (Some(name), Some(url), Some(token)) = (name, url, token) else {
-        return Err(ApiError::new(400, "need name, url, token"));
+    let get = |k: &str| d.get(k).and_then(Value::as_str);
+    let (Some(name), Some(url), Some(token), Some(fp)) =
+        (get("name"), get("url"), get("token"), get("fp"))
+    else {
+        return Err(ApiError::new(400, "need name, url, token, fp"));
     };
-    if !valid_name(name) || !(16..=200).contains(&token.chars().count()) {
-        return Err(ApiError::new(400, "need name, url, token"));
+    if !valid_name(name) || !(16..=200).contains(&token.chars().count()) || !valid_fp(fp) {
+        return Err(ApiError::new(400, "need name, url, token, fp"));
     }
-    split_url(url).map_err(|_| ApiError::new(400, "bad url"))?;
+    if url != "tunnel" && (!url.starts_with("https://") || split_url(url).is_err()) {
+        return Err(ApiError::new(400, "url must be https (or \"tunnel\")"));
+    }
     let db = &p.db;
-    let internal = |e: rusqlite::Error| ApiError::new(500, e.to_string());
-    match db.member(name) {
-        Some(ex) if same(&ex.token, token) => db
-            .upsert_member(name, url, token, ex.own)
-            .map_err(internal)?, // address update
-        Some(_) => return Err(ApiError::new(403, "name already taken")),
-        None => {
-            let own = d
-                .get("invite")
-                .and_then(Value::as_str)
-                .and_then(|i| db.consume_invite(i))
-                .ok_or_else(|| ApiError::new(403, "invite invalid, expired or used up"))?;
-            db.upsert_member(name, url, token, own).map_err(internal)?;
+    let refuse = || ApiError::new(403, "registration refused");
+    let invite = get("invite");
+    let own = match db.member(name) {
+        // same machine again: a new address is fine, a new certificate needs a fresh invite
+        Some(ex) if same(&ex.token, token) => {
+            if ex.fp != fp {
+                invite
+                    .and_then(|i| db.consume_invite(i))
+                    .ok_or_else(refuse)?;
+                p.drop_links(name);
+            }
+            ex.own
         }
-    }
-    if let Some(m) = db.member(name) {
+        Some(_) => return Err(refuse()),
+        None => invite
+            .and_then(|i| db.consume_invite(i))
+            .ok_or_else(refuse)?,
+    };
+    let m = Member {
+        name: name.into(),
+        url: url.into(),
+        token: token.into(),
+        own,
+        fp: fp.into(),
+    };
+    db.upsert_member(&m)
+        .map_err(|e| ApiError::new(500, e.to_string()))?;
+    if url != "tunnel" {
         p.poll(&m).await;
     }
     Ok(json_response(
@@ -479,10 +764,11 @@ async fn leave(State(p): S, req: Request) -> ApiResult {
     match p.db.member(name) {
         Some(m) if same(&m.token, &bearer(&parts.headers)) => {
             p.db.remove_member(&m.name);
+            p.drop_links(&m.name);
             p.with_state(&m.name, |s| s.healthy = false);
             Ok(json_response(200, &json!({"ok": true})))
         }
-        _ => Err(ApiError::new(401, "unknown member or bad token")),
+        _ => Err(unauthorized()),
     }
 }
 
@@ -542,18 +828,48 @@ async fn chat(State(p): S, req: Request) -> ApiResult {
     route(&p, ctx, keep, kslot).await
 }
 
-struct Ctx {
-    key: Key,
-    model: String,
-    stream: bool,
-    client_wants_usage: bool,
-    t0: Instant,
-    body: Bytes,
+pub(crate) struct Ctx {
+    pub key: Key,
+    pub model: String,
+    pub stream: bool,
+    pub client_wants_usage: bool,
+    pub t0: Instant,
+    pub body: Bytes,
+}
+
+/// Where one attempt goes.
+pub(crate) enum Target {
+    Member(Member),
+    /// The pool's own `llama-server` for a sharded model, on this loopback port.
+    Shard {
+        alias: String,
+        port: u16,
+    },
+}
+
+impl Target {
+    fn name(&self) -> String {
+        match self {
+            Target::Member(m) => m.name.clone(),
+            Target::Shard { alias, .. } => format!("shard:{alias}"),
+        }
+    }
 }
 
 async fn route(p: &Arc<Pool>, ctx: Ctx, keep_local: bool, kslot: KeySlot) -> ApiResult {
     let model = ctx.model.clone();
     let mut kslot = Some(kslot);
+    // a sharded model is served by its shard or not at all: no silent fallback
+    if let Some(res) = p.shard_target(&model, keep_local) {
+        let (alias, port) = res.map_err(|e| ApiError::new(503, e))?;
+        return match attempt(p, Target::Shard { alias, port }, &ctx, 1, &mut kslot).await {
+            Some(r) => Ok(r),
+            None => Err(ApiError::new(
+                503,
+                format!("the shard for {model:?} failed to answer"),
+            )),
+        };
+    }
     let mut tried: HashSet<String> = HashSet::new();
     loop {
         let (cands, listed) = p.candidates(&model, keep_local, &tried);
@@ -572,7 +888,7 @@ async fn route(p: &Arc<Pool>, ctx: Ctx, keep_local: bool, kslot: KeySlot) -> Api
             });
         };
         tried.insert(m.name.clone());
-        if let Some(resp) = attempt(p, &m, &ctx, tried.len(), &mut kslot).await {
+        if let Some(resp) = attempt(p, Target::Member(m), &ctx, tried.len(), &mut kslot).await {
             return Ok(resp);
         }
     }
@@ -618,52 +934,76 @@ fn ledger(
     });
 }
 
-/// Try one member. `Some` when the client got a response (success or relayed client error).
+/// Try one target. `Some` when the client got a response (success or relayed client error).
 async fn attempt(
     p: &Arc<Pool>,
-    m: &Member,
+    target: Target,
     ctx: &Ctx,
     attempt: usize,
     kslot: &mut Option<KeySlot>,
 ) -> Option<Response> {
-    let now = p.clock();
-    p.with_state(&m.name, |s| {
-        s.in_flight += 1;
-        s.last_used = now;
-    });
-    let mut slot = Some(MemberSlot {
-        pool: p.clone(),
-        name: m.name.clone(),
-    });
+    let name = target.name();
+    let mut slot = match &target {
+        Target::Member(m) => {
+            let now = p.clock();
+            p.with_state(&m.name, |s| {
+                s.in_flight += 1;
+                s.last_used = now;
+            });
+            Some(MemberSlot {
+                pool: p.clone(),
+                name: Some(m.name.clone()),
+            })
+        }
+        Target::Shard { .. } => {
+            if !p.shard_acquire() {
+                return None;
+            }
+            Some(MemberSlot {
+                pool: p.clone(),
+                name: None,
+            })
+        }
+    };
     let t_req = Instant::now();
     let fail = |why: String| {
-        p.fail(&m.name, &why);
+        if matches!(target, Target::Member(_)) {
+            p.fail(&name, &why);
+        }
         None
     };
     let hdr = [
-        ("x-barnraise-member", m.name.clone()),
+        ("x-barnraise-member", name.clone()),
         ("x-barnraise-attempts", attempt.to_string()),
     ];
-    let r = match p
-        .up_client
-        .post(format!("{}{CHAT}", m.url))
-        .bearer_auth(&m.token)
-        .header("content-type", "application/json")
-        .body(ctx.body.clone())
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return fail(e.to_string()),
+    let sent = match &target {
+        Target::Member(m) => {
+            p.call(m, hyper::Method::POST, CHAT, link::full(ctx.body.clone()))
+                .await
+        }
+        Target::Shard { port, .. } => {
+            let c = http_client(CONNECT_TIMEOUT, p.read_timeout.as_secs_f64());
+            c.post(format!("http://127.0.0.1:{port}{CHAT}"))
+                .header("content-type", "application/json")
+                .body(ctx.body.clone())
+                .send()
+                .await
+                .map(Up::Local)
+                .map_err(|e| e.to_string())
+        }
     };
-    let status = r.status().as_u16();
+    let r = match sent {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    let status = r.status();
     if matches!(status, 401 | 403 | 429) || status >= 500 {
         return fail(format!("member answered {status}"));
     }
     if !ctx.stream || status != 200 {
         let data = match r.bytes().await {
             Ok(d) => d,
-            Err(e) => return fail(e.to_string()),
+            Err(e) => return fail(e),
         };
         let parsed = if status == 200 {
             match serde_json::from_slice::<Value>(&data) {
@@ -682,13 +1022,13 @@ async fn attempt(
             ledger(
                 p,
                 ctx,
-                &m.name,
+                &name,
                 get("prompt_tokens"),
                 get("completion_tokens"),
                 200,
                 u.is_none(),
             );
-            p.observe(&m.name, t_req);
+            p.observe(&name, t_req);
         }
         let len = data.len();
         return Some(respond(
@@ -700,47 +1040,50 @@ async fn attempt(
         ));
     }
     // streaming: read the first line before committing, so failover is invisible until then
-    let mut lines = Lines::new(r.bytes_stream());
+    let mut lines = Lines::new(r.stream());
     match lines.next().await {
         Some(Ok(first)) => {
-            p.observe(&m.name, t_req);
+            p.observe(&name, t_req);
             let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-            let (p, m, ctx_key, model, t0) = (
-                p.clone(),
-                m.clone(),
-                ctx.key.clone(),
-                ctx.model.clone(),
-                ctx.t0,
-            );
-            let wants = ctx.client_wants_usage;
-            let kslot = kslot.take();
+            let relay_ctx = Ctx {
+                key: ctx.key.clone(),
+                model: ctx.model.clone(),
+                stream: true,
+                client_wants_usage: ctx.client_wants_usage,
+                t0: ctx.t0,
+                body: Bytes::new(),
+            };
+            let (p, kslot) = (p.clone(), kslot.take());
+            let relay_name = name.clone();
+            let member = matches!(target, Target::Member(_));
             tokio::spawn(async move {
                 relay(
                     &p,
-                    &m,
-                    (ctx_key, model, t0, wants),
+                    &relay_name,
+                    member,
+                    relay_ctx,
                     first,
                     lines,
                     tx,
-                    t_req,
                     slot,
                     kslot,
                 )
                 .await;
             });
+            let h = [
+                hdr[0].clone(),
+                hdr[1].clone(),
+                ("cache-control", "no-cache".into()),
+            ];
             Some(respond(
                 200,
                 "text/event-stream",
-                &[
-                    hdr[0].clone(),
-                    hdr[1].clone(),
-                    ("cache-control", "no-cache".into()),
-                ],
+                &h,
                 Body::from_stream(ReceiverStream::new(rx)),
                 None,
             ))
         }
-        Some(Err(e)) => fail(e.to_string()),
+        Some(Err(e)) => fail(e),
         None => fail("empty stream".into()),
     }
 }
@@ -749,28 +1092,20 @@ async fn attempt(
 #[allow(clippy::too_many_arguments)]
 async fn relay(
     p: &Arc<Pool>,
-    m: &Member,
-    (key, model, t0, wants_usage): (Key, String, Instant, bool),
+    name: &str,
+    is_member: bool,
+    ctx: Ctx,
     first: Bytes,
     mut lines: Lines,
     tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
-    _t_req: Instant,
     mut slot: Option<MemberSlot>,
     _kslot: Option<KeySlot>,
 ) {
-    let ctx = Ctx {
-        key,
-        model,
-        stream: true,
-        client_wants_usage: wants_usage,
-        t0,
-        body: Bytes::new(),
-    };
     let mut acc = Acc::default();
     let (mut skip_blank, mut client_gone) = (false, false);
     let mut line = Some(Ok(first));
     while let Some(Ok(l)) = line {
-        let (drop, skip) = scan_sse(&l, &mut acc, skip_blank, wants_usage);
+        let (drop, skip) = scan_sse(&l, &mut acc, skip_blank, ctx.client_wants_usage);
         skip_blank = skip;
         if acc.done {
             slot.take(); // the member is free as soon as it said [DONE]
@@ -787,37 +1122,39 @@ async fn relay(
         estimate_tokens(acc.chars)
     };
     if client_gone {
-        ledger(p, &ctx, &m.name, acc.prompt, tokens, 499, !acc.usage);
+        ledger(p, &ctx, name, acc.prompt, tokens, 499, !acc.usage);
         return;
     }
     if !acc.done {
         // member died mid-stream: nothing sane to resume, so say so honestly
-        p.fail(&m.name, "stream ended without [DONE]");
-        let err = json!({"error": {"message": format!("member {} failed mid-stream", m.name), "type": "member_failed"}});
+        if is_member {
+            p.fail(name, "stream ended without [DONE]");
+        }
+        let err = json!({"error": {"message": format!("member {name} failed mid-stream"), "type": "member_failed"}});
         let _ = tx.send(Ok(Bytes::from(format!("data: {err}\n\n")))).await;
-        ledger(p, &ctx, &m.name, acc.prompt, tokens, 502, !acc.usage);
+        ledger(p, &ctx, name, acc.prompt, tokens, 502, !acc.usage);
         return;
     }
-    ledger(p, &ctx, &m.name, acc.prompt, tokens, 200, !acc.usage);
+    ledger(p, &ctx, name, acc.prompt, tokens, 200, !acc.usage);
 }
 
 /// Splits an upstream byte stream into lines (each keeps its trailing newline).
 struct Lines {
-    up: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    up: BoxStream<'static, Result<Bytes, String>>,
     buf: BytesMut,
     ended: bool,
 }
 
 impl Lines {
-    fn new(s: impl futures_util::Stream<Item = reqwest::Result<Bytes>> + Send + 'static) -> Self {
+    fn new(up: BoxStream<'static, Result<Bytes, String>>) -> Self {
         Lines {
-            up: Box::pin(s),
+            up,
             buf: BytesMut::new(),
             ended: false,
         }
     }
 
-    async fn next(&mut self) -> Option<Result<Bytes, reqwest::Error>> {
+    async fn next(&mut self) -> Option<Result<Bytes, String>> {
         loop {
             if let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
                 return Some(Ok(self.buf.split_to(i + 1).freeze()));
@@ -843,6 +1180,23 @@ pub fn announce_pool(pool: &Pool, host: &str, port: u16) {
     *lock(&pool.announcement) = discover::announce("pool", &name, host, port, &[]);
 }
 
+/// Start the pool's API server. `plain` serves HTTP (loopback only, checked by the caller).
+pub fn serve_api(
+    pool: &Arc<Pool>,
+    listener: tokio::net::TcpListener,
+    plain: bool,
+    opts: serve::Opts,
+) -> Result<serve::Server, String> {
+    let tls = if plain { None } else { Some(api_tls(pool)?) };
+    Ok(serve::serve(
+        listener,
+        tls,
+        router(pool.clone()),
+        Arc::new(PoolGate(pool.clone())),
+        opts,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -853,6 +1207,7 @@ mod tests {
             url: String::new(),
             token: String::new(),
             own,
+            fp: String::new(),
         }
     }
 
