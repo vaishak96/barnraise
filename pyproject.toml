@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling>=1.18"]
+build-backend = "hatchling.build"
+
+[project]
+name = "barnraise"
+version = "0.1.0"
+description = "Pool the computers on your network, plus invited friends, into one OpenAI-compatible LLM endpoint. Request-level pooling over Ollama or llama.cpp."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [{ name = "Vaishak D A" }]
+keywords = ["llm", "ollama", "llama.cpp", "openai", "load-balancer", "local-llm", "mdns"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Utilities",
+]
+dependencies = []
+
+[project.optional-dependencies]
+mdns = ["zeroconf>=0.130"]
+dev = ["pytest>=7", "ruff>=0.4", "zeroconf>=0.130"]
+
+[project.scripts]
+barnraise = "barnraise.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/barnraise"]
+
+[tool.ruff]
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E702"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/barnraise/dashboard.py" = ["E501"]
