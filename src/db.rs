@@ -615,6 +615,28 @@ impl Db {
         .unwrap_or_default()
     }
 
+    /// (requests, tokens) served today, per member.
+    pub fn served_today_by_member(&self) -> HashMap<String, Served> {
+        let c = self.c();
+        let Ok(mut st) = c.prepare(
+            "SELECT member, COUNT(*), COALESCE(SUM(prompt_tokens+completion_tokens),0) \
+             FROM usage WHERE status=200 AND ts>=? GROUP BY member",
+        ) else {
+            return HashMap::new();
+        };
+        st.query_map([day_start(now_ts())], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                Served {
+                    requests: r.get(1)?,
+                    tokens: r.get(2)?,
+                },
+            ))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
     pub fn served_by_member(&self) -> HashMap<String, Served> {
         let c = self.c();
         let Ok(mut st) = c.prepare(

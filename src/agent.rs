@@ -334,6 +334,42 @@ impl Agent {
         .unwrap_or_default()
     }
 
+    /// The pool's read-only view for members (machines, models, today's totals, activity), over
+    /// mutual TLS with this machine's pinned certificate and its token.
+    pub async fn pool_overview(&self) -> Result<Value, String> {
+        let c = self.cfg();
+        let mut targets: Vec<(String, String)> = self
+            .pool_urls()
+            .await
+            .into_iter()
+            .map(|u| (u, c.pool_fp.clone()))
+            .collect();
+        targets.extend(
+            c.backup_urls
+                .iter()
+                .map(|u| (u.clone(), c.backup_fp.clone())),
+        );
+        let mut last = "no pool address to ask".to_string();
+        for (url, fp) in targets {
+            if !url.starts_with("https://") || !tls::valid_fp(&fp) {
+                continue;
+            }
+            let client = tls::pinned_reqwest_mtls(&fp, &self.identity, 3.0, 5.0)?;
+            let r = client
+                .get(format!("{url}/pool/overview"))
+                .bearer_auth(&c.token)
+                .header("x-barnraise-member", &c.name)
+                .send()
+                .await;
+            match r {
+                Ok(r) if r.status() == 200 => return r.json().await.map_err(|e| e.to_string()),
+                Ok(r) => last = format!("the pool answered {}", r.status()),
+                Err(e) => last = format!("cannot reach the pool: {e}"),
+            }
+        }
+        Err(last)
+    }
+
     /// HTTP client for one pool URL: https is pinned to the invite's fingerprint; plain http is
     /// accepted for loopback only.
     fn pool_client(&self, url: &str) -> Result<reqwest::Client, String> {

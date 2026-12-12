@@ -24,9 +24,9 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
@@ -39,6 +39,18 @@ pub const CHAT: &str = "/v1/chat/completions";
 pub const POLL_EVERY: f64 = 3.0;
 pub const QUARANTINE: f64 = 5.0;
 pub const CONNECT_TIMEOUT: f64 = 3.0;
+
+/// One served request, kept in memory only (the last 50). Never holds prompt text.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Activity {
+    pub id: u64,
+    pub ts: f64,
+    pub key: String,
+    pub machine: String,
+    pub model: String,
+    pub tokens: i64,
+    pub ms: i64,
+}
 
 /// What a member's `/barnraise/info` reports about sharding.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -113,6 +125,8 @@ pub struct Pool {
     /// (per-key cap, longest wait). A zero wait turns queueing off.
     queue_cfg: Mutex<(usize, Duration)>,
     pub admin_token: Mutex<String>,
+    activity: Mutex<VecDeque<Activity>>,
+    activity_seq: AtomicU64,
     start: Instant,
     poll_every: f64,
     pub(crate) read_timeout: Duration,
@@ -338,6 +352,8 @@ impl Pool {
             queue_len: AtomicUsize::new(0),
             queue_cfg: Mutex::new((64, Duration::from_secs(60))),
             admin_token: Mutex::new(String::new()),
+            activity: Mutex::new(VecDeque::new()),
+            activity_seq: AtomicU64::new(0),
             start: Instant::now(),
             poll_every,
             read_timeout: Duration::from_secs_f64(read_timeout),
@@ -613,6 +629,55 @@ impl Pool {
         out.into_iter().collect()
     }
 
+    pub(crate) fn push_activity(&self, mut a: Activity) {
+        a.id = self.activity_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut q = lock(&self.activity);
+        if q.len() >= 50 {
+            q.pop_front();
+        }
+        q.push_back(a);
+    }
+
+    /// The last 50 served requests, newest first.
+    pub fn recent_activity(&self) -> Vec<Activity> {
+        lock(&self.activity).iter().rev().cloned().collect()
+    }
+
+    /// What a member may see of the pool: machines, models, today's totals, its own share and the
+    /// activity feed. No key names, no per-key usage, no prompt text.
+    pub fn overview_for(&self, member: &str) -> Value {
+        let snap = self.snapshot();
+        let machines: Vec<Value> = snap["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|m| {
+                json!({"name": m["name"], "accepting": m["accepting"], "reason": m["reason"],
+                       "in_flight": m["in_flight"], "max_concurrent": m["max_concurrent"],
+                       "models": m["models"], "loaded": m["loaded"]})
+            })
+            .collect();
+        let (mut requests, mut tokens) = (0i64, 0i64);
+        for k in self.db.keys_with_usage() {
+            requests += k.requests_today;
+            tokens += k.tokens_today;
+        }
+        let mine = self
+            .db
+            .served_today_by_member()
+            .get(member)
+            .copied()
+            .unwrap_or_default();
+        let feed: Vec<Value> = self
+            .recent_activity()
+            .into_iter()
+            .map(|a| json!({"id": a.id, "ts": a.ts, "machine": a.machine, "tokens": a.tokens, "ms": a.ms}))
+            .collect();
+        json!({"pool": snap["pool"], "machines": machines, "models": self.models(false),
+               "today": {"requests": requests, "tokens": tokens},
+               "mine": {"requests": mine.requests, "tokens": mine.tokens}, "activity": feed})
+    }
+
     // ---- dashboard snapshot -----------------------------------------
     pub fn snapshot(&self) -> Value {
         let served = self.db.served_by_member();
@@ -658,6 +723,7 @@ impl Pool {
         json!({"pool": self.db.get_meta("name").unwrap_or_else(|| "pool".into()), "members": rows,
                "keys": keys, "time": now_ts(), "fingerprint": self.identity.fp,
                "shard": self.shard_status(), "standby": self.standby_view(),
+               "activity": self.recent_activity(),
                "queue": {"depth": total, "cap_per_key": cap, "max_wait_s": wait.as_secs(),
                          "today": self.db.queue_counts_today()}})
     }
@@ -939,6 +1005,7 @@ pub fn router(pool: Arc<Pool>) -> Router {
         .route("/pool/register", post(register))
         .route("/pool/leave", post(leave))
         .route("/pool/replicate", get(replicate))
+        .route("/pool/overview", get(overview))
         .route(CHAT, post(chat))
         .fallback(|| async { ApiError::new(404, "not found") })
         .layer(axum::middleware::from_fn_with_state(pool.clone(), guard_mw))
@@ -1067,6 +1134,25 @@ async fn replicate(
         200,
         &serde_json::to_value(rep).unwrap_or_default(),
     ))
+}
+
+/// A member's read-only view of the pool. Needs the member's pinned certificate *and* its token.
+async fn overview(
+    State(p): S,
+    axum::Extension(serve::PeerFp(fp)): axum::Extension<serve::PeerFp>,
+    h: HeaderMap,
+) -> ApiResult {
+    let name = header(&h, "x-barnraise-member");
+    let ok = p.db.member(name).is_some_and(|m| {
+        same(&m.token, &bearer(&h))
+            && fp
+                .as_deref()
+                .is_some_and(|f| !m.fp.is_empty() && same(f, &m.fp))
+    });
+    if !ok {
+        return Err(ApiError::new(403, "registration refused"));
+    }
+    Ok(json_response(200, &p.overview_for(name)))
 }
 
 async fn leave(State(p): S, req: Request) -> ApiResult {
@@ -1272,6 +1358,17 @@ fn ledger(
     status: i64,
     estimated: bool,
 ) {
+    if status == 200 {
+        p.push_activity(Activity {
+            id: 0,
+            ts: now_ts(),
+            key: ctx.key.name.clone(),
+            machine: member.to_string(),
+            model: ctx.model.clone(),
+            tokens: prompt + completion,
+            ms: ctx.t0.elapsed().as_millis() as i64,
+        });
+    }
     p.db.record_usage(&Usage {
         key_id: ctx.key.id,
         member,

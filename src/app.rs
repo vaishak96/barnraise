@@ -32,7 +32,7 @@ use tokio::sync::Mutex;
 pub const DEFAULT_APP_PORT: u16 = 8745;
 const MAX_BODY: usize = 16 * 1024;
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
-font-src data:; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+font-src data:; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const HTML: &str = include_str!("app.html");
 const CSS: &str = include_str!("app.css");
 const JS: &str = include_str!("app.js");
@@ -54,10 +54,18 @@ struct Rt {
     agent_error: String,
 }
 
+#[derive(Default)]
+struct Lan {
+    at: Option<std::time::Instant>,
+    pools: Vec<crate::discover::Seen>,
+    agents: Vec<crate::discover::Seen>,
+}
+
 pub struct App {
     port: u16,
     csrf: String,
     rt: Mutex<Rt>,
+    lan: std::sync::Mutex<Lan>,
 }
 
 type S = State<Arc<App>>;
@@ -69,6 +77,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/app.js", get(js_file))
         .route("/api/state", get(state))
         .route("/api/backends", get(backends))
+        .route("/api/poolview", get(poolview))
+        .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/api/do/{act}", post(act))
         .fallback(|State(a): S, h: HeaderMap| async move {
             match a.guard(&h) {
@@ -144,8 +154,52 @@ async fn state(State(a): S, h: HeaderMap) -> Response {
     if let Err(r) = a.guard(&h) {
         return r;
     }
+    refresh_lan(&a);
     let rt = a.rt.lock().await;
-    js(200, &view(&rt).await)
+    let mut v = view(&rt).await;
+    let lan = a.lan.lock().unwrap_or_else(|e| e.into_inner());
+    // not already joined here, and not this machine's own pool
+    let joined: Vec<String> = rt
+        .pool
+        .as_ref()
+        .map(|p| p.pool.db.members().into_iter().map(|m| m.url).collect())
+        .unwrap_or_default();
+    let own_port = rt.pool.as_ref().map(|p| p.port);
+    v["lan"] = json!({
+        "agents": lan.agents.iter().filter(|s| !joined.contains(&format!("https://{}:{}", s.host, s.port))).collect::<Vec<_>>(),
+        "pools": lan.pools.iter().filter(|s| Some(s.port) != own_port || rt.pool.is_none()).collect::<Vec<_>>()});
+    js(200, &v)
+}
+
+/// What the Pool tab shows, by role: the owner's full view, a member's read-only view fetched
+/// from the pool, or nothing.
+async fn poolview(State(a): S, h: HeaderMap) -> Response {
+    if let Err(r) = a.guard(&h) {
+        return r;
+    }
+    let rt = a.rt.lock().await;
+    if let Some(p) = &rt.pool {
+        let mut s = p.pool.snapshot();
+        s["url"] = json!(p.base_url);
+        s["mode"] = json!(p.mode);
+        return js(200, &json!({"role": "owner", "pool": s}));
+    }
+    let Some(r) = &rt.agent else {
+        return js(200, &json!({"role": "none"}));
+    };
+    let agent = r.agent.clone();
+    drop(rt);
+    let cfg = agent.cfg();
+    match agent.pool_overview().await {
+        Ok(o) => js(
+            200,
+            &json!({"role": "member", "you": cfg.name, "overview": o}),
+        ),
+        Err(e) => js(
+            200,
+            &json!({"role": "member", "pool_name": cfg.pool_name, "you": cfg.name, "error": e}),
+        ),
+    }
 }
 
 /// Models installed on a local Ollama or llama.cpp. Only loopback addresses are probed.
@@ -220,6 +274,25 @@ async fn act(State(a): S, Path(name): Path<String>, req: Request) -> Response {
         Ok(r) => js(200, &r),
         Err(e) => fail(400, &e),
     }
+}
+
+/// Look for pools and agents on the LAN (mDNS) in the background, at most every 30 s.
+fn refresh_lan(a: &Arc<App>) {
+    {
+        let mut g = a.lan.lock().unwrap_or_else(|e| e.into_inner());
+        if g.at.is_some_and(|t| t.elapsed().as_secs() < 30) {
+            return;
+        }
+        g.at = Some(std::time::Instant::now());
+    }
+    let a = a.clone();
+    std::thread::spawn(move || {
+        let pools = crate::discover::browse("pool", 2.0);
+        let agents = crate::discover::browse("agent", 2.0);
+        let mut g = a.lan.lock().unwrap_or_else(|e| e.into_inner());
+        g.pools = pools;
+        g.agents = agents;
+    });
 }
 
 // ---- state view --------------------------------------------------------------------------
@@ -599,6 +672,7 @@ pub async fn run(port: u16, open: bool) -> Result<(), String> {
         port,
         csrf: new_secret("csrf_"),
         rt: Mutex::new(Rt::default()),
+        lan: Default::default(),
     });
     resume(&mut *app.rt.lock().await).await;
     let url = format!("http://127.0.0.1:{port}/");

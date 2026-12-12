@@ -1,5 +1,5 @@
 //! `barnraise app`: HTTP tests of every action, the hardening checks, and an end-to-end run with
-//! two real app processes (one starts a pool, one joins it) on ports 8740-8749.
+//! two real app processes (one starts a pool, one joins it) on free ports in 8740-8749 (never fixed ones: a demo may hold some).
 #![allow(clippy::await_holding_lock)]
 mod common;
 
@@ -102,6 +102,13 @@ impl AppProc {
     }
 }
 
+/// A free port in 8740-8749 (other demos may hold some of them).
+fn free_port() -> u16 {
+    (8740..=8749u16)
+        .find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
+        .expect("no free port in 8740-8749")
+}
+
 async fn until<F: AsyncFn() -> bool>(secs: u64, what: &str, f: F) {
     let t0 = Instant::now();
     while !f().await {
@@ -116,7 +123,7 @@ async fn until<F: AsyncFn() -> bool>(secs: u64, what: &str, f: F) {
 #[tokio::test]
 async fn page_assets_and_headers() {
     let _g = serial();
-    let a = AppProc::start(8745).await;
+    let a = AppProc::start(free_port()).await;
     for p in ["/", "/app.css", "/app.js", "/api/state"] {
         let r = a.c.get(a.url(p)).send().await.unwrap();
         assert_eq!(r.status(), 200, "{p}");
@@ -163,11 +170,11 @@ async fn page_assets_and_headers() {
 #[tokio::test]
 async fn foreign_host_and_origin_are_refused() {
     let _g = serial();
-    let a = AppProc::start(8745).await;
+    let a = AppProc::start(free_port()).await;
     for p in ["/", "/api/state", "/app.js", "/api/backends", "/nothing"] {
         let r =
             a.c.get(a.url(p))
-                .header("host", "evil.example:8745")
+                .header("host", "evil.example:80")
                 .send()
                 .await
                 .unwrap();
@@ -184,7 +191,7 @@ async fn foreign_host_and_origin_are_refused() {
     // a POST from another site: right token (it cannot read it, but suppose it did) and wrong Origin
     for origin in [
         "http://evil.example",
-        "https://127.0.0.1:8745",
+        "https://127.0.0.1:80",
         "null",
         "http://127.0.0.1:9999",
     ] {
@@ -204,7 +211,7 @@ async fn foreign_host_and_origin_are_refused() {
 #[tokio::test]
 async fn csrf_content_type_and_body_rules() {
     let _g = serial();
-    let a = AppProc::start(8745).await;
+    let a = AppProc::start(free_port()).await;
     let post = |extra: Option<(&'static str, String)>, ctype: &'static str, body: String| {
         let mut rb =
             a.c.post(a.url("/api/do/pool-create"))
@@ -309,7 +316,8 @@ async fn csrf_content_type_and_body_rules() {
 #[tokio::test]
 async fn every_action_endpoint() {
     let _g = serial();
-    let a = AppProc::start(8745).await;
+    let a = AppProc::start(free_port()).await;
+    let pp = free_port();
     // without a pool or an agent, actions say so
     for (act, body) in [
         ("invite", json!({})),
@@ -333,7 +341,7 @@ async fn every_action_endpoint() {
     assert_eq!(
         a.act(
             "pool-create",
-            json!({"name": "p", "mode": "internet", "public_url": "http://x.example:8741"})
+            json!({"name": "p", "mode": "internet", "public_url": "http://x.example:80"})
         )
         .await
         .0,
@@ -349,10 +357,10 @@ async fn every_action_endpoint() {
     let p = a
         .ok(
             "pool-create",
-            json!({"name": "barn", "mode": "local", "port": 8741}),
+            json!({"name": "barn", "mode": "local", "port": pp}),
         )
         .await;
-    assert_eq!(p["url"], "https://127.0.0.1:8741");
+    assert_eq!(p["url"], format!("https://127.0.0.1:{pp}"));
     let fp = p["fingerprint"].as_str().unwrap().to_string();
     assert_eq!(fp.len(), 64);
     assert_eq!(
@@ -467,7 +475,7 @@ async fn every_action_endpoint() {
     // the pool and its keys come back when started again in the same home
     a.ok(
         "pool-create",
-        json!({"name": "barn", "mode": "local", "port": 8741}),
+        json!({"name": "barn", "mode": "local", "port": pp}),
     )
     .await;
     assert!(a.state().await["pool"]["keys"].as_array().unwrap().len() == 1);
@@ -477,12 +485,13 @@ async fn every_action_endpoint() {
 async fn two_apps_start_join_and_serve() {
     let _g = serial();
     let mut fb = FakeBackend::new("m", BackendOpts::default()).await;
-    let a = AppProc::start(8745).await;
-    let b = AppProc::start(8746).await;
+    let a = AppProc::start(free_port()).await;
+    let b = AppProc::start(free_port()).await;
+    let pp = free_port();
     let p = a
         .ok(
             "pool-create",
-            json!({"name": "barn", "mode": "local", "port": 8741}),
+            json!({"name": "barn", "mode": "local", "port": pp}),
         )
         .await;
     let fp = p["fingerprint"].as_str().unwrap().to_string();
@@ -527,7 +536,7 @@ async fn two_apps_start_join_and_serve() {
     // a request through the pool, pinned to its certificate
     let c = barnraise::tls::pinned_reqwest(&fp, 3.0, 10.0).unwrap();
     let r = c
-        .post("https://127.0.0.1:8741/v1/chat/completions")
+        .post(format!("https://127.0.0.1:{pp}/v1/chat/completions"))
         .bearer_auth(&key)
         .json(&chat())
         .send()
@@ -563,7 +572,7 @@ async fn two_apps_start_join_and_serve() {
     // nobody accepts: the job waits in the queue (up to a minute), so a short client gives up
     let short = barnraise::tls::pinned_reqwest(&fp, 3.0, 2.0).unwrap();
     let r = short
-        .post("https://127.0.0.1:8741/v1/chat/completions")
+        .post(format!("https://127.0.0.1:{pp}/v1/chat/completions"))
         .bearer_auth(&key)
         .json(&chat())
         .send()
@@ -600,10 +609,11 @@ async fn two_apps_start_join_and_serve() {
 async fn idle_waiting_and_offline_states() {
     let _g = serial();
     let mut fb = FakeBackend::new("m", BackendOpts::default()).await;
-    let a = AppProc::start(8745).await;
+    let a = AppProc::start(free_port()).await;
+    let pp = free_port();
     a.ok(
         "pool-create",
-        json!({"name": "barn", "mode": "local", "port": 8741}),
+        json!({"name": "barn", "mode": "local", "port": pp}),
     )
     .await;
     let code = a.ok("invite", json!({"own": true})).await["code"]
@@ -654,4 +664,111 @@ async fn idle_waiting_and_offline_states() {
             .unwrap()
             .contains("backend")
     );
+}
+
+#[tokio::test]
+async fn pool_tab_works_in_every_role() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let a = AppProc::start(free_port()).await;
+    let b = AppProc::start(free_port()).await;
+    let pv = |p: &AppProc| {
+        let c = p.c.clone();
+        let u = p.url("/api/poolview");
+        async move {
+            c.get(u)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    // neither: a clear role, no data
+    let v = pv(&b).await;
+    assert_eq!(v["role"], "none");
+    assert!(v.get("pool").is_none() && v.get("overview").is_none());
+    // the endpoint is guarded like the rest
+    let r =
+        a.c.get(a.url("/api/poolview"))
+            .header("host", "evil.example:80")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(r.status(), 403);
+
+    // owner: the full view with keys and usage per key
+    let pp = free_port();
+    let p = a
+        .ok(
+            "pool-create",
+            json!({"name": "barn", "mode": "local", "port": pp}),
+        )
+        .await;
+    let fp = p["fingerprint"].as_str().unwrap().to_string();
+    let secret = a
+        .ok("key-create", json!({"name": "private-key-name"}))
+        .await["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let v = pv(&a).await;
+    assert_eq!(v["role"], "owner");
+    assert_eq!(v["pool"]["keys"][0]["name"], "private-key-name");
+    assert!(v["pool"]["members"].is_array() && v["pool"]["queue"].is_object());
+
+    // member: read-only, fetched from the pool over mutual TLS
+    let code = a.ok("invite", json!({"own": false})).await["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    b.ok(
+        "join",
+        json!({"invite": code, "name": "laptop-b", "backend": fb.url(), "models": ["m1"]}),
+    )
+    .await;
+    until(20, "member sees the pool", async || {
+        pv(&b).await["overview"]["machines"][0]["accepting"] == true
+    })
+    .await;
+    let c = barnraise::tls::pinned_reqwest(&fp, 3.0, 10.0).unwrap();
+    let r = c
+        .post(format!("https://127.0.0.1:{pp}/v1/chat/completions"))
+        .bearer_auth(&secret)
+        .json(&chat())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    until(10, "member sees today's totals", async || {
+        pv(&b).await["overview"]["today"]["requests"] == 1
+    })
+    .await;
+    let v = pv(&b).await;
+    assert_eq!(v["role"], "member");
+    assert_eq!(v["you"], "laptop-b");
+    let o = &v["overview"];
+    assert_eq!(o["pool"], "barn");
+    assert_eq!(o["machines"][0]["name"], "laptop-b");
+    assert_eq!(o["models"], json!(["m1"]));
+    assert_eq!(o["mine"]["requests"], 1);
+    assert_eq!(o["activity"][0]["machine"], "laptop-b");
+    // nothing owner-only leaks: no key names, no per-key usage, no key list, no secrets
+    let text = v.to_string();
+    assert!(
+        !text.contains("private-key-name") && !text.contains(&secret),
+        "{text}"
+    );
+    assert!(v["overview"].get("keys").is_none() && !text.contains("tokens_total"));
+    // the pool refuses the overview without the member's certificate and token
+    let r = c
+        .get(format!("https://127.0.0.1:{pp}/pool/overview"))
+        .bearer_auth("x")
+        .header("x-barnraise-member", "laptop-b")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    drop(fb);
 }

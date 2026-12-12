@@ -2,7 +2,7 @@
 // No innerHTML anywhere: every value reaches the page through textContent or setAttribute.
 const $ = id => document.getElementById(id);
 const csrf = document.querySelector('meta[name=csrf]').content;
-let S = null, tab = null, cur = { key: '', update: null };
+let S = null, PV = null, tab = null, cur = { key: '', update: null };
 const ui = {};
 
 function h(tag, props, ...kids) {
@@ -91,7 +91,7 @@ function show(key, build) {
 
 function welcome(v) {
   const pick = (title, text, t) => h('div', { class: 'card pick', tabindex: '0', role: 'button',
-    onclick: () => { tab = t; poll(); }, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { tab = t; poll(); } } },
+    onclick: () => { tab = t; ui.startForm = t === 'pool'; poll(); }, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { tab = t; ui.startForm = t === 'pool'; poll(); } } },
     h('h2', {}, title), h('div', {}, text));
   v.append(h('p', {}, 'Share the computers you trust into one private LLM endpoint. Choose how this machine takes part.'),
     h('div', { class: 'grid2' },
@@ -115,18 +115,14 @@ function startPool(v) {
       field('Pool name', name), field('Who can reach it', mode), pubField, field('Port', port),
       h('div', { class: 'row' }, btn('Start pool', () => go(async () => {
         await call('pool-create', { name: name.value, mode: mode.value, public_url: pub.value, port: +port.value });
-        tab = 'pool';
+        ui.startForm = false; tab = 'pool';
       })))),
     h('div', { class: 'hint' }, 'In LAN and Internet modes the pool listens on the network over HTTPS (TLS 1.3, certificate pinned by every invite). Loopback is the default for a reason: only widen it on purpose.'));
 }
 
 function poolView(v) {
   const head = h('div', { class: 'card' });
-  const inviteOut = h('div'), keyOut = h('div');
-  const own = checkbox('This is my own machine (do not ask for a name)', true);
-  const uses = h('input', { type: 'number', value: '1', min: '1', max: '1000' });
-  const mins = h('select', {}, [['15', '15 minutes'], ['60', '1 hour'], ['1440', '1 day'], ['10080', '7 days']]
-    .map(([a, b]) => h('option', Object.assign({ value: a }, a === '60' ? { selected: 'selected' } : {}), b)));
+  const keyOut = h('div');
   const kname = h('input', { type: 'text', placeholder: 'e.g. laptop-app', maxlength: '40' });
   const ktok = h('input', { type: 'number', value: '0', min: '0' });
   const kreq = h('input', { type: 'number', value: '0', min: '0' });
@@ -134,17 +130,6 @@ function poolView(v) {
   const klocal = checkbox('Keep local: this key may only use my own machines', false);
   const mem = h('div'), models = h('div'), keys = h('div'), extra = h('div');
   v.append(head,
-    h('h2', {}, 'Invite a machine'),
-    h('div', { class: 'card' },
-      own.el, h('div', { class: 'grid2' }, field('Uses', uses), field('Expires after', mins)),
-      h('div', { class: 'row' }, btn('Create invite', () => go(async () => {
-        const r = await call('invite', { own: own.box.checked, uses: +uses.value, minutes: +mins.value });
-        inviteOut.textContent = '';
-        inviteOut.append(h('div', { class: 'ok' }, `Invite for ${r.url}: ${r.uses} use(s), expires in ${r.minutes} minutes. Shown once; send it only to the person who should join.`),
-          h('div', { class: 'code' }, r.code), btn('Copy code', e => copy(r.code, e.target)), ' ',
-          btn('Copy link', e => copy(r.link, e.target)), qrSvg(r.qr),
-          h('div', { class: 'hint' }, 'Check the fingerprint with the new member by another channel: ' + fpFmt(S.pool.fingerprint)));
-      }))), inviteOut),
     h('h2', {}, 'API keys'),
     h('div', { class: 'card' },
       h('div', { class: 'grid2' }, field('Key name', kname), field('Max concurrent', kconc),
@@ -179,10 +164,10 @@ function poolView(v) {
     models.textContent = '';
     models.append(Object.keys(by).length ? table(['model', 'members', 'warm'], Object.keys(by).sort().map(k => [k, by[k].n, by[k].w])) : h('div', { class: 'dim' }, 'none'));
     keys.textContent = '';
-    keys.append(h('h2', {}, 'Keys and queue'), p.keys.length ? table(['key', 'tokens today', 'requests today', 'quota', 'keep local', 'queued', 'oldest wait', ''],
+    keys.append(h('h2', {}, 'Keys and queue'), p.keys.length ? table(['key', 'tokens today', 'requests today', 'quota', 'keep local', 'all-time tokens', 'queued', 'oldest wait', ''],
       p.keys.map(k => [k.name + (k.revoked ? ' (revoked)' : ''), k.tokens_today, k.requests_today,
         (k.daily_tokens ? k.daily_tokens + ' tok' : 'no tok cap') + ' / ' + (k.daily_requests ? k.daily_requests + ' req' : 'no req cap'),
-        k.keep_local ? 'yes' : 'no', k.queued, k.queued ? (k.oldest_wait_ms / 1000).toFixed(1) + ' s' : '-',
+        k.keep_local ? 'yes' : 'no', k.tokens_total, k.queued, k.queued ? (k.oldest_wait_ms / 1000).toFixed(1) + ' s' : '-',
         k.revoked ? '' : btn('revoke', () => { if (confirm('Revoke key ' + k.name + '?')) go(() => call('key-revoke', { name: k.name })); })]))
       : h('div', { class: 'dim' }, 'No keys yet.'),
       h('div', { class: 'dim' }, `Queue: ${p.queue.depth} waiting; up to ${p.queue.cap_per_key} per key, ${p.queue.max_wait_s} s each.`));
@@ -191,9 +176,53 @@ function poolView(v) {
     const stand = sb.role === 'standby'
       ? `this pool is a standby of ${sb.primary}${sb.active ? ' and is serving now' : ' (waiting)'}`
       : (sb.approved && sb.approved.length ? `${sb.approved.length} approved standby pool(s)` : 'none');
-    extra.append(h('h2', {}, 'Shard group and standby'),
+    const seen = (S.lan && S.lan.agents) || [];
+    extra.append(h('h2', {}, 'Seen on your network, not joined'),
+      seen.length ? h('div', {}, seen.map(x => h('div', {}, `${x.name} at ${x.host}:${x.port}`))) : h('div', { class: 'dim' }, 'none'),
+      h('h2', {}, 'Shard group and standby'),
       h('div', {}, 'Shard group: ', sh ? `${sh.model} on ${sh.members.join(', ')} (${sh.failed ? 'failed: ' + sh.failed : sh.ready ? 'ready' : 'starting'})` : 'none'),
       h('div', {}, 'Standby pool: ', stand));
+  };
+}
+
+
+function inviteView(v) {
+  const own = checkbox('This is my own machine (do not ask for a name)', true);
+  const uses = h('input', { type: 'number', value: '1', min: '1', max: '1000' });
+  const mins = h('select', {}, [['15', '15 minutes'], ['60', '1 hour'], ['1440', '1 day'], ['10080', '7 days']]
+    .map(([a, b]) => h('option', Object.assign({ value: a }, a === '60' ? { selected: 'selected' } : {}), b)));
+  const inviteOut = h('div');
+  v.append(h('h2', {}, 'Invite a machine'),
+    h('div', { class: 'card' },
+      own.el, h('div', { class: 'grid2' }, field('Uses', uses), field('Expires after', mins)),
+      h('div', { class: 'row' }, btn('Create invite', () => go(async () => {
+        const r = await call('invite', { own: own.box.checked, uses: +uses.value, minutes: +mins.value });
+        inviteOut.textContent = '';
+        inviteOut.append(h('div', { class: 'ok' }, `Invite for ${r.url}: ${r.uses} use(s), expires in ${r.minutes} minutes. Shown once; send it only to the person who should join.`),
+          h('div', { class: 'code' }, r.code), btn('Copy code', e => copy(r.code, e.target)), ' ',
+          btn('Copy link', e => copy(r.link, e.target)), qrSvg(r.qr),
+          h('div', { class: 'hint' }, 'Check the fingerprint with the new member by another channel: ' + fpFmt(S.pool.fingerprint)));
+      }))), inviteOut));
+  return null;
+}
+
+function memberPoolView(v) {
+  const intro = h('div', { class: 'card' }), tot = h('div'), mach = h('div'), mods = h('div');
+  v.append(intro, h('h2', {}, 'Today'), tot, h('h2', {}, 'Machines in this pool'), mach, h('h2', {}, 'Models you can use'), mods);
+  return () => {
+    const d = PV; if (!d || d.role !== 'member') return;
+    intro.textContent = '';
+    if (d.error) { intro.append(h('div', { class: 'err' }, 'Could not reach the pool: ' + d.error)); return; }
+    const o = d.overview;
+    intro.append(h('div', {}, 'Pool ', h('b', {}, o.pool), '. You can look but not change anything here: the owner manages invites and keys.'));
+    tot.textContent = '';
+    tot.append(table(['', 'requests', 'tokens'], [['whole pool today', o.today.requests, o.today.tokens], ['this machine today', o.mine.requests, o.mine.tokens]]));
+    mach.textContent = '';
+    mach.append(table(['machine', 'status', 'busy', 'models'], o.machines.map(m => [
+      h('span', { class: m.accepting ? 'on' : 'off' }, m.name + (m.name === d.you ? ' (you)' : '')),
+      m.accepting ? 'ready' : m.reason, [bar(m.in_flight, m.max_concurrent), ` ${m.in_flight} of ${m.max_concurrent}`], m.models.join(', ')])));
+    mods.textContent = '';
+    mods.append(o.models.length ? h('div', {}, o.models.join(', ')) : h('div', { class: 'dim' }, 'No machine is ready right now.'));
   };
 }
 
@@ -309,23 +338,40 @@ function joinView(v) {
 }
 
 // ---- shell -----------------------------------------------------------------------------
+const TABS = [['ask', 'Ask'], ['machine', 'My machine'], ['pool', 'Pool'], ['invite', 'Invite']];
 function drawTabs() {
   const t = $('tabs'); t.textContent = '';
   if (!tab) { t.style.display = 'none'; return; }
   t.style.display = '';
-  [['machine', 'My machine'], ['pool', 'Pool']].forEach(([k, label]) =>
+  TABS.forEach(([k, label]) =>
     t.append(h('button', { type: 'button', class: tab === k ? 'cur' : '', onclick: () => { tab = k; showError(''); poll(); } }, label), ' '));
+}
+function askView(v) {
+  v.append(h('h2', {}, 'Ask'), h('div', { class: 'card' }, 'Asking a question from this window comes next.'));
+  return null;
 }
 function route() {
   if (!tab && !S.agent && !S.pool && !S.saved_pool) { show('welcome', v => { welcome(v); }); return; }
-  if (!tab) tab = S.agent ? 'machine' : (S.pool ? 'pool' : 'machine');
-  if (tab === 'machine') {
-    if (S.agent) show('machine', machineView); else show('join', joinView);
-  } else if (S.pool) show('pool', poolView); else show('startpool', v => { startPool(v); });
+  if (!tab) tab = 'ask';
+  if (tab === 'ask') show('ask', askView);
+  else if (tab === 'machine') { if (S.agent) show('machine', machineView); else show('join', joinView); }
+  else if (tab === 'invite') {
+    if (S.pool) show('invite', inviteView);
+    else show('invite-none', v => { v.append(h('h2', {}, 'Invite'), h('div', { class: 'card' }, 'Inviting people needs a pool. ', btn('Start a pool', () => { tab = 'pool'; poll(); }))); });
+  } else if (ui.startForm) show('startpool', v => { startPool(v); });
+  else if (!PV) return;
+  else if (PV.role === 'owner') show('pool', poolView);
+  else if (PV.role === 'member') show('poolm', memberPoolView);
+  else show('poolnone', v => {
+    v.append(h('h2', {}, 'Pool'), h('div', { class: 'card' },
+      h('div', {}, 'This machine is not part of a pool yet. Start your own, or join a friend\'s.'),
+      h('div', { class: 'row' }, btn('Start a pool', () => { ui.startForm = true; poll(); }), btn('Join a pool', () => { tab = 'machine'; poll(); }))));
+  });
 }
 async function poll() {
   try {
     S = await get('/api/state');
+    PV = tab === 'pool' ? await get('/api/poolview') : null;
   } catch (e) { showError(e.message); return; }
   const bits = [];
   if (S.pool) bits.push(`pool ${S.pool.pool}: ${S.pool.members.length} member(s)`);
