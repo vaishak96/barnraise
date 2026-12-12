@@ -25,3 +25,17 @@ the wire (use Tailscale/WireGuard off the LAN; on a LAN anyone on the same switc
   (the pool must present them), mode 600.
 - Invites are single-use by default and expire.
 - Model names, member names and URLs from members are treated as untrusted input (length-limited, never executed).
+
+## Update: transport, internet joining and the local app
+The v0.1 text above said TLS was out of scope. It is now in scope and on by default; read these together with
+[07 TLS and tunnel](07-tls-tunnel.md), [08 threat model](08-threat-model.md) and [12 local app](12-app.md).
+
+- Every hop is TLS 1.3 with the peer's certificate fingerprint pinned (from the invite). No public CA is involved.
+- The pool API refuses plain HTTP off loopback. `--plain-http-loopback` exists for tests and is refused on any other bind.
+- Invites expire (default 1 hour), are single-use by default, and carry the pool's fingerprint. Re-pinning a member to a
+  new certificate needs a fresh invite.
+- Keep-local never falls back, idle-only fails closed, and the ledger and queue log store counts, never prompt text.
+- The sharding feature widens what a member sees (activations, not only prompts); it is off unless the owner passes
+  `--allow-shard` and the pool owner starts a shard by hand. See spec 09.
+- The local app binds loopback, checks Host and Origin, requires a CSRF token on every state change, shows secrets once
+  and never logs them.

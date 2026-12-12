@@ -905,9 +905,13 @@ struct MemberSlot {
 impl Drop for MemberSlot {
     fn drop(&mut self) {
         match &self.name {
-            Some(n) => self
-                .pool
-                .with_state(n, |s| s.in_flight = s.in_flight.saturating_sub(1)),
+            Some(n) => self.pool.with_state(n, |s| {
+                s.in_flight = s.in_flight.saturating_sub(1);
+                // The member's last report still counts this request until the next poll (up to
+                // 3 s). Dropping it here keeps a finished request from making the member look
+                // half-busy, which would turn sticky routing off for a conversation's next turn.
+                s.info.in_flight = s.info.in_flight.saturating_sub(1);
+            }),
             None => self.pool.shard_release(),
         }
         self.pool.dispatch(); // a place just freed up: let the next waiting job have it
