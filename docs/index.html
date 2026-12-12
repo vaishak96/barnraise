@@ -157,7 +157,7 @@ footer a{color:#bdbdbd;text-decoration:none}footer a:hover{color:#fff}
     <div class="warn"><strong>Every member machine can read the prompts it serves and the answers it produces.</strong> The model runs on their computer, and barnraise cannot hide that. A member could also log prompts, return wrong answers, or lie about which model it runs. Do not send secrets or client data to a pool whose members you would not hand them to.</div>
     <ul class="ticks">
       <li>A token is required on every hop. There is no open proxy.</li>
-      <li>Invites work once and expire after 24 hours by default.</li>
+      <li>Invites work once and expire after 1 hour by default.</li>
       <li>API keys are stored hashed. The ledger never stores prompt text.</li>
       <li>The dashboard listens on loopback only and rejects requests from other hosts and origins.</li>
       <li>Every hop is TLS 1.3, and both ends pin each other's certificate fingerprint, so a stolen token alone is useless.</li>
@@ -202,6 +202,7 @@ curl -k --pinnedpubkey 'sha256//...' https://&lt;lan-ip&gt;:8740/v1/chat/complet
     <h2>Questions.</h2>
     <div class="faq">
       <details><summary>Why not just use a load balancer?</summary><p>Tools such as LiteLLM or Olla assume one operator who edits a config. barnraise adds invite joining, LAN discovery, controls that stay with each owner, per-key quotas and a ledger.</p></details>
+      <details><summary>Can it prove a member ran the right model honestly?</summary><p>No, and that is out of scope. There is no attestation or output verification: barnraise is for a small circle of machines whose owners you already trust, such as family, a lab or a team, not a public network of strangers.</p></details>
       <details><summary>Does it make a single request faster?</summary><p>No. Each request runs on one machine, so its speed is that machine's speed. The pool lets more requests run at once and routes around busy or dead machines.</p></details>
       <details><summary>What happens if a machine dies mid-answer?</summary><p>Before the first byte, the request moves to another member and the client never notices. After streaming has started, the client gets an error event and can retry.</p></details>
       <details><summary>Can friends outside my home network join?</summary><p>Yes. A member dials out to the pool over mutual TLS, so only the pool needs one reachable port. This is new and still experimental; a VPN such as Tailscale also works.</p></details>
