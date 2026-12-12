@@ -44,6 +44,10 @@ struct PoolRun {
     mode: String,
     /// The address invites carry.
     base_url: String,
+    /// Where this process reaches its own pool.
+    local_host: String,
+    /// The owner's own key ("app"), held in memory only: the database keeps a hash.
+    app_key: String,
 }
 
 #[derive(Default)]
@@ -52,6 +56,8 @@ struct Rt {
     agent: Option<AgentRun>,
     pool_error: String,
     agent_error: String,
+    /// A member's key for Ask, pasted once, kept in memory only.
+    member_key: Option<String>,
 }
 
 #[derive(Default)]
@@ -66,6 +72,8 @@ pub struct App {
     csrf: String,
     rt: Mutex<Rt>,
     lan: std::sync::Mutex<Lan>,
+    /// (start of today, tokens) this app received through Ask as a member.
+    ask_tally: std::sync::Mutex<(f64, i64)>,
 }
 
 type S = State<Arc<App>>;
@@ -78,6 +86,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/state", get(state))
         .route("/api/backends", get(backends))
         .route("/api/poolview", get(poolview))
+        .route("/api/models", get(ask_models))
+        .route("/api/ask", post(ask))
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/api/do/{act}", post(act))
         .fallback(|State(a): S, h: HeaderMap| async move {
@@ -156,7 +166,8 @@ async fn state(State(a): S, h: HeaderMap) -> Response {
     }
     refresh_lan(&a);
     let rt = a.rt.lock().await;
-    let mut v = view(&rt).await;
+    let tally = *a.ask_tally.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v = view(&rt, tally).await;
     let lan = a.lan.lock().unwrap_or_else(|e| e.into_inner());
     // not already joined here, and not this machine's own pool
     let joined: Vec<String> = rt
@@ -237,14 +248,12 @@ fn loopback_http(u: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn act(State(a): S, Path(name): Path<String>, req: Request) -> Response {
-    let (parts, body) = req.into_parts();
-    let h = &parts.headers;
-    if let Err(r) = a.guard(h) {
-        return r;
-    }
+/// The checks every state-changing request passes: Host, Origin (required), JSON content type,
+/// CSRF token, body cap, a JSON object body.
+async fn gated_json(a: &App, h: &HeaderMap, body: Body, cap: usize) -> Result<Value, Response> {
+    a.guard(h)?;
     if h.get("origin").is_none() {
-        return fail(403, "Origin header required");
+        return Err(fail(403, "Origin header required"));
     }
     let ctype = header(h, "content-type")
         .split(';')
@@ -253,22 +262,30 @@ async fn act(State(a): S, Path(name): Path<String>, req: Request) -> Response {
         .trim()
         .to_ascii_lowercase();
     if ctype != "application/json" {
-        return fail(415, "Content-Type must be application/json");
+        return Err(fail(415, "Content-Type must be application/json"));
     }
     if !same(&a.csrf, header(h, "x-csrf-token")) {
-        return fail(403, "bad or missing CSRF token");
+        return Err(fail(403, "bad or missing CSRF token"));
     }
-    let raw = match read_body(h, body, MAX_BODY).await {
+    let raw = match read_body(h, body, cap).await {
         Ok(b) => b,
-        Err(e) if e.status == StatusCode::PAYLOAD_TOO_LARGE => return fail(413, "body too large"),
-        Err(_) => return fail(400, "bad request"),
+        Err(e) if e.status == StatusCode::PAYLOAD_TOO_LARGE => {
+            return Err(fail(413, "body too large"));
+        }
+        Err(_) => return Err(fail(400, "bad request")),
     };
-    let Ok(v) = serde_json::from_slice::<Value>(if raw.is_empty() { b"{}" } else { &raw }) else {
-        return fail(400, "bad request");
-    };
-    if !v.is_object() {
-        return fail(400, "bad request");
+    match serde_json::from_slice::<Value>(if raw.is_empty() { b"{}" } else { &raw }) {
+        Ok(v) if v.is_object() => Ok(v),
+        _ => Err(fail(400, "bad request")),
     }
+}
+
+async fn act(State(a): S, Path(name): Path<String>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let v = match gated_json(&a, &parts.headers, body, MAX_BODY).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let mut rt = a.rt.lock().await;
     match dispatch(&mut rt, &name, &v).await {
         Ok(r) => js(200, &r),
@@ -295,8 +312,221 @@ fn refresh_lan(a: &Arc<App>) {
     });
 }
 
+// ---- Ask: a chat box that uses the pool like any other client ---------------------------
+struct AskTarget {
+    url: String,
+    fp: String,
+    key: String,
+    owner: Option<Arc<Pool>>,
+}
+
+/// Where Ask sends its request: the owner's own pool with the "app" key, or the pool this
+/// machine joined with the key the owner gave.
+fn ask_target(rt: &mut Rt) -> Result<AskTarget, (u16, String)> {
+    if let Some(p) = &rt.pool {
+        // the owner may have revoked the app key by accident: make a fresh one
+        if p.pool.db.key_by_secret(&p.app_key).is_none()
+            && let Ok(k) = p.pool.db.reset_key("app", NewKey::default())
+        {
+            let p = rt.pool.as_mut().ok_or((400, "no pool".to_string()))?;
+            p.app_key = k;
+        }
+        let p = rt.pool.as_ref().ok_or((400, "no pool".to_string()))?;
+        return Ok(AskTarget {
+            url: format!("https://{}:{}", p.local_host, p.port),
+            fp: p.pool.identity.fp.clone(),
+            key: p.app_key.clone(),
+            owner: Some(p.pool.clone()),
+        });
+    }
+    let Some(r) = &rt.agent else {
+        return Err((400, "start or join a pool first".into()));
+    };
+    let cfg = r.agent.cfg();
+    let url = cfg
+        .pool_urls
+        .iter()
+        .find(|u| u.starts_with("https://"))
+        .cloned()
+        .ok_or((400, "this machine has no pool address".to_string()))?;
+    let key = rt
+        .member_key
+        .clone()
+        .ok_or((400, "paste the key the pool owner gave you".to_string()))?;
+    Ok(AskTarget {
+        url,
+        fp: cfg.pool_fp,
+        key,
+        owner: None,
+    })
+}
+
+async fn ask_models(State(a): S, h: HeaderMap) -> Response {
+    if let Err(r) = a.guard(&h) {
+        return r;
+    }
+    let rt = a.rt.lock().await;
+    if let Some(p) = &rt.pool {
+        return js(200, &json!({"models": p.pool.models(false)}));
+    }
+    let Some(r) = &rt.agent else {
+        return js(200, &json!({"models": []}));
+    };
+    let agent = r.agent.clone();
+    drop(rt);
+    match agent.pool_overview().await {
+        Ok(o) => js(200, &json!({"models": o["models"]})),
+        Err(e) => fail(502, &e),
+    }
+}
+
+fn last_number(text: &str, key: &str) -> Option<i64> {
+    let i = text.rfind(&format!("\"{key}\""))? + key.len() + 2;
+    text[i..]
+        .trim_start_matches([':', ' '])
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
+async fn ask(State(a): S, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let v = match gated_json(&a, &parts.headers, body, 64 * 1024).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let model = text(&v, "model");
+    let msgs = v["messages"].as_array();
+    let ok_msgs = msgs.is_some_and(|m| {
+        (1..=100).contains(&m.len())
+            && m.iter().all(|m| {
+                matches!(m["role"].as_str(), Some("system" | "user" | "assistant"))
+                    && m["content"].is_string()
+            })
+    });
+    if model.is_empty() || model.len() > 200 || !ok_msgs {
+        return fail(
+            400,
+            "need a model and up to 100 messages with a role and text",
+        );
+    }
+    let target = {
+        let mut rt = a.rt.lock().await;
+        match ask_target(&mut rt) {
+            Ok(t) => t,
+            Err((s, e)) => return fail(s, &e),
+        }
+    };
+    let client = match tls::pinned_reqwest(&target.fp, 3.0, 600.0) {
+        Ok(c) => c,
+        Err(e) => return fail(502, &e),
+    };
+    let t0 = std::time::Instant::now();
+    let up = client
+        .post(format!("{}/v1/chat/completions", target.url))
+        .bearer_auth(&target.key)
+        .json(
+            &json!({"model": model, "messages": v["messages"], "stream": true,
+                      "stream_options": {"include_usage": true}}),
+        )
+        .send()
+        .await;
+    let up = match up {
+        Ok(r) => r,
+        Err(e) => return fail(502, &format!("cannot reach the pool: {e}")),
+    };
+    if up.status() != 200 {
+        let st = up.status().as_u16();
+        let msg = up
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|b| {
+                b["error"]["message"]
+                    .as_str()
+                    .or_else(|| b["error"].as_str())
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| format!("the pool answered {st}"));
+        return fail(st, &msg);
+    }
+    let member = up
+        .headers()
+        .get("x-barnraise-member")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+    let app = a.clone();
+    tokio::spawn(async move {
+        use futures_util::StreamExt;
+        let mut stream = up.bytes_stream();
+        let mut tail = String::new();
+        while let Some(chunk) = stream.next().await {
+            let Ok(c) = chunk else { break };
+            tail.push_str(&String::from_utf8_lossy(&c));
+            if tail.len() > 4096 {
+                let cut = tail.len() - 2048;
+                tail = tail[tail.ceil_char_boundary(cut)..].to_string();
+            }
+            if tx.send(Ok(c)).await.is_err() {
+                return;
+            }
+        }
+        let prompt = last_number(&tail, "prompt_tokens");
+        let completion = last_number(&tail, "completion_tokens");
+        if target.owner.is_none() {
+            let today = crate::db::day_start(now_ts());
+            let mut g = app.ask_tally.lock().unwrap_or_else(|e| e.into_inner());
+            if g.0 != today {
+                *g = (today, 0);
+            }
+            g.1 += prompt.unwrap_or(0) + completion.unwrap_or(0);
+        }
+        let summary = json!({"member": member, "prompt_tokens": prompt, "completion_tokens": completion,
+                             "ms": t0.elapsed().as_millis() as i64});
+        let _ = tx
+            .send(Ok(bytes::Bytes::from(format!(
+                "event: barnraise\ndata: {summary}\n\n"
+            ))))
+            .await;
+    });
+    Response::builder()
+        .status(200)
+        .header("content-type", "text/event-stream")
+        .header("content-security-policy", CSP)
+        .header("x-content-type-options", "nosniff")
+        .header("cache-control", "no-store")
+        .body(Body::from_stream(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
+        .unwrap_or_default()
+}
+
 // ---- state view --------------------------------------------------------------------------
-async fn view(rt: &Rt) -> Value {
+fn ask_info(rt: &Rt, tally: (f64, i64)) -> Value {
+    if let Some(p) = &rt.pool {
+        let today = p
+            .pool
+            .db
+            .key_by_secret(&p.app_key)
+            .map_or(0, |k| p.pool.db.usage_today(k.id).0);
+        return json!({"role": "owner", "needs_key": false, "tokens_today": today, "key_name": "app"});
+    }
+    if rt.agent.is_some() {
+        let today = if tally.0 == crate::db::day_start(now_ts()) {
+            tally.1
+        } else {
+            0
+        };
+        return json!({"role": "member", "needs_key": rt.member_key.is_none(), "tokens_today": today});
+    }
+    json!({"role": "none"})
+}
+
+async fn view(rt: &Rt, tally: (f64, i64)) -> Value {
     let saved_pool: Option<Value> = read_json_file(&home().join("pool.json"));
     let pool = rt.pool.as_ref().map(|p| {
         let mut s = p.pool.snapshot();
@@ -311,7 +541,7 @@ async fn view(rt: &Rt) -> Value {
     };
     json!({"pool": pool, "agent": agent, "pool_error": rt.pool_error, "agent_error": rt.agent_error,
            "saved_pool": saved_pool.as_ref().and_then(|c| c["name"].as_str()),
-           "hostname": cli::hostname()})
+           "hostname": cli::hostname(), "ask": ask_info(rt, tally)})
 }
 
 async fn agent_view(r: &AgentRun) -> Value {
@@ -446,6 +676,19 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
                       "has_backup": inv.backup.is_some()}),
             )
         }
+        "ask-key" => {
+            let k = text(v, "key");
+            if rt.pool.is_some() || rt.agent.is_none() {
+                return Err(
+                    "a key is only needed on a machine that joined someone else's pool".into(),
+                );
+            }
+            if !k.starts_with("br-") || !(8..=200).contains(&k.len()) {
+                return Err("that does not look like a key (it starts with br-)".into());
+            }
+            rt.member_key = Some(k.to_string());
+            Ok(json!({"ok": true}))
+        }
         "join" => join(rt, v).await,
         "pause" | "resume" => {
             let r = rt
@@ -465,6 +708,7 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
                 .ok_or("this machine has not joined a pool")?;
             r.agent.leave().await;
             r.stop().await;
+            rt.member_key = None;
             Ok(json!({"ok": true}))
         }
         _ => Err("unknown action".into()),
@@ -520,12 +764,22 @@ async fn start_pool(rt: &mut Rt) -> Result<(), String> {
         pool::announce_pool(&p, &host, port);
     }
     let server = pool::serve_api(&p, listener, false, serve::Opts::default())?;
+    let app_key =
+        p.db.reset_key("app", NewKey::default())
+            .map_err(|e| format!("cannot create the app key: {e}"))?;
+    let local_host = if host == "0.0.0.0" {
+        "127.0.0.1".into()
+    } else {
+        host
+    };
     rt.pool = Some(PoolRun {
         pool: p,
         server,
         port,
         mode,
         base_url,
+        local_host,
+        app_key,
     });
     Ok(())
 }
@@ -673,6 +927,7 @@ pub async fn run(port: u16, open: bool) -> Result<(), String> {
         csrf: new_secret("csrf_"),
         rt: Mutex::new(Rt::default()),
         lan: Default::default(),
+        ask_tally: Default::default(),
     });
     resume(&mut *app.rt.lock().await).await;
     let url = format!("http://127.0.0.1:{port}/");

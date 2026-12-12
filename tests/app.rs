@@ -772,3 +772,210 @@ async fn pool_tab_works_in_every_role() {
     assert_eq!(r.status(), 403);
     drop(fb);
 }
+
+impl AppProc {
+    /// POST /api/ask; the SSE text and the status.
+    async fn ask(&self, body: Value) -> (u16, String) {
+        let r = self
+            .c
+            .post(self.url("/api/ask"))
+            .header("origin", format!("http://127.0.0.1:{}", self.port))
+            .header("x-csrf-token", &self.csrf)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    }
+}
+
+fn summary_of(sse: &str) -> Value {
+    let block = sse
+        .split("event: barnraise\ndata: ")
+        .nth(1)
+        .expect("a summary event");
+    serde_json::from_str(block.lines().next().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn ask_streams_an_answer_with_who_and_how_many_tokens() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let a = AppProc::start(free_port()).await;
+    let b = AppProc::start(free_port()).await;
+    let q = |text: &str| json!({"model": "m1", "messages": [{"role": "user", "content": text}]});
+    // nothing to ask yet
+    assert_eq!(a.ask(q("hi")).await.0, 400);
+    assert_eq!(a.state().await["ask"]["role"], "none");
+
+    let pp = free_port();
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": pp}),
+    )
+    .await;
+    assert_eq!(a.state().await["ask"]["role"], "owner");
+    assert_eq!(a.state().await["ask"]["needs_key"], false);
+    // the app made its own key, and it is in the key list as "app"
+    let keys = a.state().await["pool"]["keys"].clone();
+    assert_eq!(keys[0]["name"], "app");
+    // a member machine to answer
+    let code = a.ok("invite", json!({"own": false})).await["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    b.ok(
+        "join",
+        json!({"invite": code, "name": "laptop-b", "backend": fb.url(), "models": ["m1"]}),
+    )
+    .await;
+    until(20, "machine ready", async || {
+        a.c.get(a.url("/api/models"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["models"]
+            == json!(["m1"])
+    })
+    .await;
+
+    // owner asks: streamed text, then who answered and the tokens
+    let (s, sse) = a.ask(q("hello")).await;
+    assert_eq!(s, 200, "{sse}");
+    assert!(sse.contains("hello "), "{sse}");
+    let m = summary_of(&sse);
+    assert_eq!(m["member"], "laptop-b");
+    assert_eq!(
+        (m["prompt_tokens"].as_i64(), m["completion_tokens"].as_i64()),
+        (Some(7), Some(4))
+    );
+    assert!(m["ms"].as_i64().unwrap() >= 0);
+    until(10, "running total", async || {
+        a.state().await["ask"]["tokens_today"] == 11
+    })
+    .await;
+    assert!(!sse.contains("br-"), "no key in the stream");
+
+    // revoke the app key by accident: the next question still works (a fresh key is made)
+    a.ok("key-revoke", json!({"name": "app"})).await;
+    let (s, sse) = a.ask(q("again")).await;
+    assert_eq!(s, 200, "{sse}");
+    assert!(sse.contains("hello "));
+
+    // bad bodies and bad gates
+    assert_eq!(a.ask(json!({"model": "m1", "messages": []})).await.0, 400);
+    assert_eq!(
+        a.ask(json!({"model": "m1", "messages": [{"role": "root", "content": "x"}]}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        a.ask(json!({"messages": [{"role": "user", "content": "x"}]}))
+            .await
+            .0,
+        400
+    );
+    let url = a.url("/api/ask");
+    let origin = format!("http://127.0.0.1:{}", a.port);
+    let post = |o: &str, tok: &str, ct: &str| {
+        a.c.post(&url)
+            .header("origin", o.to_string())
+            .header("x-csrf-token", tok.to_string())
+            .header("content-type", ct.to_string())
+            .body(q("x").to_string())
+    };
+    assert_eq!(
+        post(&origin, "csrf_nope", "application/json")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        post("http://evil.example", &a.csrf, "application/json")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        post(&origin, &a.csrf, "text/plain")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        415
+    );
+    let big = json!({"model": "m1", "messages": [{"role": "user", "content": "x".repeat(70_000)}]});
+    assert_eq!(a.ask(big).await.0, 413);
+    assert_eq!(
+        a.c.get(a.url("/api/models"))
+            .header("host", "evil.example:80")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        a.c.get(a.url("/api/ask")).send().await.unwrap().status(),
+        405
+    );
+
+    // a member needs the owner's key, pasted once
+    assert_eq!(b.ask(q("hi")).await.0, 400);
+    assert_eq!(b.state().await["ask"]["needs_key"], true);
+    assert_eq!(b.act("ask-key", json!({"key": "nope"})).await.0, 400);
+    let key = a.ok("key-create", json!({"name": "friend"})).await["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        a.act("ask-key", json!({"key": key})).await.0,
+        400,
+        "the owner does not need one"
+    );
+    b.ok("ask-key", json!({"key": key})).await;
+    assert_eq!(b.state().await["ask"]["needs_key"], false);
+    let models: Value =
+        b.c.get(b.url("/api/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(models["models"], json!(["m1"]));
+    let (s, sse) = b.ask(q("from the member")).await;
+    assert_eq!(s, 200, "{sse}");
+    assert_eq!(summary_of(&sse)["member"], "laptop-b");
+    until(5, "member's own total", async || {
+        b.state().await["ask"]["tokens_today"] == 11
+    })
+    .await;
+    assert!(
+        !b.state().await.to_string().contains(&key),
+        "the key is never in the state"
+    );
+    // the pool counted it against the friend's key
+    let keys = a.state().await["pool"]["keys"].clone();
+    let friend = keys
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["name"] == "friend")
+        .unwrap()
+        .clone();
+    assert_eq!(friend["requests_today"], 1);
+    // a wrong key is reported, not hidden
+    b.ok("ask-key", json!({"key": "br-not-a-real-key-at-all"}))
+        .await;
+    let (s, body) = b.ask(q("x")).await;
+    assert_eq!(s, 401, "{body}");
+    drop(fb);
+}

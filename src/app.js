@@ -346,10 +346,95 @@ function drawTabs() {
   TABS.forEach(([k, label]) =>
     t.append(h('button', { type: 'button', class: tab === k ? 'cur' : '', onclick: () => { tab = k; showError(''); poll(); } }, label), ' '));
 }
+let chat = { messages: [], busy: false, abort: null, model: '' };
 function askView(v) {
-  v.append(h('h2', {}, 'Ask'), h('div', { class: 'card' }, 'Asking a question from this window comes next.'));
-  return null;
+  const total = h('div', { class: 'dim' }), keyBox = h('div'), box = h('div', { class: 'chat' }), status = h('div', { class: 'hint' });
+  const model = h('select', {});
+  const input = h('textarea', { placeholder: 'Type a question and press Send', rows: '3' });
+  const send = btn('Send', () => sendIt()), stop = btn('Stop', () => chat.abort && chat.abort.abort());
+  const fresh = btn('New conversation', () => { chat.messages = []; box.textContent = ''; });
+  stop.style.display = 'none';
+  let loaded = '';
+  async function loadModels() {
+    try {
+      const m = (await get('/api/models')).models;
+      loaded = m.join('|');
+      const keep = model.value || chat.model;
+      model.textContent = '';
+      m.forEach(x => model.append(h('option', { value: x }, x)));
+      if (keep && m.includes(keep)) model.value = keep;
+    } catch (e) { status.textContent = 'Could not list models: ' + e.message; }
+  }
+  function bubble(role, text) {
+    const b = h('div', { class: 'msg ' + role }, h('div', { class: 'who' }, role === 'user' ? 'You' : 'Answer'), h('div', { class: 'txt' }, text));
+    box.append(b); b.scrollIntoView({ block: 'nearest' }); return b;
+  }
+  async function sendIt() {
+    const text = input.value.trim();
+    if (!text || chat.busy || !model.value) return;
+    chat.busy = true; chat.model = model.value; input.value = ''; status.textContent = '';
+    send.style.display = 'none'; stop.style.display = '';
+    chat.messages.push({ role: 'user', content: text });
+    bubble('user', text);
+    const ans = bubble('assistant', ''), out = ans.querySelector('.txt');
+    out.textContent = 'Waiting for a machine to answer...';
+    let got = '', meta = null;
+    chat.abort = new AbortController();
+    try {
+      const r = await fetch('/api/ask', { method: 'POST', signal: chat.abort.signal,
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+        body: JSON.stringify({ model: model.value, messages: chat.messages }) });
+      if (!r.ok) throw new Error((await r.json()).error || 'request failed');
+      const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
+      for (;;) {
+        const { done, value } = await rd.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, i); buf = buf.slice(i + 2);
+          const ev = block.split('\n').find(l => l.startsWith('event:')), data = block.split('\n').filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('');
+          if (!data || data === '[DONE]') continue;
+          let j; try { j = JSON.parse(data); } catch (e) { continue; }
+          if (ev) { meta = j; continue; }
+          const d = j.choices && j.choices[0] && j.choices[0].delta;
+          if (d && d.content) { got += d.content; out.textContent = got; ans.scrollIntoView({ block: 'nearest' }); }
+        }
+      }
+      if (!got) out.textContent = '(the machine sent no text)';
+      chat.messages.push({ role: 'assistant', content: got });
+      const p = meta && meta.prompt_tokens, c = meta && meta.completion_tokens;
+      ans.append(h('div', { class: 'meta' }, meta
+        ? `answered by ${meta.member || 'a machine'} \u00b7 ` + (p != null && c != null ? `${p} in + ${c} out = ${p + c} tokens` : 'token count not reported') + ` \u00b7 ${(meta.ms / 1000).toFixed(1)} s`
+        : 'answer cut short'));
+    } catch (e) {
+      out.textContent = e.name === 'AbortError' ? (got || '(stopped)') : 'Could not get an answer: ' + e.message;
+      ans.classList.add('failed');
+      if (!got) chat.messages.pop();
+    }
+    chat.busy = false; send.style.display = ''; stop.style.display = 'none'; input.focus();
+    setTimeout(poll, 400);
+  }
+  input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendIt(); } });
+  v.append(h('h2', {}, 'Ask'), total, keyBox,
+    h('div', { class: 'card' }, h('div', { class: 'row' }, h('label', {}, 'Model'), model, fresh), box, input,
+      h('div', { class: 'row' }, send, stop), status));
+  loadModels();
+  return () => {
+    const k = S.ask; if (!k) return;
+    total.textContent = k.role === 'owner' ? `Tokens used today with this app's key: ${k.tokens_today}` : `Tokens you used today through this app: ${k.tokens_today}`;
+    keyBox.textContent = '';
+    if (k.role === 'none') {
+      keyBox.append(h('div', { class: 'card' }, 'Asking needs a pool. ', btn('Start a pool', () => { tab = 'pool'; ui.startForm = true; poll(); }), ' ', btn('Join a pool', () => { tab = 'machine'; poll(); })));
+    } else if (k.needs_key) {
+      const key = h('input', { type: 'text', placeholder: 'br-...', spellcheck: 'false', autocomplete: 'off' });
+      keyBox.append(h('div', { class: 'card' }, h('div', {}, 'The pool owner gives you a key (it starts with br-). Paste it once. It stays in this app\'s memory only and is gone when you close the app.'),
+        field('Key', key), btn('Use this key', () => go(async () => { await call('ask-key', { key: key.value }); key.value = ''; await loadModels(); }))));
+    }
+    if (!model.options.length && !chat.busy) loadModels();
+  };
 }
+
 function route() {
   if (!tab && !S.agent && !S.pool && !S.saved_pool) { show('welcome', v => { welcome(v); }); return; }
   if (!tab) tab = 'ask';

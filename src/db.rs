@@ -316,6 +316,17 @@ impl Db {
         Ok(secret)
     }
 
+    /// A fresh key called `name`: any earlier key of that name is revoked and renamed out of the way.
+    pub fn reset_key(&self, name: &str, k: NewKey) -> R<String> {
+        {
+            self.c().execute(
+                "UPDATE keys SET revoked=1, name=name||'-old-'||id WHERE name=?",
+                [name],
+            )?;
+        }
+        self.create_key(name, k)
+    }
+
     pub fn key_by_secret(&self, secret: &str) -> Option<Key> {
         self.c()
             .query_row(

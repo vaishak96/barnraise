@@ -39,3 +39,7 @@ textarea{min-height:78px;word-break:break-all}
 .ok{color:#fff}.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:8px 0}
 svg.qr{background:#fff;width:210px;height:210px;display:block;margin:8px 0;shape-rendering:crispEdges}
 .hint{color:#888}
+.chat{max-height:460px;overflow:auto;margin:10px 0}
+.msg{margin:8px 0;padding:8px 12px;border:2px solid #444}.msg.user{border-color:#777}
+.msg .who{color:#aaa}.msg .txt{white-space:pre-wrap;word-break:break-word}
+.msg .meta{margin-top:6px;color:#bbb;border-top:1px dashed #555;padding-top:4px}.msg.failed{border-color:#fff}
