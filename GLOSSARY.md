@@ -55,10 +55,10 @@ The placement rule: among machines that can hold the model and finish in time, c
 
 **Virtual pod**
 The **pool** seen as one computer: one address, with the combined memory and models of all its **machines**.
+_Avoid_: cluster, supercomputer.
 
 **Pod card**
 The summary of the **virtual pod** at the top of the owner's Pool tab: combined memory, models, waits and any **placement suggestions**.
-_Avoid_: cluster, supercomputer.
 
 **Placement suggestion**
 A proposal from the **virtual pod** that a named **machine** should load a named **model**, because requests wait too long or no machine has that model. The **owner** approves it ("Load it") or hides it for 7 days ("Not now"). The pod never loads a model on its own.
