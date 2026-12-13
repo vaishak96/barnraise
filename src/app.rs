@@ -767,6 +767,31 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
             db.merge_people(from, to).map_err(|e| e.to_string())?;
             Ok(json!({"ok": true}))
         }
+        "ask-limit" => {
+            let t = ask_target(rt).map_err(|(_, e)| e)?;
+            if t.owner.is_some() {
+                return Err("the owner's key has no daily limit".into());
+            }
+            let tokens = num(v, "tokens", 0, i64::from(u32::MAX))?;
+            let client = tls::pinned_reqwest(&t.fp, 3.0, 30.0)?;
+            let r = client
+                .post(format!("{}/v1/barnraise/points/limit", t.url))
+                .bearer_auth(&t.key)
+                .json(&json!({ "tokens": tokens }))
+                .send()
+                .await
+                .map_err(|e| format!("cannot reach the pool: {e}"))?;
+            let ok = r.status().is_success();
+            let body: Value = r.json().await.unwrap_or(Value::Null);
+            if !ok {
+                return Err(body["error"]["message"]
+                    .as_str()
+                    .or_else(|| body["error"].as_str())
+                    .unwrap_or("the pool refused")
+                    .to_string());
+            }
+            Ok(json!({"ok": true, "bought": body["bought"], "points": body["points"]}))
+        }
         "points-grant" => {
             let p = need_pool(rt)?;
             let points = v["points"]

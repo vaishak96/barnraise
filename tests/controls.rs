@@ -251,6 +251,102 @@ async fn a_member_reads_their_own_points_and_a_guest_key_is_told_it_has_none() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn points_buy_back_a_key_that_hit_its_daily_limit_and_every_refusal_has_its_code() {
+    use barnraise::points::{Cmd, PointsStore};
+    let mut c = Cluster::new().await;
+    c.add("ann").await;
+    // 20 tokens a day: two answers of 11 tokens pass it
+    let key =
+        c.db.create_key(
+            "ann-key",
+            NewKey {
+                daily_tokens: 20,
+                ..NewKey::default()
+            },
+        )
+        .unwrap();
+    let id = c.db.key_by_secret(&key).unwrap().id;
+    c.db.link_key(id, c.db.person_of_member("ann").unwrap())
+        .unwrap();
+    // the owner's key is limited on paper too, to show that the limit is skipped
+    let owner =
+        c.db.reset_key(
+            "app",
+            NewKey {
+                daily_tokens: 5,
+                daily_requests: 1,
+                ..NewKey::default()
+            },
+        )
+        .unwrap();
+    let grant = |n: i64| {
+        c.pool
+            .points()
+            .apply(
+                Cmd::Grant {
+                    key: id,
+                    points: n,
+                    note: "t".into(),
+                },
+                barnraise::util::now_ts(),
+            )
+            .unwrap();
+    };
+    let buy = |key: &str, tokens: i64| {
+        let port = c.port;
+        let h = [("authorization", format!("Bearer {key}"))];
+        let body = json!({ "tokens": tokens });
+        async move {
+            let (s, b) = raw(port, "POST", "/v1/barnraise/points/limit", Some(&body), &h).await;
+            (
+                s,
+                serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let ask = || async { c.request(&chat(), Some(&key), &[]).await.0 };
+    assert_eq!(ask().await, 200);
+    assert_eq!(ask().await, 200);
+    assert_eq!(ask().await, 429, "22 tokens used, the limit is 20");
+
+    // no points yet: 402, and nothing changes
+    assert_eq!(buy(&key, 20).await.0, 402);
+    assert_eq!(c.points_of(&key), 0);
+    assert_eq!(ask().await, 429);
+
+    grant(5);
+    let (s, v) = buy(&key, 20).await;
+    assert_eq!(
+        (s, v["bought"].clone(), v["points"].clone()),
+        (200, json!(20), json!(1))
+    );
+    assert_eq!(c.points_of(&key), 4, "one point for up to 500 tokens");
+    assert_eq!(
+        ask().await,
+        200,
+        "the raised limit lets the next request through"
+    );
+
+    // more than twice the daily limit in all: 422
+    assert_eq!(buy(&key, 21).await.0, 422);
+    assert_eq!(c.points_of(&key), 4);
+    // a guest key, the owner's key, and points off: 403
+    assert_eq!(buy(&c.key, 20).await.0, 403);
+    assert_eq!(buy(&owner, 20).await.0, 403);
+    c.db.set_enabled(false).unwrap();
+    assert_eq!(buy(&key, 1).await.0, 403);
+    c.db.set_enabled(true).unwrap();
+    assert_eq!(buy(&key, 0).await.0, 400, "a number of tokens is needed");
+    assert_eq!(buy("br-nope", 1).await.0, 401);
+
+    // the owner's key is never limited
+    for _ in 0..3 {
+        assert_eq!(c.request(&chat(), Some(&owner), &[]).await.0, 200);
+    }
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn expired_invite_rejected() {
     let mut c = Cluster::new().await;
     let inv = c.db.create_invite(1, -1.0, false, None).unwrap();

@@ -190,8 +190,7 @@ pub fn points_line(v: &KeyPoints) -> String {
             .map(|d| d.format("%Y-%m-%d").to_string())
             .unwrap_or_default()
     };
-    let later =
-        "Points buy priority when you ask; a higher daily limit arrives in a later release.";
+    let later = "Spend them on the Ask tab: priority, or a higher daily limit.";
     let mut s = String::new();
     if !v.enabled {
         s.push_str("Points are off, nothing is being earned. ");
@@ -216,14 +215,19 @@ pub fn points_line(v: &KeyPoints) -> String {
 
 // ---- pure routing + quota logic (unit-tested) ---------------------------------
 /// Quota check done before routing. `Err` carries the 429 message.
-pub fn check_quota(key: &Key, tokens_today: i64, requests_today: i64) -> Result<(), String> {
+pub fn check_quota(
+    key: &Key,
+    tokens_today: i64,
+    requests_today: i64,
+    boost_tokens: i64,
+) -> Result<(), String> {
     if key.daily_requests > 0 && requests_today >= key.daily_requests {
         return Err(format!(
             "daily request quota reached for key {:?}",
             key.name
         ));
     }
-    if key.daily_tokens > 0 && tokens_today >= key.daily_tokens {
+    if key.daily_tokens > 0 && tokens_today >= key.daily_tokens + boost_tokens {
         return Err(format!("daily token quota reached for key {:?}", key.name));
     }
     Ok(())
@@ -1551,6 +1555,7 @@ pub fn router(pool: Arc<Pool>) -> Router {
     Router::new()
         .route("/v1/models", get(models))
         .route("/v1/barnraise/points", get(my_points))
+        .route("/v1/barnraise/points/limit", post(buy_limit))
         .route("/pool/register", post(register))
         .route("/pool/leave", post(leave))
         .route("/pool/replicate", get(replicate))
@@ -1632,6 +1637,45 @@ async fn my_points(State(p): S, h: HeaderMap) -> ApiResult {
         200,
         &serde_json::to_value(v).unwrap_or_default(),
     ))
+}
+
+/// Spend points to raise today's daily limit: `{"tokens": n}`.
+async fn buy_limit(State(p): S, req: Request) -> ApiResult {
+    p.standby_gate()?;
+    let (parts, body) = req.into_parts();
+    let key = key_of(&p, &parts.headers)?;
+    let d = read_json(&parts.headers, body, 1024).await?;
+    let tokens = d["tokens"]
+        .as_u64()
+        .filter(|t| (1..=u64::from(u32::MAX)).contains(t))
+        .ok_or_else(|| ApiError::new(400, "tokens: a whole number of tokens, 1 or more"))?;
+    match p.points.apply(
+        Cmd::BuyLimit {
+            key: key.id,
+            tokens,
+        },
+        now_ts(),
+    ) {
+        Ok(Outcome::Bought { points }) => Ok(json_response(
+            200,
+            &json!({"bought": tokens, "points": points}),
+        )),
+        Ok(_) => Err(ApiError::new(500, "unexpected answer from points")),
+        Err(Refusal::Insufficient { have, need }) => Err(ApiError::new(
+            402,
+            format!("that costs {need} points and you have {have}"),
+        )),
+        Err(Refusal::Guest) => Err(ApiError::new(403, "only a key linked to a member can buy")),
+        Err(Refusal::Off) => Err(ApiError::new(403, "points are off")),
+        Err(Refusal::OverMax) => Err(ApiError::new(
+            422,
+            "that is more than twice this key's daily limit in one day",
+        )),
+        Err(Refusal::UnknownKey) => Err(unauthorized()),
+        Err(Refusal::Store) => {
+            Err(ApiError::new(503, "points are unavailable right now").retry_after(5))
+        }
+    }
 }
 
 async fn register(State(p): S, req: Request) -> ApiResult {
@@ -1810,8 +1854,16 @@ async fn chat(State(p): S, req: Request) -> ApiResult {
     let stream = req
         .get("stream")
         .is_some_and(|s| !matches!(s, Value::Null | Value::Bool(false)) && s != &json!(0));
-    let (tokens, reqs) = p.db.usage_today(key.id);
-    check_quota(&key, tokens, reqs).map_err(|m| ApiError::new(429, m))?;
+    // the owner's key is never limited; a member's may have bought some extra today
+    if !p.db.key_party(key.id).is_some_and(|(_, owner)| owner) {
+        let (tokens, reqs) = p.db.usage_today(key.id);
+        let boost = if key.daily_tokens > 0 {
+            i64::try_from(p.points.view(key.id, now_ts()).boost_today).unwrap_or(i64::MAX)
+        } else {
+            0
+        };
+        check_quota(&key, tokens, reqs, boost).map_err(|m| ApiError::new(429, m))?;
+    }
     let kslot = {
         let mut inner = lock(&p.inner);
         let n = inner.key_in_flight.entry(key.id).or_insert(0);
@@ -2988,21 +3040,40 @@ mod tests {
     #[test]
     fn quota_limits() {
         assert!(
-            check_quota(&key(0, 0), 1_000_000, 1_000_000).is_ok(),
+            check_quota(&key(0, 0), 1_000_000, 1_000_000, 0).is_ok(),
             "0 means unlimited"
         );
-        assert!(check_quota(&key(0, 2), 0, 1).is_ok());
+        assert!(check_quota(&key(0, 2), 0, 1, 0).is_ok());
         assert!(
-            check_quota(&key(0, 2), 0, 2)
+            check_quota(&key(0, 2), 0, 2, 0)
                 .unwrap_err()
                 .contains("request quota")
         );
-        assert!(check_quota(&key(15, 0), 11, 1).is_ok());
+        assert!(check_quota(&key(15, 0), 11, 1, 0).is_ok());
         assert!(
-            check_quota(&key(15, 0), 22, 2)
+            check_quota(&key(15, 0), 22, 2, 0)
                 .unwrap_err()
                 .contains("token quota")
         );
+    }
+
+    #[test]
+    fn bought_limit_raises_the_token_quota_and_nothing_else() {
+        // 15 tokens a day and 10 bought: 25 in all
+        assert!(check_quota(&key(15, 0), 24, 1, 10).is_ok());
+        assert!(
+            check_quota(&key(15, 0), 25, 1, 10)
+                .unwrap_err()
+                .contains("token quota")
+        );
+        // the request quota is not for sale
+        assert!(
+            check_quota(&key(0, 2), 0, 2, 10)
+                .unwrap_err()
+                .contains("request quota")
+        );
+        // a key with no token limit has nothing to raise
+        assert!(check_quota(&key(0, 0), 1_000_000, 1, 10).is_ok());
     }
 
     #[test]
@@ -3196,18 +3267,18 @@ mod tests {
         assert_eq!(
             points_line(&pts(0, 0, 0, 0, true)),
             "You have no points yet. Your machines earn them when they answer other people. \
-             Points buy priority when you ask; a higher daily limit arrives in a later release."
+             Spend them on the Ask tab: priority, or a higher daily limit."
         );
         assert_eq!(
             points_line(&pts(1, 1, mar1, 1, true)),
             "Your points: 1. 1 expires on 2027-03-01. Earned today: 1. \
-             Points buy priority when you ask; a higher daily limit arrives in a later release."
+             Spend them on the Ask tab: priority, or a higher daily limit."
         );
         // several lots: the line speaks of the soonest to expire
         assert_eq!(
             points_line(&pts(120, 30, mar1, 15, true)),
             "Your points: 120. 30 expire on 2027-03-01. Earned today: 15. \
-             Points buy priority when you ask; a higher daily limit arrives in a later release."
+             Spend them on the Ask tab: priority, or a higher daily limit."
         );
         assert!(
             points_line(&pts(120, 30, mar1, 0, false))

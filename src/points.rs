@@ -1147,6 +1147,41 @@ mod tests {
     }
 
     #[test]
+    fn a_bought_limit_ends_at_midnight_utc() {
+        let p = pool(); // Ann's daily limit is 1000 tokens
+        give(&p, ANN, 10, T0);
+        let late = 101.0 * 86400.0 - 1.0; // one second before midnight, day 100
+        let after = 101.0 * 86400.0 + 1.0;
+        let buy = |now| {
+            p.apply(
+                Cmd::BuyLimit {
+                    key: ANN,
+                    tokens: 2000,
+                },
+                now,
+            )
+        };
+        assert_eq!(buy(late), Ok(Outcome::Bought { points: 4 }));
+        assert_eq!(
+            buy(late),
+            Err(Refusal::OverMax),
+            "the cap is twice the limit a day"
+        );
+        assert_eq!(p.view(ANN, late).boost_today, 2000);
+        assert_eq!(
+            p.view(ANN, after).boost_today,
+            0,
+            "the boost was for day 100 only"
+        );
+        assert_eq!(
+            buy(after),
+            Ok(Outcome::Bought { points: 4 }),
+            "a new day, a new allowance"
+        );
+        assert_eq!(p.view(ANN, after).balance, 2);
+    }
+
+    #[test]
     fn buying_more_than_the_balance_pays_for_is_insufficient() {
         let p = pool();
         give(&p, ANN, 1, T0);

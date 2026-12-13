@@ -564,6 +564,11 @@ function askView(v) {
   const think = checkbox('Let the model think first (slower, more tokens)', false);
   const prio = checkbox('Priority: a larger share of turns when everyone is busy (costs 2 points, only if your question has to wait)', false);
   const prioWhy = h('div', { class: 'dim' });
+  const limitMsg = h('span', { class: 'dim' });
+  const limit = btn('Raise today\'s limit', () => go(async () => {
+    try { const r = await call('ask-limit', { tokens: 1000 }); limitMsg.textContent = `Raised by ${r.bought} tokens for ${r.points} points. Good until midnight UTC.`; }
+    catch (e) { limitMsg.textContent = e.message; }
+  }));
   stop.style.display = 'none';
   let loaded = '';
   async function loadModels() {
@@ -633,7 +638,7 @@ function askView(v) {
   }
   input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendIt(); } });
   v.append(h('h2', {}, 'Ask'), total, keyBox,
-    h('div', { class: 'card' }, h('div', { class: 'row' }, h('label', {}, 'Model'), model, fresh), think.el, prio.el, prioWhy, box, input,
+    h('div', { class: 'card' }, h('div', { class: 'row' }, h('label', {}, 'Model'), model, fresh), think.el, prio.el, prioWhy, h('div', { class: 'row' }, limit, limitMsg), box, input,
       h('div', { class: 'row' }, send, stop), noModels, status));
   loadModels();
   return () => {
@@ -649,6 +654,8 @@ function askView(v) {
     }
     const why = k.role === 'none' ? 'Asking needs a pool.' : k.role === 'owner' ? 'Your key always has priority, at no cost.' : k.needs_key ? 'Paste your key above first: points belong to your key.' : '';
     prio.box.disabled = !!why; if (why) prio.box.checked = false;
+    limit.disabled = !!why;
+    limit.title = why || 'Spend points for 1000 more tokens today (1 point buys 500 tokens). At most twice the daily limit can be bought in a day.';
     prioWhy.textContent = why;
     if (!model.options.length && !chat.busy) loadModels();
     noModels.textContent = !model.options.length && k.role !== 'none' && !k.needs_key
