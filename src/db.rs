@@ -28,7 +28,41 @@ CREATE INDEX IF NOT EXISTS usage_key_ts ON usage(key_id, ts);
 CREATE TABLE IF NOT EXISTS standbys(fp TEXT PRIMARY KEY, url TEXT NOT NULL DEFAULT '', approved REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS queue_log(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, key_id INTEGER, kind TEXT, outcome TEXT, wait_ms INTEGER);
+CREATE TABLE IF NOT EXISTS pod_suggestions(
+  machine TEXT NOT NULL, model TEXT NOT NULL, first_shown REAL NOT NULL, last_shown REAL NOT NULL,
+  hidden_until REAL NOT NULL DEFAULT 0, loaded_at REAL, PRIMARY KEY(machine, model));
 ";
+
+/// What the owner and the clock settled about suggestions; not part of `Replica`.
+impl crate::pod_service::SuggestStore for Db {
+    fn load(&self) -> Vec<crate::pod::Seen> {
+        let c = self.c();
+        let Ok(mut st) = c.prepare(
+            "SELECT machine, model, first_shown, last_shown, hidden_until, loaded_at FROM pod_suggestions",
+        ) else {
+            return vec![];
+        };
+        st.query_map([], |r| {
+            Ok(crate::pod::Seen {
+                machine: r.get(0)?,
+                model: r.get(1)?,
+                first_shown: r.get(2)?,
+                last_shown: r.get(3)?,
+                hidden_until: r.get(4)?,
+                loaded_at: r.get(5)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    fn save(&self, s: &crate::pod::Seen) {
+        let _ = self.c().execute(
+            "INSERT OR REPLACE INTO pod_suggestions(machine,model,first_shown,last_shown,hidden_until,loaded_at) VALUES(?,?,?,?,?,?)",
+            params![s.machine, s.model, s.first_shown, s.last_shown, s.hidden_until, s.loaded_at],
+        );
+    }
+}
 
 /// Start of the current UTC day (unix seconds).
 pub fn day_start(now: f64) -> f64 {
@@ -192,6 +226,11 @@ impl Db {
                 [],
             )?;
         }
+        // suggestions nobody has looked at for a month are not worth keeping
+        conn.execute(
+            "DELETE FROM pod_suggestions WHERE last_shown < ?",
+            [now_ts() - 30.0 * 86400.0],
+        )?;
         set_mode(path, 0o600);
         Ok(Db {
             path: path.to_path_buf(),
@@ -783,5 +822,70 @@ mod tests {
         assert_eq!(db.usage_today(1), (22, 2));
         assert_eq!(db.served_by_member()["m"].requests, 2);
         assert!(day_start(86400.0 * 3.0 + 5.0) == 86400.0 * 3.0);
+    }
+
+    fn seen(machine: &str, last_shown: f64) -> crate::pod::Seen {
+        crate::pod::Seen {
+            machine: machine.into(),
+            model: "q:4b".into(),
+            first_shown: last_shown - 5.0,
+            last_shown,
+            hidden_until: last_shown + 100.0,
+            loaded_at: Some(last_shown + 1.0),
+        }
+    }
+
+    #[test]
+    fn pod_suggestions_round_trip_update_and_survive_reopening() {
+        use crate::pod_service::SuggestStore;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("pool.db");
+        let now = now_ts();
+        let db = Db::open(&path).unwrap();
+        db.save(&seen("a", now));
+        db.save(&seen("b", now));
+        let mut changed = seen("a", now);
+        changed.hidden_until = now + 7.0;
+        changed.loaded_at = None;
+        db.save(&changed);
+        drop(db);
+        let mut rows = Db::open(&path).unwrap().load();
+        rows.sort_by(|x, y| x.machine.cmp(&y.machine));
+        assert_eq!(rows, [changed, seen("b", now)]);
+    }
+
+    #[test]
+    fn pod_suggestions_older_than_30_days_go_when_the_database_opens() {
+        use crate::pod_service::SuggestStore;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("pool.db");
+        let now = now_ts();
+        let db = Db::open(&path).unwrap();
+        db.save(&seen("old", now - 31.0 * 86400.0));
+        db.save(&seen("new", now - 29.0 * 86400.0));
+        drop(db);
+        let rows = Db::open(&path).unwrap().load();
+        assert_eq!(
+            rows.iter().map(|r| r.machine.as_str()).collect::<Vec<_>>(),
+            ["new"]
+        );
+    }
+
+    #[test]
+    fn a_database_from_the_previous_release_opens_and_gets_the_table() {
+        use crate::pod_service::SuggestStore;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("pool.db");
+        let db = Db::open(&path).unwrap();
+        db.create_key("kept", NewKey::default()).unwrap();
+        drop(db);
+        // what the previous release left behind: no pod table
+        Connection::open(&path)
+            .unwrap()
+            .execute("DROP TABLE pod_suggestions", [])
+            .unwrap();
+        let db = Db::open(&path).unwrap();
+        assert!(db.load().is_empty());
+        assert_eq!(db.keys_with_usage().len(), 1);
     }
 }

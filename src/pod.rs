@@ -13,6 +13,14 @@ pub enum BackendKind {
     Other,
 }
 
+/// A download in progress on a machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pulling {
+    pub model: String,
+    pub completed: u64,
+    pub total: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelFact {
     pub name: String,
@@ -34,7 +42,7 @@ pub struct MachineFacts {
     pub total_mem: Option<u64>,
     pub free_disk: Option<u64>,
     pub can_pull: bool,
-    pub pulling: bool,
+    pub pulling: Option<Pulling>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +130,11 @@ fn candidate(
     fact: &ModelFact,
     cfg: &Cfg,
 ) -> Option<(Option<u64>, Option<u64>)> {
-    if !(m.healthy && m.accepting && m.can_pull && !m.pulling && m.backend == BackendKind::Ollama)
+    if !(m.healthy
+        && m.accepting
+        && m.can_pull
+        && m.pulling.is_none()
+        && m.backend == BackendKind::Ollama)
         || m.models.iter().any(|f| f.name == model)
     {
         return None;
@@ -349,7 +361,7 @@ mod tests {
             total_mem: Some(32 * GIB),
             free_disk: Some(500 * GIB),
             can_pull: true,
-            pulling: false,
+            pulling: None,
         }
     }
 
@@ -436,7 +448,13 @@ mod tests {
             ("not accepting", |m| m.accepting = false),
             ("llama-server", |m| m.backend = BackendKind::Other),
             ("pull not allowed", |m| m.can_pull = false),
-            ("already pulling", |m| m.pulling = true),
+            ("already pulling", |m| {
+                m.pulling = Some(Pulling {
+                    model: "x".into(),
+                    completed: 0,
+                    total: 1,
+                })
+            }),
             ("already has it", |m| {
                 m.models = vec![ModelFact {
                     name: "q:4b".into(),

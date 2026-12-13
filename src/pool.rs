@@ -164,6 +164,7 @@ pub struct Pool {
     pub(crate) read_timeout: Duration,
     stop: Notify,
     pub announcement: Mutex<Option<discover::Announcement>>,
+    pub(crate) pod: crate::pod_service::PodService,
 }
 
 // ---- pure routing + quota logic (unit-tested) ---------------------------------
@@ -549,7 +550,7 @@ impl Up {
         }
     }
 
-    async fn bytes(self) -> Result<Bytes, String> {
+    pub async fn bytes(self) -> Result<Bytes, String> {
         match self {
             Up::Member(r) => r.bytes().await,
             Up::Local(r) => r.bytes().await.map_err(|e| e.to_string()),
@@ -575,6 +576,10 @@ impl Pool {
         poll_every: f64,
         limits: Limits,
     ) -> Arc<Pool> {
+        let pod = crate::pod_service::PodService::new(
+            db.clone(),
+            Arc::new(crate::pod_service::SystemClock),
+        );
         Arc::new(Pool {
             db,
             identity,
@@ -597,7 +602,13 @@ impl Pool {
             read_timeout: Duration::from_secs_f64(read_timeout),
             stop: Notify::new(),
             announcement: Mutex::new(None),
+            pod,
         })
+    }
+
+    /// The virtual pod: waits, suggestions and what the owner settled.
+    pub fn pod(&self) -> &crate::pod_service::PodService {
+        &self.pod
     }
 
     pub fn clock(&self) -> f64 {
@@ -1042,6 +1053,7 @@ struct Waiting {
     id: u64,
     key: i64,
     kind: &'static str,
+    model: String,
     since: Instant,
     rx: Option<oneshot::Receiver<Member>>,
     done: bool,
@@ -1050,6 +1062,14 @@ struct Waiting {
 impl Waiting {
     fn finish(&mut self, outcome: &str) {
         self.done = true;
+        if outcome != "cancelled" {
+            self.pool.pod.record_wait(crate::pod::Wait {
+                model: self.model.clone(),
+                waited_s: self.since.elapsed().as_secs_f64(),
+                at: now_ts(),
+                kind: crate::pod::WaitKind::Queued,
+            });
+        }
         self.pool.db.record_queue(
             self.key,
             self.kind,
@@ -1174,6 +1194,7 @@ impl Pool {
             id,
             key: key.id,
             kind,
+            model: model.clone(),
             since,
             rx: Some(rx),
             done: false,
@@ -1669,6 +1690,15 @@ async fn route(p: &Arc<Pool>, ctx: Ctx, keep_local: bool, kslot: KeySlot) -> Api
                     ApiError::new(503, format!("all members for {model:?} failed or are busy"))
                         .retry_after(5)
                 } else if !listed {
+                    if !keep_local {
+                        // no machine can serve it: the pod may suggest a download
+                        p.pod.record_wait(crate::pod::Wait {
+                            model: model.clone(),
+                            waited_s: 0.0,
+                            at: now_ts(),
+                            kind: crate::pod::WaitKind::NoMachine,
+                        });
+                    }
                     let w = if keep_local {
                         " among your own machines"
                     } else {

@@ -1,6 +1,6 @@
 # pod-05 PodService: waits, facts, store, puller
 
-Size M (1.5 d) | Depends on: pod-03, pod-04 | Status: todo
+Size M (1.5 d) | Depends on: pod-03, pod-04 | Status: done
 
 ## Why
 Connects the pure **virtual pod** logic to the **pool**: records how long **requests** waited, snapshots **machine** facts, remembers what the **owner** hid, and starts the download.
