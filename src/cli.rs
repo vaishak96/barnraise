@@ -197,6 +197,18 @@ enum Cmd {
         #[arg(long)]
         keep_local: bool,
     },
+    /// Points: list | grant KEY N (N below zero takes points back) | on | off
+    Points {
+        #[arg(value_parser = ["list", "grant", "on", "off"], default_value = "list")]
+        action: String,
+        /// the key, by name or id (with `grant`)
+        key: Option<String>,
+        /// how many points; below zero takes them back (with `grant`)
+        #[arg(allow_hyphen_values = true)]
+        points: Option<i64>,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
     /// make a new certificate for this pool or member
     RotateCert {
         /// rotate the pool's certificate
@@ -1092,6 +1104,62 @@ fn cmd_keys(action: &str, name: Option<String>, member: Option<String>, k: NewKe
     }
 }
 
+fn cmd_points(action: &str, key: Option<String>, points: Option<i64>, note: String) {
+    use crate::points::{Cmd as P, Points, PointsStore};
+    let db = pool_db();
+    let pts = Points::new(db.clone());
+    let now = crate::util::now_ts();
+    let apply = |c| {
+        pts.apply(c, now)
+            .unwrap_or_else(|r| die(format!("refused: {r:?}")))
+    };
+    match action {
+        "on" | "off" => {
+            apply(P::SetEnabled(action == "on"));
+            println!("points are {action}");
+        }
+        "grant" => {
+            let (Some(ident), Some(points)) = (key, points) else {
+                die("usage: points grant KEY N")
+            };
+            let keys = db.keys_with_usage();
+            let Some(k) = keys
+                .iter()
+                .find(|k| !k.revoked && (k.name == ident || k.id.to_string() == ident))
+            else {
+                die("no such active key")
+            };
+            apply(P::Grant {
+                key: k.id,
+                points,
+                note,
+            });
+            println!("granted {points} to {}", k.name);
+        }
+        _ => {
+            println!("points are {}", if db.enabled() { "on" } else { "off" });
+            println!(
+                "{:<4}{:<16}{:<16}{:>9}  {:<12}{:>13}",
+                "id", "key", "member", "points", "expire on", "earned today"
+            );
+            for k in db.keys_with_usage() {
+                let Some(member) = k.linked_to.as_deref().filter(|_| !k.revoked) else {
+                    continue;
+                };
+                let v = pts.view(k.id, now);
+                let date = v
+                    .oldest_expiry
+                    .and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0))
+                    .map_or("-".into(), |d| d.format("%Y-%m-%d").to_string());
+                println!(
+                    "{:<4}{:<16}{:<16}{:>9}  {:<12}{:>13}",
+                    k.id, k.name, member, v.balance, date, v.earned_today
+                );
+            }
+        }
+    }
+}
+
 async fn cmd_discover(seconds: f64) {
     if !discover::available() {
         die("mDNS support was not compiled in: cargo install --features mdns");
@@ -1234,6 +1302,12 @@ pub async fn main() {
                 keep_local,
             },
         ),
+        Cmd::Points {
+            action,
+            key,
+            points,
+            note,
+        } => cmd_points(&action, key, points, note),
         Cmd::RotateCert {
             pool,
             agent,

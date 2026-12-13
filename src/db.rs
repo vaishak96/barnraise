@@ -374,8 +374,8 @@ impl crate::points::PointsStore for Db {
     }
 
     fn enabled(&self) -> bool {
-        // off until the owner turns points on (the switch comes with the views)
-        self.get_meta("points_enabled").as_deref() == Some("1")
+        // on unless the owner turned points off
+        self.get_meta("points_enabled").as_deref() != Some("0")
     }
 
     fn set_enabled(&self, on: bool) -> Result<(), crate::points::StoreError> {

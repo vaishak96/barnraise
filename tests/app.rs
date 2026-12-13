@@ -1549,3 +1549,94 @@ async fn the_owner_links_a_guest_key_to_a_member_and_the_keys_table_says_so() {
             .any(|p| p["name"] == "bob-phone")
     );
 }
+
+#[tokio::test]
+async fn the_owner_grants_points_and_turns_them_off_and_the_keys_table_shows_them() {
+    let _g = serial();
+    let a = AppProc::start(free_port()).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": free_port()}),
+    )
+    .await;
+    a.ok("invite", json!({"person": "bob"})).await;
+    a.ok("key-create", json!({"name": "bobs"})).await;
+    a.ok("key-create", json!({"name": "visitor"})).await;
+    let key = async |a: &AppProc, name: &str| {
+        let st = a.state().await;
+        let keys = st["pool"]["keys"].as_array().unwrap().clone();
+        keys.into_iter().find(|k| k["name"] == name).unwrap()
+    };
+    let (bobs, visitor) = (
+        key(&a, "bobs").await["id"].clone(),
+        key(&a, "visitor").await["id"].clone(),
+    );
+    a.ok("key-link", json!({"key_id": bobs, "person": "bob"}))
+        .await;
+
+    // a guest key holds no points, and says so; a member's key starts at zero
+    assert_eq!(key(&a, "visitor").await["points"], Value::Null);
+    assert_eq!(key(&a, "bobs").await["points"]["balance"], 0);
+    assert_eq!(a.state().await["pool"]["points"]["enabled"], true);
+
+    a.ok(
+        "points-grant",
+        json!({"key_id": bobs, "points": 50, "note": "thanks"}),
+    )
+    .await;
+    assert_eq!(key(&a, "bobs").await["points"]["balance"], 50);
+    let expires = key(&a, "bobs").await["points"]["oldest_expiry"]
+        .as_f64()
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    assert!(
+        expires > now + 89.0 * 86400.0 && expires < now + 91.0 * 86400.0,
+        "expires in 90 days"
+    );
+
+    a.ok("points-grant", json!({"key_id": bobs, "points": -80}))
+        .await;
+    assert_eq!(
+        key(&a, "bobs").await["points"]["balance"],
+        0,
+        "taking back stops at zero"
+    );
+    assert_eq!(
+        a.act("points-grant", json!({"key_id": visitor, "points": 5}))
+            .await
+            .0,
+        400,
+        "a guest key cannot be granted points"
+    );
+
+    // off: shown as off, balances kept
+    a.ok("points-grant", json!({"key_id": bobs, "points": 7}))
+        .await;
+    a.ok("points-set", json!({"enabled": false})).await;
+    let st = a.state().await;
+    assert_eq!(st["pool"]["points"]["enabled"], false);
+    let bobs_now = key(&a, "bobs").await;
+    assert_eq!(
+        (
+            bobs_now["points"]["enabled"].clone(),
+            bobs_now["points"]["balance"].clone()
+        ),
+        (json!(false), json!(7))
+    );
+    a.ok("points-set", json!({"enabled": true})).await;
+    assert_eq!(a.state().await["pool"]["points"]["enabled"], true);
+
+    // owner actions need the session token like every other action
+    let r =
+        a.c.post(a.url("/api/do/points-set"))
+            .header("origin", format!("http://127.0.0.1:{}", a.port))
+            .json(&json!({"enabled": false}))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(a.state().await["pool"]["points"]["enabled"], true);
+}

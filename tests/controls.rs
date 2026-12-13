@@ -193,6 +193,64 @@ async fn a_linked_key_passes_quota_and_routing_like_any_other() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_member_reads_their_own_points_and_a_guest_key_is_told_it_has_none() {
+    let mut c = Cluster::new().await;
+    c.add("ann").await;
+    let ann = c.db.create_key("ann-key", NewKey::default()).unwrap();
+    let ann_id = c.db.key_by_secret(&ann).unwrap().id;
+    let person = c.db.person_of_member("ann").unwrap();
+    c.db.link_key(ann_id, person).unwrap();
+    let owner = c.db.reset_key("app", NewKey::default()).unwrap();
+    let get = |c: &Cluster, key: &str| {
+        let port = c.port;
+        let h = [("authorization", format!("Bearer {key}"))];
+        async move {
+            let (s, body) = raw(port, "GET", "/v1/barnraise/points", None, &h).await;
+            (
+                s,
+                serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+                body,
+            )
+        }
+    };
+    let (s, _, body) = get(&c, &c.key).await;
+    assert_eq!(s, 403);
+    assert!(contains(&body, b"guest key"));
+    assert_eq!(
+        get(&c, &owner).await.0,
+        403,
+        "the owner's key holds no points"
+    );
+    assert_eq!(get(&c, "br-nope").await.0, 401);
+
+    use barnraise::points::{Cmd, Outcome};
+    let granted = c.pool.points().apply(
+        Cmd::Grant {
+            key: ann_id,
+            points: 12,
+            note: "t".into(),
+        },
+        barnraise::util::now_ts(),
+    );
+    assert_eq!(granted, Ok(Outcome::Granted));
+    let (s, v, _) = get(&c, &ann).await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        (
+            v["balance"].clone(),
+            v["earned_today"].clone(),
+            v["enabled"].clone()
+        ),
+        (json!(12), json!(0), json!(true))
+    );
+    assert!(v["oldest_expiry"].as_u64().unwrap() > 0);
+
+    assert!(c.db.revoke_key("ann-key"));
+    assert_eq!(get(&c, &ann).await.0, 401, "a revoked key reads nothing");
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn expired_invite_rejected() {
     let mut c = Cluster::new().await;
     let inv = c.db.create_invite(1, -1.0, false, None).unwrap();

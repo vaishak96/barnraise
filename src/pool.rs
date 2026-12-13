@@ -7,7 +7,7 @@ use crate::db::{Db, Key, Member, Usage};
 use crate::discover;
 use crate::guard::{Guard, Limits, Verdict};
 use crate::link::{self, ReqBody, Send2};
-use crate::points::{Cmd, Outcome, Points, PointsStore, Refusal, Served, Skip, Who};
+use crate::points::{Cmd, KeyPoints, Outcome, Points, PointsStore, Refusal, Served, Skip, Who};
 use crate::queue::{Job, Queue};
 use crate::serve::{self, Gate};
 use crate::shard::ShardState;
@@ -179,6 +179,36 @@ struct PointsStats {
     earned: AtomicU64,
     skipped: [AtomicU64; Skip::ALL.len()],
     store_errors: AtomicU64,
+}
+
+/// One plain sentence about a member's points, for the member view.
+pub fn points_line(v: &KeyPoints) -> String {
+    let date = |ts: u64| {
+        chrono::DateTime::from_timestamp(ts as i64, 0)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_default()
+    };
+    let later = "Priority and a higher daily limit arrive in a later release.";
+    let mut s = String::new();
+    if !v.enabled {
+        s.push_str("Points are off, nothing is being earned. ");
+    }
+    match v.oldest_expiry.filter(|_| v.balance > 0) {
+        None => s.push_str(
+            "You have no points yet. Your machines earn them when they answer other people.",
+        ),
+        Some(at) => {
+            let verb = if v.expiring == 1 { "expires" } else { "expire" };
+            s.push_str(&format!(
+                "Your points: {}. {} {verb} on {}. Earned today: {}.",
+                v.balance,
+                v.expiring,
+                date(at),
+                v.earned_today
+            ));
+        }
+    }
+    format!("{s} {later}")
 }
 
 // ---- pure routing + quota logic (unit-tested) ---------------------------------
@@ -638,6 +668,11 @@ impl Pool {
         })
     }
 
+    /// Are points on? (The owner can turn them off.)
+    pub fn points_on(&self) -> bool {
+        self.points.store().enabled()
+    }
+
     /// The points of this pool.
     pub fn points(&self) -> &Points<PointsDb> {
         &self.points
@@ -1052,8 +1087,18 @@ impl Pool {
             .into_iter()
             .map(|a| json!({"id": a.id, "ts": a.ts, "machine": a.machine, "tokens": a.tokens, "ms": a.ms}))
             .collect();
+        let points = match self.db.machine_party(member) {
+            Some((false, Some(_), Some(key))) => {
+                let v = self.points.view(key, now_ts());
+                json!({"line": points_line(&v), "points": v})
+            }
+            Some((false, Some(_), None)) => {
+                json!({"line": "Ask the owner for a key to see your points."})
+            }
+            _ => Value::Null,
+        };
         json!({"pool": snap["pool"], "machines": machines, "models": self.models(false),
-               "today": {"requests": requests, "tokens": tokens},
+               "today": {"requests": requests, "tokens": tokens}, "points": points,
                "mine": {"requests": mine.requests, "tokens": mine.tokens}, "activity": feed,
                "pod": self.pod_card_json()})
     }
@@ -1100,9 +1145,18 @@ impl Pool {
             k["queued"] = json!(d.map_or(0, |d| d.depth));
             k["oldest_wait_ms"] = json!(d.map_or(0, |d| d.oldest.as_millis() as i64));
         }
+        for k in keys.as_array_mut().into_iter().flatten() {
+            let linked = !k["linked_to"].is_null() && k["revoked"] == false;
+            k["points"] = match k["id"].as_i64().filter(|_| linked) {
+                Some(id) => {
+                    serde_json::to_value(self.points.view(id, now_ts())).unwrap_or_default()
+                }
+                None => Value::Null,
+            };
+        }
         let (cap, wait) = *lock(&self.queue_cfg);
         json!({"pool": self.db.get_meta("name").unwrap_or_else(|| "pool".into()), "members": rows,
-               "keys": keys, "people": people, "time": now_ts(), "fingerprint": self.identity.fp,
+               "keys": keys, "people": people, "points": {"enabled": self.points_on()}, "time": now_ts(), "fingerprint": self.identity.fp,
                "shard": self.shard_status(), "standby": self.standby_view(),
                "activity": self.recent_activity(), "stats": crate::metrics::view(self),
                "queue": {"depth": total, "cap_per_key": cap, "max_wait_s": wait.as_secs(),
@@ -1446,6 +1500,7 @@ type S = State<Arc<Pool>>;
 pub fn router(pool: Arc<Pool>) -> Router {
     Router::new()
         .route("/v1/models", get(models))
+        .route("/v1/barnraise/points", get(my_points))
         .route("/pool/register", post(register))
         .route("/pool/leave", post(leave))
         .route("/pool/replicate", get(replicate))
@@ -1511,6 +1566,22 @@ async fn models(State(p): S, h: HeaderMap) -> ApiResult {
         .map(|m| json!({"id": m, "object": "model", "owned_by": "barnraise"}))
         .collect();
     Ok(json_response(200, &json!({"object": "list", "data": data})))
+}
+
+/// The numbers of the key making the request. Only a key linked to a member has points.
+async fn my_points(State(p): S, h: HeaderMap) -> ApiResult {
+    p.standby_gate()?;
+    let key = key_of(&p, &h)?;
+    match p.db.key_party(key.id) {
+        Some((Some(_), false)) => {}
+        Some((_, true)) => return Err(ApiError::new(403, "the owner's key holds no points")),
+        _ => return Err(ApiError::new(403, "guest key")),
+    }
+    let v = p.points.view(key.id, now_ts());
+    Ok(json_response(
+        200,
+        &serde_json::to_value(v).unwrap_or_default(),
+    ))
 }
 
 async fn register(State(p): S, req: Request) -> ApiResult {
@@ -3046,6 +3117,44 @@ mod tests {
                 errors
             ),
             (1, 1, 1, 1, 1, 0)
+        );
+    }
+
+    // ---- what a member reads about their points ------------------------------
+    fn pts(balance: u64, expiring: u64, expiry: u64, today: u64, enabled: bool) -> KeyPoints {
+        KeyPoints {
+            balance,
+            expiring,
+            oldest_expiry: (balance > 0).then_some(expiry),
+            earned_today: today,
+            boost_today: 0,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn the_points_line_says_what_a_member_has_and_when_it_goes() {
+        // 2027-03-01 00:00 UTC
+        let mar1 = 1_803_859_200;
+        assert_eq!(
+            points_line(&pts(0, 0, 0, 0, true)),
+            "You have no points yet. Your machines earn them when they answer other people. \
+             Priority and a higher daily limit arrive in a later release."
+        );
+        assert_eq!(
+            points_line(&pts(1, 1, mar1, 1, true)),
+            "Your points: 1. 1 expires on 2027-03-01. Earned today: 1. \
+             Priority and a higher daily limit arrive in a later release."
+        );
+        // several lots: the line speaks of the soonest to expire
+        assert_eq!(
+            points_line(&pts(120, 30, mar1, 15, true)),
+            "Your points: 120. 30 expire on 2027-03-01. Earned today: 15. \
+             Priority and a higher daily limit arrive in a later release."
+        );
+        assert!(
+            points_line(&pts(120, 30, mar1, 0, false))
+                .starts_with("Points are off, nothing is being earned. Your points: 120.")
         );
     }
 }

@@ -297,9 +297,11 @@ impl Skip {
 }
 
 /// What a member sees about their points.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct KeyPoints {
     pub balance: u64,
+    /// How many of the points expire on `oldest_expiry`.
+    pub expiring: u64,
     pub oldest_expiry: Option<u64>,
     pub earned_today: u64,
     pub boost_today: u64,
@@ -517,18 +519,22 @@ impl<S: PointsStore> Points<S> {
                 enabled,
                 ..KeyPoints::default()
             },
-            Some(b) => KeyPoints {
-                balance: balance(&b),
-                oldest_expiry: b
-                    .lots
-                    .iter()
-                    .map(|l| l.expires)
-                    .min_by(f64::total_cmp)
-                    .map(|e| e as u64),
-                earned_today: b.earned_today.values().sum(),
-                boost_today: b.boost_today,
-                enabled,
-            },
+            Some(b) => {
+                let oldest = b.lots.iter().map(|l| l.expires).min_by(f64::total_cmp);
+                KeyPoints {
+                    balance: balance(&b),
+                    expiring: b
+                        .lots
+                        .iter()
+                        .filter(|l| Some(l.expires) == oldest)
+                        .map(|l| l.remaining)
+                        .sum(),
+                    oldest_expiry: oldest.map(|e| e as u64),
+                    earned_today: b.earned_today.values().sum(),
+                    boost_today: b.boost_today,
+                    enabled,
+                }
+            }
         }
     }
 }
