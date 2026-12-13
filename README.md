@@ -155,7 +155,7 @@ without keyboard or mouse input. On other systems idle time is unknown, so idle-
 
 Each request goes to the machine expected to finish it first: measured tokens per second per model, load, whether the
 model is already loaded, and recent failures. A machine only gets a model it has memory for (the model file plus the
-prompt, with 20% headroom). Among the machines that can do it, the smallest one within 20% of the fastest time gets
+prompt, which must stay within 80% of free memory; borderline models that the old 120% rule placed are no longer placed). Among the machines that can do it, the smallest one within 20% of the fastest time gets
 the request, so big machines stay free for big models; ties go to the idlest, then to one on mains power. Machines that
 have not been timed yet get a turn every few requests; a conversation stays on its machine unless that machine is much slower. A
 machine can share its cores, memory, graphics and power state to help (`join --no-profile` keeps it private; My machine

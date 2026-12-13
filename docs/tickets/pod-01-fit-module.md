@@ -1,6 +1,6 @@
 # pod-01 One fit function, used by the scheduler
 
-Size S (1 d) | Depends on: none | Status: todo
+Size S (1 d) | Depends on: none | Status: done
 
 ## Why
 The **placement** rule and the future **placement suggestion** must agree on "will this **model** load on this **machine**". Today the rule lives inline in `rank_detail`; the pod needs it too (spec 14, module 1).

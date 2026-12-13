@@ -232,18 +232,21 @@ pub fn rank_detail(
     explore: bool,
     queue: Option<usize>,
 ) -> Ranked {
-    // can it do it: weights plus room for this request's context, with headroom, in the memory
-    // the model would use (graphics memory, else RAM); a model already loaded needs the total only
+    // can it do it: `fit::fits` in the memory the model would use (graphics memory, else RAM);
+    // a model already loaded is held against the total only
     let fits = |s: &MemberState| -> bool {
         let (Some(bytes), Some(p)) = (s.info.model_bytes.get(model), s.info.profile.as_ref())
         else {
             return true; // size or hardware unknown: do not guess
         };
-        let need = (*bytes as f64 / GIB + ctx_tokens * KV_GIB_PER_TOKEN) * FIT_HEADROOM;
         let total = p.vram_gb.or(p.ram_gb);
         let warm = s.info.loaded.iter().any(|x| x == model);
         let room = if warm { total } else { p.free_gb.or(total) };
-        room.is_none_or(|r| need <= r)
+        let free = room.map(|r| (r * GIB) as u64);
+        !matches!(
+            crate::fit::fits(*bytes, None, ctx_tokens as u32, free),
+            crate::fit::Fit::No { .. }
+        )
     };
     let size_of = |s: &MemberState| {
         s.info
@@ -432,10 +435,6 @@ const CONTENTION: f64 = 0.5;
 const ERR_WEIGHT: f64 = 5.0;
 /// Best fit: among machines that can do it, the smallest one within this factor of the fastest time.
 pub const BEST_FIT_BAND: f64 = 1.20;
-/// A model fits when its weights plus the request's context, times this, are within free memory.
-pub const FIT_HEADROOM: f64 = 1.20;
-/// Rough context memory per token (a mid-size model with grouped-query attention), GiB.
-const KV_GIB_PER_TOKEN: f64 = 0.000_125;
 const GIB: f64 = 1_073_741_824.0;
 /// The conversation's machine keeps it unless its time is above best * STICKY_FACTOR + STICKY_SLACK.
 pub const STICKY_FACTOR: f64 = 1.3;
@@ -2339,7 +2338,7 @@ mod tests {
 
     #[test]
     fn a_model_that_does_not_fit_is_never_sent_to_a_too_small_machine() {
-        // 14 GB model: 16 GB total with 6 GB free cannot hold it (14 x 1.2 = 16.8 GB), however fast
+        // 14 GiB model: with 6 GiB free it cannot be held (it needs about 17.5 GiB free), however fast
         let tiny = sized(timed(st(&["m1"], &[], 2, 0), 400.0, 9), 16.0, 6.0, 14.0);
         let big = sized(timed(st(&["m1"], &[], 2, 0), 20.0, 9), 64.0, 50.0, 14.0);
         let ms = [(m("tiny", false), tiny), (m("big", false), big)];
@@ -2378,6 +2377,29 @@ mod tests {
             .len()
         };
         assert_eq!((at(1_000.0), at(100_000.0)), (1, 0));
+    }
+
+    #[test]
+    fn a_10_gib_model_needs_just_over_12_5_gib_free_not_12_4() {
+        // weights 10 GiB + 200 tokens x 0.125 MiB = 10_763_632_640 bytes; / 0.8 = 12.53 GiB free
+        let at = |free: f64| {
+            let s = sized(timed(st(&["m1"], &[], 2, 0), 40.0, 9), 64.0, free, 10.0);
+            rank_detail(
+                "m1",
+                false,
+                &HashSet::new(),
+                100.0,
+                &[(m("edge", false), &s)],
+                None,
+                200.0,
+                200.0,
+                false,
+                None,
+            )
+            .order
+            .len()
+        };
+        assert_eq!((at(12.4), at(12.5), at(12.55)), (0, 0, 1));
     }
 
     #[test]

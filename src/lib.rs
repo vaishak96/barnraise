@@ -13,6 +13,7 @@ pub mod cli;
 pub mod dashboard;
 pub mod db;
 pub mod discover;
+pub mod fit;
 pub mod guard;
 pub mod idle;
 pub mod joincode;
