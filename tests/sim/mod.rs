@@ -449,7 +449,7 @@ impl Sim {
                             ctx_tokens: OUT_TOKENS as u32,
                         };
                         let since = self.base + Duration::from_millis(self.now_ms);
-                        let _ = self.queue.push(0, job, since, usize::MAX);
+                        let _ = self.queue.push(0, job, 1, since, usize::MAX);
                     }
                     (None, false) => {
                         self.unservable += 1;

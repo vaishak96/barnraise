@@ -1193,7 +1193,7 @@ impl Pool {
         let since = Instant::now();
         let (id, rx) = {
             let mut q = lock(&self.queue);
-            let r = q.push(key.id, job, since, cap);
+            let r = q.push(key.id, job, 1, since, cap);
             self.queue_len.store(q.len(), Ordering::SeqCst);
             r.map_err(|_| {
                 ApiError::new(
