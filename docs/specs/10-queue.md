@@ -23,17 +23,19 @@ once and has run out of members is an immediate 503: waiting would not help it.
   429 with `Retry-After`.
 - **Maximum wait.** `--queue-wait` seconds (default 60). After that the job gets 503 with
   `Retry-After: 5`. `--queue-wait 0` turns queueing off (the old immediate 503).
-- **Fair share.** Weighted fair queuing with start tags. Each waiting job carries a tag,
-  `tag = max(v, end of the key's previous job)`, where `v` is the tag of the job served last,
-  and a job ends `12 / weight` after its tag; `weight` is the key's weight, 1 to 4 (a key has weight 1, or 4 when it spent
-  points on priority or is the owner's key, see [15](15-points.md)). The job with the smallest tag that
-  can be placed goes first, ties by arrival. With equal weights this is round-robin by key: a key with 100 waiting jobs cannot
-  starve a key with 1. A key of weight 4 gets four turns for each turn of a key of weight 1,
-  and a weight-1 key still gets 1 / (sum of weights) of the turns. Within a key, jobs go in
-  arrival order, and a job that cannot be placed right now (a model nobody can serve) is
-  skipped and loses nothing. A key that was idle comes back at the current `v`, so it gets no
-  burst; when nobody waits, `v` and every key's history start again from zero. The weight arrives with the job; the queue never looks anything up. `--queue-wait`
-  still bounds every wait.
+- **Fair share.** Weighted fair queuing with finish tags. Each waiting job carries a tag,
+  `tag = max(v, end of the key's previous job) + 12 / weight`, where `v` is the start of the job
+  served last and `weight` is the key's weight, 1 to 4 (a key has weight 1, or 4 when it spent
+  points on priority or is the owner's key, see [15](15-points.md)). The job with the smallest
+  tag that can be placed goes first, ties by arrival, so a priority job goes earlier even when
+  every key has one waiting job. With equal weights this is round-robin by key: a key with 100
+  waiting jobs cannot starve a key with 1, and a key arriving into a backlog is next in line.
+  A key of weight 4 gets four turns for each turn of a key of weight 1, and a weight-1 key still
+  gets 1 / (sum of weights) of the turns. Within a key, jobs go in arrival order, and a job that
+  cannot be placed right now (a model nobody can serve) is skipped and loses nothing. A key that
+  was idle comes back at the current `v`, so it gets no burst; when nobody waits, `v` and every
+  key's history start again from zero. The weight arrives with the job; the queue never looks
+  anything up. `--queue-wait` still bounds every wait.
 - **Atomic placement.** When a place frees up, the dispatcher picks the job, picks the member
   with the normal routing rules, and reserves the place in one step, so two jobs never get the
   same place.

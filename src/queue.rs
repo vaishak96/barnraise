@@ -1,8 +1,8 @@
 //! The job queue at the core of the pool.
 //!
 //! Every request becomes a [`Job`]. When no member can take it right now, it waits here
-//! instead of failing. Waiting jobs are served fair-share across API keys by weighted fair
-//! queuing: every job gets a start tag and the smallest tag goes first, so with equal weights
+//! instead of failing. Waiting jobs are served fair-share across keys by weighted fair
+//! queuing: every job gets an end tag and the smallest tag goes first, so with equal weights
 //! keys take turns (a key with 100 queued jobs cannot starve a key with 1), a key of weight 4
 //! gets four turns for each turn of a key of weight 1, and within a key jobs go in arrival
 //! order. The queue is in memory: it is not persisted.
@@ -62,15 +62,16 @@ pub struct Waiter<G> {
     pub job: Job,
     pub since: Instant,
     pub tx: oneshot::Sender<G>,
-    /// Start tag: the job with the smallest tag is served first.
+    /// Where the job starts and ends in virtual time; the job with the smallest end is served first.
+    start: u64,
     tag: u64,
 }
 
 pub struct Queue<G> {
     per_key: BTreeMap<i64, VecDeque<Waiter<G>>>,
-    /// The start tag of the job served last.
+    /// The start of the job served last.
     virtual_time: u64,
-    /// Where the newest job of each key ends (its start tag plus its cost), while that matters.
+    /// Where the newest job of each key ends (its start plus its cost), while that matters.
     last_tag: HashMap<i64, u64>,
     next_id: u64,
 }
@@ -130,16 +131,18 @@ impl<G> Queue<G> {
         let weight = u64::from(weight.clamp(1, MAX_WEIGHT));
         // a key's jobs follow each other; a key that was idle starts at the present, so it
         // gets no burst, and a key arriving into a backlog is next in line at once
-        let tag = self
+        let start = self
             .virtual_time
             .max(self.last_tag.get(&key).copied().unwrap_or(0));
-        self.last_tag.insert(key, tag + TAG_UNIT / weight);
+        let tag = start + TAG_UNIT / weight;
+        self.last_tag.insert(key, tag);
         self.per_key.entry(key).or_default().push_back(Waiter {
             id,
             key,
             job,
             since: now,
             tx,
+            start,
             tag,
         });
         Ok((id, rx))
@@ -174,7 +177,7 @@ impl<G> Queue<G> {
             .retain(|k, tag| per_key.contains_key(k) || *tag > now);
     }
 
-    /// Pick the next job to serve: the one with the smallest start tag (ties by arrival) that
+    /// Pick the next job to serve: the one with the smallest end tag (ties by arrival) that
     /// `grant` can place. `grant` returns what to hand over, or `None` when the job cannot be
     /// placed right now; a job that cannot be placed loses nothing.
     pub fn grant_next(
@@ -184,7 +187,7 @@ impl<G> Queue<G> {
         let mut order: Vec<(u64, u64, i64)> =
             self.waiting().map(|w| (w.tag, w.id, w.key)).collect();
         order.sort_unstable();
-        for (tag, id, key) in order {
+        for (_, id, key) in order {
             let q = self.per_key.get_mut(&key)?;
             let i = q.iter().position(|w| w.id == id)?;
             if let Some(g) = grant(&q[i].job) {
@@ -192,7 +195,7 @@ impl<G> Queue<G> {
                 if q.is_empty() {
                     self.per_key.remove(&key);
                 }
-                self.virtual_time = tag;
+                self.virtual_time = w.start;
                 self.forget_tags();
                 return Some((w, g));
             }
@@ -416,5 +419,27 @@ mod tests {
         }
         let keys: Vec<i64> = drain(&mut q, |_| true).iter().map(|x| x.0).collect();
         assert_eq!(keys[..8], [2, 1, 2, 1, 2, 1, 2, 1]);
+    }
+
+    #[test]
+    fn a_priority_job_goes_before_an_earlier_normal_job_when_each_key_has_one() {
+        let mut q = Queue::<u32>::default();
+        let now = Instant::now();
+        let (normal, _) = q.push(1, chat("m"), 1, now, 5).unwrap();
+        let (priority, _) = q.push(2, chat("m"), 4, now, 5).unwrap();
+        assert_eq!(drain(&mut q, |_| true), [(2, priority), (1, normal)]);
+    }
+
+    #[test]
+    fn a_key_arriving_into_a_backlog_is_next_in_line() {
+        let mut q = Queue::<u32>::default();
+        let now = Instant::now();
+        for _ in 0..4 {
+            q.push(1, chat("m"), 1, now, 5).unwrap();
+        }
+        q.grant_next(|_| Some(0)).unwrap();
+        let (late, _) = q.push(2, chat("m"), 1, now, 5).unwrap();
+        let (w, _) = q.grant_next(|_| Some(0)).unwrap();
+        assert_eq!(w.id, late);
     }
 }

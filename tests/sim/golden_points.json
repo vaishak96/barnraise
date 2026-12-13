@@ -5,10 +5,10 @@
     "earned": 11283,
     "expired": 18126,
     "granted": 10918,
-    "hash": "4d0a0f4a2fc712bd",
+    "hash": "8b8de6121216d25c",
     "heavy": 800,
     "light": 200,
-    "light_p99_ms": 1000,
+    "light_p99_ms": 4000,
     "refunded": 20
   },
   "seed 1": {
@@ -17,10 +17,10 @@
     "earned": 10889,
     "expired": 17984,
     "granted": 10918,
-    "hash": "cc65bf9d32b50e22",
+    "hash": "b795e1e1511c110b",
     "heavy": 800,
     "light": 200,
-    "light_p99_ms": 1000,
+    "light_p99_ms": 4000,
     "refunded": 26
   },
   "seed 2": {
@@ -29,10 +29,10 @@
     "earned": 11427,
     "expired": 18326,
     "granted": 10918,
-    "hash": "bc6372d8f4dd504b",
+    "hash": "d1335094d6764d62",
     "heavy": 800,
     "light": 200,
-    "light_p99_ms": 1000,
+    "light_p99_ms": 4000,
     "refunded": 32
   }
 }
