@@ -384,6 +384,8 @@ pub struct AddOpts {
     pub allow_pull: bool,
     /// Use this backend instead of the fake one (the fake still starts, unused).
     pub backend_url: Option<String>,
+    /// The member this machine belongs to (the invite names them).
+    pub person: Option<&'static str>,
 }
 
 impl Default for AddOpts {
@@ -400,6 +402,7 @@ impl Default for AddOpts {
             share: Default::default(),
             allow_pull: true,
             backend_url: None,
+            person: None,
         }
     }
 }
@@ -495,7 +498,8 @@ impl Cluster {
             advertise: format!("https://127.0.0.1:{port}"),
             pool_urls: vec![format!("http://127.0.0.1:{}", self.port)],
             pool_name: String::new(),
-            invite_secret: register.then(|| self.db.create_invite(1, 1.0, o.own, None).unwrap()),
+            invite_secret: register
+                .then(|| self.db.create_invite(1, 1.0, o.own, o.person).unwrap()),
             host: None,
             port: None,
             left: false,
