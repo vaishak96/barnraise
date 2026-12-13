@@ -93,6 +93,7 @@ footer a{color:#bdbdbd;text-decoration:none}footer a:hover{color:#fff}
     <a href="#how">How it works</a>
     <a href="#controls">Owner controls</a>
     <a href="#pod">Virtual pod</a>
+    <a href="#points">Points</a>
     <a href="#trust">Trust</a>
     <a href="#quickstart">Quickstart</a>
     <a href="#faq">FAQ</a>
@@ -154,6 +155,17 @@ footer a{color:#bdbdbd;text-decoration:none}footer a:hover{color:#fff}
       <div class="card"><h3>Members choose what the pool knows</h3><p>On <b>My machine</b> a member sees exactly which hardware facts are shared: processor cores, processor name, memory, free memory, graphics, mains or battery, free disk space. Each has its own switch. <b>Allow the pool to download models here</b> is on for machines that join now and off for older setups.</p></div>
     </div>
     <img class="shot" src="pod.png" alt="The Pool tab in the barnraise app: the Pod card with address, machines, models and waiting requests, and a suggestion to load qwen3.5:4b on one machine with Load it and Not now buttons." width="1020" height="740" loading="lazy">
+  </div></section>
+
+  <section class="band" id="points"><div class="wrap">
+    <div class="kicker">Points</div>
+    <h2>Give answers, <span>get a turn sooner.</span></h2>
+    <p class="lead">A member whose machines answer other people's requests earns points, counted by the pool and kept on that member's key. Points have no cash value, cannot be moved between people or pools, and the owner can turn them off.</p>
+    <div class="grid g3">
+      <div class="card"><h3>Earn</h3><p>Per answer, <code>ceil(tokens x size / 1000)</code>, where size is the model's size in GiB, from 1 to 64. Nothing for answering yourself, for the owner's machines, or for failed answers. At most 2000 points a day from one key.</p></div>
+      <div class="card"><h3>Priority</h3><p>Send <code>X-Barnraise-Priority: 1</code>. A request that has to queue spends 2 points and gets four turns for each turn of a normal key, refunded if it is never served. The owner's key always has priority, free.</p></div>
+      <div class="card"><h3>A bigger day</h3><p>Spend points to raise today's token limit: 500 tokens per point, up to twice the key's daily limit. Points expire 90 days after the day they were earned, oldest spent first.</p></div>
+    </div>
   </div></section>
 
   <section class="band" id="fair"><div class="wrap">
