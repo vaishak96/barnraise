@@ -60,6 +60,33 @@ fn busy(delay: f64) -> AddOpts {
     }
 }
 
+/// Wait (up to 5 s) until `ready` holds; a race on a fixed sleep proves nothing under load.
+async fn until(what: &str, ready: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if ready() {
+            return;
+        }
+        sleep(10).await;
+    }
+    panic!("gave up waiting for {what}");
+}
+
+/// The `n`th request (from 0) of a run has been sent: the first holds the only place, each
+/// later one is waiting in the queue behind it.
+async fn is_placed_or_queued(c: &Cluster, n: usize) {
+    if n == 0 {
+        until("the first request to be running", || {
+            c.members["a"].agent.in_flight() == 1
+        })
+        .await;
+    } else {
+        until("the request to join the queue", || {
+            c.pool.queue_depth() >= n
+        })
+        .await;
+    }
+}
+
 fn sleep(ms: u64) -> tokio::time::Sleep {
     tokio::time::sleep(Duration::from_millis(ms))
 }
@@ -163,21 +190,24 @@ async fn two_keys_share_a_busy_member_fairly() {
     let done = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
     let mut tasks = vec![];
     // the heavy key queues four jobs first, then the light key arrives with two
-    for (label, key) in [
+    for (n, (label, key)) in [
         ("A", None),
         ("A", None),
         ("A", None),
         ("A", None),
         ("B", Some(key_b.clone())),
         ("B", Some(key_b.clone())),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let (api, done) = (api.clone(), done.clone());
         tasks.push(tokio::spawn(async move {
             let r = api.chat_as(key.as_deref()).await;
             assert_eq!(r.0, 200);
             done.lock().unwrap().push(label);
         }));
-        sleep(60).await;
+        is_placed_or_queued(&c, n).await;
     }
     for t in tasks {
         t.await.unwrap();
@@ -330,7 +360,7 @@ async fn a_key_that_spends_points_is_served_ahead_of_normal_requests_queued_earl
         .map(|i| (format!("A{i}"), None, false))
         .chain((1..=3).map(|i| (format!("P{i}"), Some(pat.clone()), true)))
         .collect();
-    for (label, key, priority) in plan {
+    for (n, (label, key, priority)) in plan.into_iter().enumerate() {
         let (api, done) = (api.clone(), done.clone());
         tasks.push(tokio::spawn(async move {
             let h: &[(&str, &str)] = if priority {
@@ -343,7 +373,7 @@ async fn a_key_that_spends_points_is_served_ahead_of_normal_requests_queued_earl
             done.lock().unwrap().push(label);
             r.1.get("x-barnraise-priority").cloned()
         }));
-        sleep(60).await;
+        is_placed_or_queued(&c, n).await;
     }
     let mut said = vec![];
     for t in tasks {
@@ -432,7 +462,10 @@ async fn the_priority_header_says_why_priority_was_not_used() {
         (owner.clone(), "the owner's key, free", "used"),
     ] {
         held.push(hold());
-        sleep(100).await;
+        until("the machine to be busy", || {
+            c.members["a"].agent.in_flight() == 1
+        })
+        .await;
         assert_eq!(ask(key).await.as_deref(), Some(expect), "{why}");
     }
     assert_eq!(c.points_of(&poor), 1, "nothing was burned");
@@ -446,7 +479,10 @@ async fn the_priority_header_says_why_priority_was_not_used() {
         ),
     ] {
         held.push(hold());
-        sleep(100).await;
+        until("the machine to be busy", || {
+            c.members["a"].agent.in_flight() == 1
+        })
+        .await;
         assert_eq!(ask(key).await.as_deref(), Some(expect), "{why}");
     }
     assert_eq!(c.points_of(&rich), 10);
