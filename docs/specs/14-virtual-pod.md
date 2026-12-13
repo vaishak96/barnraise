@@ -1,12 +1,12 @@
 # 14 Virtual pod: the Pod card and placement suggestions
 
-Status: design. Decisions: [ADR 0001](../adr/0001-pod-suggests-owner-loads.md); research and sources: [research-virtual-pod.md](../research-virtual-pod.md) (cited as R§n). Terms are those of [GLOSSARY.md](../../GLOSSARY.md); design words (module, interface, seam, adapter, depth, leverage, locality) are used as in the codebase-design vocabulary.
+Status: built (tickets pod-01 to pod-08). Decisions: [ADR 0001](../adr/0001-pod-suggests-owner-loads.md); research and sources: [research-virtual-pod.md](../research-virtual-pod.md) (cited as R§n). Terms are those of [GLOSSARY.md](../../GLOSSARY.md); design words (module, interface, seam, adapter, depth, leverage, locality) are used as in the codebase-design vocabulary.
 
 ## Purpose
 
 Show the **pool** as one computer, the **virtual pod**: one address and the combined capacity of all **machines**, as a **Pod card** at the top of the owner's Pool tab. When requests wait too long or no machine can serve a model, the pod makes a **placement suggestion**; the **owner** decides ("Load it" or "Not now"). The pod never loads a model by itself (ADR 0001). No split or sharded inference (spec 09 stays optional and separate) and no "auto" model.
 
-Terms used: pool, owner, member, machine, own machine, model, queue, placement, virtual pod, placement suggestion, shared hardware fact. Proposed addition to the glossary: **Pod card** (the owner's view of the virtual pod).
+Terms used: Pod card, pool, owner, member, machine, own machine, model, queue, placement, virtual pod, placement suggestion, shared hardware fact.
 
 ## Founder decisions this spec implements
 
@@ -18,7 +18,7 @@ Terms used: pool, owner, member, machine, own machine, model, queue, placement, 
 
 ## Technical choices (with reasons)
 
-| Question (R open q.) | Choice | Why |
+| Question (R question) | Choice | Why |
 |---|---|---|
 | Fit rule (q2) | One rule in `fit.rs`: `weights + KV(ctx) <= 0.8 x free memory`, KV = `2 x layers x kv_heads x head_dim x ctx x 2 bytes` from `/api/show`; when the shape is unknown, KV = 0.125 MB per token (spec 13's constant). Replaces spec 13's `x 1.2`. | R§1: this is Ollama's own predictor, so "will it load" matches what Ollama will do. Spec 13's constant is Llama-3-8B shaped and wrong for other models. One function used by the scheduler and the pod gives locality. Note: `/0.8` is stricter than `x1.2` (125% vs 120%); spec 13 is amended by ticket 1. |
 | Free memory (q6) | Keep today's definition (`profile.free_gb`: free + inactive + speculative on macOS, `MemAvailable` on Linux). No Metal crate. | R§2: close to Ollama's macOS formula; Apple GPU limit adds a dependency for little gain. `/api/ps` stays the ground truth for what is loaded. |
@@ -28,7 +28,7 @@ Terms used: pool, owner, member, machine, own machine, model, queue, placement, 
 | Warm-up (q1) | "Load it" = `POST /api/pull` only. The next request warms the model; keep-alive stays Ollama's. | ADR 0001: members share spare capacity, so no unrequested memory use. |
 | Disk (q4) | Shared hardware fact `free_disk_gb`, own switch; agent re-checks locally before it pulls and refuses when too small. | Hiding it must not block a suggestion (founder), but the agent is the last line of defence. |
 | Suggestion state (q13) | SQLite (`pod_suggestions`), not replicated. | A restart must not undo "Not now" for 7 days; the table is tiny. A standby starts without it (an owner may see a hidden suggestion once more). |
-| Clock and randomness (q12) | Pure modules take `now: Ts` (unix ms, `u64`); a `Clock` trait exists only in the shell. Simulation uses `rand_chacha::ChaCha8Rng` with a hand-built 32-byte seed, `rand_chacha` and `rand_core` pinned with `=` in `[dev-dependencies]`, plus a golden-value test. `tokio::time::pause` is not used. | R§6: `StdRng` is non-portable, `Instant` ignores tokio pause. The `*_at` style already exists (`guard.rs`, `db::day_start`). Queue timestamps are fabricated as `base + offset` `Instant`s in the simulation. Dev-dependencies add nothing to the release binary. |
+| Clock and randomness (q12) | Pure modules take `now` as `f64` seconds since the Unix epoch (`util::now_ts`; no `Ts` type, durations in the same unit); a `Clock` trait exists only in the shell. Simulation uses `rand_chacha::ChaCha8Rng` with a hand-built 32-byte seed, `rand_chacha` and `rand_core` pinned with `=` in `[dev-dependencies]`, plus a golden-value test. `tokio::time::pause` is not used. | R§6: `StdRng` is non-portable, `Instant` ignores tokio pause. The `*_at` style already exists (`guard.rs`, `db::day_start`). Queue timestamps are fabricated as `base + offset` `Instant`s in the simulation. Dev-dependencies add nothing to the release binary. |
 
 ## Modules
 
@@ -50,9 +50,9 @@ pub struct Input<'a> {
     pub memory: &'a [Seen],             // what the owner and the clock already settled
     pub cfg: &'a Cfg,                   // thresholds, below
 }
-pub fn advise(input: &Input, now: Ts) -> Vec<Suggestion>;     // deterministic, no I/O
-pub fn shown(s: &Suggestion, now: Ts) -> Seen;                // a suggestion became visible
-pub fn dismissed(s: &Suggestion, now: Ts, cfg: &Cfg) -> Seen; // "Not now": hidden for 7 days
+pub fn advise(input: &Input, now: f64) -> Vec<Suggestion>;     // deterministic, no I/O
+pub fn shown(s: &Suggestion, now: f64) -> Seen;                // a suggestion became visible
+pub fn dismissed(s: &Suggestion, now: f64, cfg: &Cfg) -> Seen; // "Not now": hidden for 7 days
 pub fn card(machines: &[MachineFacts], queue_depth: usize) -> PodCard; // combined capacity
 
 pub struct MachineFacts { name, own: bool, backend: Backend, healthy: bool, accepting: bool,
@@ -60,9 +60,9 @@ pub struct MachineFacts { name, own: bool, backend: Backend, healthy: bool, acce
     free_mem: Option<u64>, total_mem: Option<u64>, free_disk: Option<u64>,
     can_pull: bool, pulling: Option<Pulling> }
 pub struct ModelFact { name: String, bytes: u64, kv: Option<KvShape> }
-pub struct Wait { model: String, waited_ms: u64, at: Ts, kind: WaitKind } // Queued | NoMachine
+pub struct Wait { model: String, waited_s: f64, at: f64, kind: WaitKind } // Queued | NoMachine
 pub struct Suggestion { id: String, machine: String, model: String, bytes: u64, reason: Reason,
-    needs_disk: Option<u64>, needs_mem: Option<u64>, waits: u32 }       // id = hash(machine, model)
+    needs_disk: Option<u64>, needs_mem: Option<u64>, waits: u32, longest_s: f64 }       // id = hash(machine, model)
 pub struct Cfg { wait_trigger_ms: 10_000, window_ms: 600_000, per_machine_gap_ms: 3_600_000,
     hide_ms: 604_800_000, suggest_ctx: 4096, max_shown: 3 }
 ```
@@ -92,9 +92,9 @@ Holds a ring of `Wait` (10 min), reads `MemberState` through `facts(&Pool) -> Ve
 
 | Seam | Production adapter | Test adapter |
 |---|---|---|
-| `trait Puller { async fn pull(&self, machine, model) -> Result<(), Refusal>; async fn status(..) }` | pool-to-agent call over the existing mutual-TLS link (`Pool::call`, `POST /barnraise/pull`) | in-memory: marks the model present after N virtual ms |
+| `trait Puller { async fn pull(&self, machine, model, bytes) -> Result<(), LoadError> }` (progress comes from the agent's `info`, so there is no `status`) | pool-to-agent call over the existing mutual-TLS link (`Pool::call`, `POST /barnraise/pull`) | in-memory: marks the model present after N virtual ms |
 | `trait SuggestStore { fn load(&self) -> Vec<Seen>; fn save(&self, &Seen) }` | `Db` (SQLite) | `Vec` in memory |
-| `trait Clock { fn now(&self) -> Ts }` | system clock | manual clock |
+| `trait Clock { fn now(&self) -> f64 }` | system clock | manual clock |
 `advise`, `fit` and `card` have no seam: they are pure and called directly.
 
 ### 4. Agent side: `pull` and `profile`
@@ -131,7 +131,7 @@ Rows older than 30 days are deleted on open. No change to existing tables; `CREA
 
 - **Unit**: `fit` table tests (KV from shape, constant fallback, unknown); `advise` tests per rule (10 s edge, unknown size skipped, hidden disk text, 1/hour/machine, 7-day hide, ranking determinism, llama-server never targeted).
 - **E2E** (`tests/pod.rs`, ports 8740-8749, serialised like the rest): 1 pool, 4 agents with fake Ollama-like backends that implement `/api/tags`, `/api/ps`, `/api/show`, `/api/pull` (streamed NDJSON, simulated disk). It makes one machine slow, sends requests that wait over a lowered `wait_trigger_ms` (configurable, default 10 s; the test uses 300 ms on the real clock), sees the suggestion in `/api/state`, calls `pod-load`, polls until the model is listed, and checks `pod-hide`, the hourly throttle and the agent refusals (403, 409, 507). Port budget: 1 pool + 4 agents + 4 backends = 9 of 10. An `#[ignore]` variant (`BARNRAISE_E2E_OLLAMA=1`) swaps one fake for this Mac's Ollama and pulls one small model.
-- **Simulation** (`tests/sim.rs`, no network, no tokio runtime): 20 machines with mixed memory, speed and installed models; 500 requests; arrival gaps and model choice from `ChaCha8Rng` over integers; a virtual `Ts` clock driven by an event list. It runs the real `fit`, `rank_detail`, `Queue`, `advise` with the in-memory store and puller. Policy: an "obedient owner" accepts every suggestion after a fixed delay. Checks (all by seed): same seed gives byte-identical summary (hash), at most 1 suggestion per machine per hour, none for unknown-size models, none after "Not now" within 7 virtual days, p95 wait with the obedient owner is lower than without suggestions, and golden counts in `tests/sim/golden.json`. `Pool` glue is covered by the E2E, not the simulation.
+- **Simulation** (`tests/sim.rs`, no network, no tokio runtime): 20 machines with mixed memory, speed and installed models; 500 requests; arrival gaps and model choice from `ChaCha8Rng` over integers; a virtual clock driven by an event list. It runs the real `fit`, `rank_detail`, `Queue`, `advise` with the in-memory store and puller. Policies: an obedient owner accepts every suggestion after 30 s, an ignoring one never answers, and a declining one clicks "Not now" after 30 s (needed to check the 7-day rule). Checks (all by seed): same seed gives byte-identical summary (hash), at most 1 suggestion per machine per hour, none for unknown-size models, none after "Not now" within 7 virtual days, p95 wait with the obedient owner is lower than without suggestions, and golden counts in `tests/sim/golden.json`. `Pool` glue is covered by the E2E, not the simulation.
 
 ## Rollout and compatibility
 
@@ -150,13 +150,14 @@ Sharded or split inference (spec 09 is unchanged); an "auto" model; automatic lo
 - **Strategy traits** (`Trigger`, `FitRule`, `Throttle`, `Ranker`): rejected; interface as large as the implementation and one adapter each, so hypothetical seams (shallow).
 - **Pure function plus thin shell** (chosen): one entry point with high leverage, change concentrates in `pod.rs` and `fit.rs`, and the only real seams (`Puller`, `SuggestStore`, `Clock`) sit where side effects are.
 
-## Conflicts and open points
+## Conflicts and decisions
 
 1. Decided (Q30, final): `allow_pull` is a per-machine setting, "Allow the pool to download models here"; on by default for new joins, off for machines whose config predates the change.
 2. Spec 13's fit rule changes (`x1.2` to `/0.8`); no founder conflict, but placement of borderline models changes.
 3. "No machine has the requested model" is read as: no machine that lists it can fit it. A model that nobody lists has no known size and gets no suggestion, as decided.
 4. Decided (Q32, final): hidden memory is treated like hidden disk; the suggestion is still made and says "needs about X GB".
-5. The glossary has no **Pod card**, and **Placement** says the pool picks a machine per request while the pod suggestion is a different act; no change, noted to avoid mixing them.
+5. The glossary defines **Pod card** and **Placement suggestion**. **Placement** is the pool's per-request choice of a machine; a placement suggestion is a different act (the owner's decision to load a model); the two are kept apart.
+6. One suggestion per model per round: the pod names the best candidate machine for each model in demand, never several machines for the same model. A "Not now" hides one (machine, model) pair, so the next best machine may be suggested for the same model.
 
 ## Ticket outline (ordered, each independently shippable)
 
@@ -169,3 +170,11 @@ Sharded or split inference (spec 09 is unchanged); an "auto" model; automatic lo
 7. E2E `tests/pod.rs` on fakes, plus the ignored Mac variant. (6; 1 d)
 8. Simulation harness and golden file: ChaCha8 seeds, virtual clock, 20 machines, 500 requests. (4, 5; 2 d)
 9. Docs, README line on the consent step, glossary entry for Pod card, release note. (7, 8; 0.5 d)
+
+## As built: differences from the design above
+
+- `PodService::view`, `load` and `hide` take the facts snapshot (`facts(&Pool)` builds it) instead of reading it themselves, so the service needs no reference back to the `Pool`. `Pool::pod_view`, `pod_load`, `pod_hide`, `pod_stop` and `pod_card_json` (member screens: no suggestions, nothing marked shown) wrap them.
+- `LoadError` is also what a `Puller` returns. A load that was accepted counts as pulling until the agent reports progress, the machine lists the model, or ten minutes pass.
+- `MachineFacts` has no `own`; `pulling` is `Option<Pulling>` (model, completed, total). `Suggestion` carries `longest_s`; `Reason` is `Waited | NoMachine`. `PodCard` sums memory only over machines that share both total and free memory and reports `hiding_memory`.
+- Timestamps in `pod_suggestions` are `REAL` seconds. `GET /barnraise/pull` answers state `idle` when no download ran or after a stop. A pull's disk check reads the local disk even when the machine hides that fact.
+- The app's `pod` JSON also has `memory_note` ("N machines hide memory"), `cannot_load` (machines whose member has not allowed downloads) and a `text` sentence per suggestion.

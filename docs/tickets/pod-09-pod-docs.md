@@ -1,6 +1,6 @@
 # pod-09 Docs, glossary, release note for the virtual pod
 
-Size S (0.5 d) | Depends on: pod-07, pod-08 | Status: todo
+Size S (0.5 d) | Depends on: pod-07, pod-08 | Status: done
 
 ## Why
 Members must know what the **owner** can ask their **machine** to do (download a **model**) and how to switch it off.
