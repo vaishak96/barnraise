@@ -18,6 +18,9 @@ _Avoid_: agent (the name of the software a member runs), node, worker.
 One computer that a **member** has joined to a **pool**. A member can have several machines. A machine serves **models** it has loaded.
 _Avoid_: node, host, device.
 
+**Guest key**
+A **key** not linked to any **member**. It can send requests but never earns **points**.
+
 **Own machine**
 A **machine** that belongs to the **owner**. Requests can be kept on own machines only.
 
@@ -51,7 +54,10 @@ The placement rule: among machines that can hold the model and finish in time, c
 ## Virtual pod
 
 **Virtual pod**
-The **pool** seen as one computer: one address, with the combined memory and models of all its **machines**. Shown to the owner as the Pod card.
+The **pool** seen as one computer: one address, with the combined memory and models of all its **machines**.
+
+**Pod card**
+The summary of the **virtual pod** at the top of the owner's Pool tab: combined memory, models, waits and any **placement suggestions**.
 _Avoid_: cluster, supercomputer.
 
 **Placement suggestion**
@@ -66,7 +72,7 @@ One fact about a **machine** (memory, chip, power source and so on) that its **m
 Credit earned when a **member's machines** serve tokens to other people, weighted by the size of the model. Points belong to the member's **key**. They buy **queue priority** and a higher **daily limit**. Points have no cash value, cannot be transferred, belong to one **pool**, and expire after 90 days unused. The **owner** can grant points or turn points off.
 
 **Queue priority**
-A place nearer the front of the **queue**, bought with **points**.
+A larger share of turns in the **queue**, bought with **points**. Nobody is skipped forever: every request still has the same maximum wait.
 
 **Daily limit**
 The most tokens a **key** may use in one day. Points can raise it. The **owner** has none.
