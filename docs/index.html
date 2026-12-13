@@ -92,6 +92,7 @@ footer a{color:#bdbdbd;text-decoration:none}footer a:hover{color:#fff}
     <a class="brand" href="./"><svg width="16" height="18" viewBox="0 0 16 18" aria-hidden="true"><path d="M8 0L0 6v12h6v-6h4v6h6V6z" fill="currentColor"/></svg>barnraise</a>
     <a href="#how">How it works</a>
     <a href="#controls">Owner controls</a>
+    <a href="#pod">Virtual pod</a>
     <a href="#trust">Trust</a>
     <a href="#quickstart">Quickstart</a>
     <a href="#faq">FAQ</a>
@@ -142,6 +143,17 @@ footer a{color:#bdbdbd;text-decoration:none}footer a:hover{color:#fff}
       <div class="card"><h3>Model allowlist</h3><p>Share only the models you choose with <code>--models</code>, or all of them with <code>--all-models</code>.</p></div>
       <div class="card"><h3>Keep local</h3><p>A key or request marked keep-local is routed only to machines you marked as yours. It never falls back to others; it fails instead.</p></div>
     </div>
+  </div></section>
+
+  <section class="band" id="pod"><div class="wrap">
+    <div class="kicker">Virtual pod</div>
+    <h2>The pool, <span>seen as one computer.</span></h2>
+    <p class="lead">The owner's Pool tab starts with the Pod card: the pool's address, how many machines it has, how much memory they share, which models are on how many machines, and how many requests are waiting.</p>
+    <div class="grid g2">
+      <div class="card"><h3>It suggests, the owner decides</h3><p>When requests wait more than 10 seconds, or no machine can serve a model that another machine already has, the card suggests where to load it. <b>Load it</b> downloads the model on that one machine and nothing more. <b>Not now</b> hides the suggestion for 7 days. The pool never loads a model by itself, and suggestions never appear on member screens.</p></div>
+      <div class="card"><h3>Members choose what the pool knows</h3><p>On <b>My machine</b> a member sees exactly which hardware facts are shared: processor cores, processor name, memory, free memory, graphics, mains or battery, free disk space. Each has its own switch. <b>Allow the pool to download models here</b> is on for machines that join now and off for older setups.</p></div>
+    </div>
+    <img class="shot" src="pod.png" alt="The Pool tab in the barnraise app: the Pod card with address, machines, models and waiting requests, and a suggestion to load qwen3.5:4b on one machine with Load it and Not now buttons." width="1020" height="740" loading="lazy">
   </div></section>
 
   <section class="band" id="fair"><div class="wrap">
