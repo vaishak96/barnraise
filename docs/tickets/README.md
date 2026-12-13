@@ -30,3 +30,18 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 Total: pod 13.5 d, points 13.5 d, 27 d.
 
 Founder decisions applied (final): Q29 no points when requester and serving machine belong to the same person, members earn from the owner's requests; Q30 `allow_pull` ("Allow the pool to download models here") on for new joins, off for older configs; Q31 owner key weight 4, free; Q32 hidden memory is treated like hidden disk.
+
+## Resolved before build (2026-12-13)
+
+These answer the inconsistencies flagged while writing the tickets. Where a ticket or spec says otherwise, this list wins.
+
+1. Time: pure modules take `now` in the code's existing unit, `f64` seconds since the Unix epoch (`now_ts`). No new `Ts` type. The queue keeps `Instant` internally; the simulation passes seconds.
+2. KV fallback: keep the code constant `KV_GIB_PER_TOKEN = 0.000_125` (GiB). Specs that say "0.125 MB" mean this value.
+3. Warm models: `fit::fits` takes one `free` value; callers pass total memory for an already-loaded model and free memory otherwise.
+4. Glossary terms Pod card, Placement suggestion and Guest key are already defined; specs 14 and 15 no longer list them as proposals (fixed in pod-09 and points-11).
+5. `Db::record_usage` returns the new usage id (points-05).
+6. Queue: only a `weight` parameter is added to the existing `push(key, job, now, cap)`.
+7. `members` table keeps its name for now (it holds machines); a rename is a later ticket.
+8. NoMachine trigger: pod-05 must check where `listed` is set relative to `fits` before relying on the 404 path, with a test.
+9. Share switches map to existing fields as pod-02 proposes (memory = ram_gb, free memory = free_gb, GPU = gpu/vram_gb/unified_memory, power = on_ac/battery_pct), plus chip and free disk as new facts. Pending founder confirmation at gate 2.
+10. Test harness: pod-02, pod-03 and pod-07 extend `tests/common/mod.rs` (model sizes, `/api/show`, `/api/pull` on the fake backend); tests stay serialised.
