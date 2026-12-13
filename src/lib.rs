@@ -21,6 +21,7 @@ pub mod link;
 pub mod metrics;
 pub mod pod;
 pub mod pod_service;
+pub mod points;
 pub mod pool;
 pub mod profile;
 pub mod queue;

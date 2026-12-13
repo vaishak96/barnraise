@@ -30,6 +30,18 @@ CREATE TABLE IF NOT EXISTS queue_log(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, key_id INTEGER, kind TEXT, outcome TEXT, wait_ms INTEGER);
 CREATE TABLE IF NOT EXISTS people(
   id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, owner INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS points_lot(
+  id INTEGER PRIMARY KEY, key_id INTEGER NOT NULL, day INTEGER NOT NULL, source TEXT NOT NULL,
+  amount INTEGER NOT NULL, remaining INTEGER NOT NULL CHECK(remaining >= 0), expires INTEGER NOT NULL,
+  UNIQUE(key_id, day, source));
+CREATE TABLE IF NOT EXISTS points_cap(
+  key_id INTEGER NOT NULL, from_key INTEGER NOT NULL, day INTEGER NOT NULL, earned INTEGER NOT NULL,
+  PRIMARY KEY(key_id, from_key, day));
+CREATE TABLE IF NOT EXISTS points_event(
+  id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, key_id INTEGER NOT NULL, kind TEXT NOT NULL,
+  delta INTEGER NOT NULL, usage_id INTEGER, note TEXT);
+CREATE TABLE IF NOT EXISTS points_boost(
+  key_id INTEGER NOT NULL, day INTEGER NOT NULL, tokens INTEGER NOT NULL, PRIMARY KEY(key_id, day));
 CREATE TABLE IF NOT EXISTS pod_suggestions(
   machine TEXT NOT NULL, model TEXT NOT NULL, first_shown REAL NOT NULL, last_shown REAL NOT NULL,
   hidden_until REAL NOT NULL DEFAULT 0, loaded_at REAL, PRIMARY KEY(machine, model));
@@ -165,6 +177,247 @@ fn ensure_people(conn: &Connection) -> R<()> {
     Ok(())
 }
 
+/// Points live in the pool database: one transaction per command.
+impl crate::points::PointsStore for Db {
+    fn book(&self, key: KeyId, now: crate::points::Ts) -> Option<crate::points::Book> {
+        use crate::points::{Book, KeyKind, Lot, Source, day_of};
+        let c = self.c();
+        let (owner, person, daily): (i64, Option<i64>, i64) = c
+            .query_row(
+                "SELECT owner, person_id, daily_tokens FROM keys WHERE id=?",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()??;
+        let kind = match (owner != 0, person) {
+            (true, _) => KeyKind::Owner,
+            (_, Some(_)) => KeyKind::Member,
+            _ => KeyKind::Guest,
+        };
+        let day = day_of(now);
+        let lots = c
+            .prepare(
+                "SELECT day,source,amount,remaining,expires FROM points_lot \
+                 WHERE key_id=? AND remaining>0 AND expires>? ORDER BY expires,day",
+            )
+            .and_then(|mut st| {
+                st.query_map(params![key, now], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                    ))
+                })
+                .map(|rows| {
+                    rows.flatten()
+                        .collect::<Vec<(i64, String, i64, i64, i64)>>()
+                })
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(day, source, amount, remaining, expires)| {
+                Some(Lot {
+                    day,
+                    source: Source::parse(&source)?,
+                    amount: amount as u64,
+                    remaining: remaining as u64,
+                    expires: expires as f64,
+                })
+            })
+            .collect();
+        let earned_today = c
+            .prepare("SELECT from_key, earned FROM points_cap WHERE key_id=? AND day=?")
+            .and_then(|mut st| {
+                st.query_map(params![key, day], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64))
+                })
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        let boost_today = c
+            .query_row(
+                "SELECT tokens FROM points_boost WHERE key_id=? AND day=?",
+                params![key, day],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(0) as u64;
+        Some(Book {
+            kind,
+            daily_tokens: daily.max(0) as u64,
+            lots,
+            earned_today,
+            boost_today,
+        })
+    }
+
+    fn commit(
+        &self,
+        key: KeyId,
+        events: &[crate::points::Event],
+    ) -> Result<(), crate::points::StoreError> {
+        use crate::points::{DebitKind, Event, Source, StoreError, expiry_of};
+        let err = |e: rusqlite::Error| StoreError(e.to_string());
+        let standby = self.standby_ids.load(std::sync::atomic::Ordering::SeqCst);
+        let mut c = self.c();
+        let tx = c
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
+        // an answer already paid is not paid again
+        for e in events {
+            if let Event::Credit {
+                usage_id: Some(u), ..
+            } = e
+            {
+                let paid: Option<Option<i64>> = tx
+                    .query_row("SELECT points FROM usage WHERE id=?", [u], |r| r.get(0))
+                    .optional()
+                    .map_err(err)?;
+                if paid.flatten().is_some() {
+                    return Ok(());
+                }
+            }
+        }
+        let now = now_ts() as i64;
+        let next_id = |table: &str| -> Option<i64> {
+            standby.then(|| {
+                tx.query_row(
+                    &format!("SELECT MAX(COALESCE(MAX(id),0), ?) + 1 FROM {table}"),
+                    [STANDBY_ID_BASE],
+                    |r| r.get(0),
+                )
+                .unwrap_or(STANDBY_ID_BASE + 1)
+            })
+        };
+        let log = |kind: &str, delta: i64, usage: Option<i64>, note: Option<&str>| {
+            tx.execute(
+                "INSERT INTO points_event(id,ts,key_id,kind,delta,usage_id,note) VALUES(?,?,?,?,?,?,?)",
+                params![next_id("points_event"), now, key, kind, delta, usage, note],
+            )
+            .map(|_| ())
+        };
+        for e in events {
+            match e {
+                Event::Credit {
+                    day,
+                    source,
+                    amount,
+                    usage_id,
+                    from_key,
+                    note,
+                } => {
+                    let amount = *amount as i64;
+                    tx.execute(
+                        "INSERT INTO points_lot(id,key_id,day,source,amount,remaining,expires) VALUES(?,?,?,?,?,?,?) \
+                         ON CONFLICT(key_id,day,source) DO UPDATE SET amount=amount+excluded.amount, remaining=remaining+excluded.remaining",
+                        params![next_id("points_lot"), key, day, source.as_str(), amount, amount, expiry_of(*day) as i64],
+                    )
+                    .map_err(err)?;
+                    if let Some(from) = from_key {
+                        tx.execute(
+                            "INSERT INTO points_cap(key_id,from_key,day,earned) VALUES(?,?,?,?) \
+                             ON CONFLICT(key_id,from_key,day) DO UPDATE SET earned=earned+excluded.earned",
+                            params![key, from, day, amount],
+                        )
+                        .map_err(err)?;
+                    }
+                    if let Some(u) = usage_id {
+                        tx.execute("UPDATE usage SET points=? WHERE id=?", params![amount, u])
+                            .map_err(err)?;
+                    }
+                    match source {
+                        Source::Earn => Ok(()),
+                        Source::Grant => log("grant", amount, None, note.as_deref()),
+                        Source::Refund => log("refund", amount, None, None),
+                    }
+                    .map_err(err)?;
+                }
+                Event::Debit {
+                    day,
+                    source,
+                    amount,
+                    kind,
+                } => {
+                    let amount = *amount as i64;
+                    let n = tx
+                        .execute(
+                            "UPDATE points_lot SET remaining=remaining-? WHERE key_id=? AND day=? AND source=?",
+                            params![amount, key, day, source.as_str()],
+                        )
+                        .map_err(err)?;
+                    if n == 0 {
+                        return Err(StoreError("no such lot".into()));
+                    }
+                    match kind {
+                        DebitKind::Burn => log("burn", -amount, None, None),
+                        DebitKind::Buy => log("buy", -amount, None, None),
+                        DebitKind::Claw => log("grant", -amount, None, Some("taken back")),
+                    }
+                    .map_err(err)?;
+                }
+                Event::Boost { day, tokens } => {
+                    tx.execute(
+                        "INSERT INTO points_boost(key_id,day,tokens) VALUES(?,?,?) \
+                         ON CONFLICT(key_id,day) DO UPDATE SET tokens=tokens+excluded.tokens",
+                        params![key, day, *tokens as i64],
+                    )
+                    .map_err(err)?;
+                }
+            }
+        }
+        tx.commit().map_err(err)
+    }
+
+    fn enabled(&self) -> bool {
+        self.get_meta("points_enabled").as_deref() != Some("0")
+    }
+
+    fn set_enabled(&self, on: bool) -> Result<(), crate::points::StoreError> {
+        self.set_meta("points_enabled", if on { "1" } else { "0" })
+            .map_err(|e| crate::points::StoreError(e.to_string()))
+    }
+
+    fn earned(&self, usage_id: i64) -> bool {
+        self.c()
+            .query_row("SELECT points FROM usage WHERE id=?", [usage_id], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+            .is_some()
+    }
+}
+
+impl Db {
+    /// Once a day: write down and delete lots that have expired and delete empty ones, and drop
+    /// earned-today and boost rows of earlier days. Balances are right without it (expired
+    /// lots never count); this only tidies.
+    pub fn sweep(&self, now: f64) {
+        let mut c = self.c();
+        let Ok(tx) = c.transaction() else { return };
+        let day = crate::points::day_of(now);
+        let _ = tx.execute(
+            "INSERT INTO points_event(ts,key_id,kind,delta) \
+             SELECT ?1, key_id, 'expire', -remaining FROM points_lot WHERE expires<=?2 AND remaining>0",
+            params![now as i64, now],
+        );
+        let _ = tx.execute(
+            "DELETE FROM points_lot WHERE expires<=? OR remaining=0",
+            [now],
+        );
+        let _ = tx.execute("DELETE FROM points_cap WHERE day<?", [day]);
+        let _ = tx.execute("DELETE FROM points_boost WHERE day<?", [day]);
+        let _ = tx.commit();
+    }
+}
+
 /// Start of the current UTC day (unix seconds).
 pub fn day_start(now: f64) -> f64 {
     (now / 86400.0).floor() * 86400.0
@@ -296,6 +549,49 @@ pub struct UsageRow {
     pub ms: i64,
     pub status: i64,
     pub estimated: bool,
+    #[serde(default)]
+    pub points: Option<i64>,
+}
+
+/// One lot of points as replicated.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LotRow {
+    pub id: i64,
+    pub key_id: i64,
+    pub day: i64,
+    pub source: String,
+    pub amount: i64,
+    pub remaining: i64,
+    pub expires: i64,
+}
+
+/// Points earned today from one requesting key, as replicated.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapRow {
+    pub key_id: i64,
+    pub from_key: i64,
+    pub day: i64,
+    pub earned: i64,
+}
+
+/// Limit bought for one day, as replicated.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoostRow {
+    pub key_id: i64,
+    pub day: i64,
+    pub tokens: i64,
+}
+
+/// One entry of the points audit log, as replicated.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PointsEventRow {
+    pub id: i64,
+    pub ts: i64,
+    pub key_id: i64,
+    pub kind: String,
+    pub delta: i64,
+    pub usage_id: Option<i64>,
+    pub note: Option<String>,
 }
 
 /// What a standby needs from the primary: members and their pins, hashed keys with quotas,
@@ -308,6 +604,14 @@ pub struct Replica {
     pub usage: Vec<UsageRow>,
     #[serde(default)]
     pub people: Vec<Person>,
+    #[serde(default)]
+    pub points_lot: Vec<LotRow>,
+    #[serde(default)]
+    pub points_cap: Vec<CapRow>,
+    #[serde(default)]
+    pub points_boost: Vec<BoostRow>,
+    #[serde(default)]
+    pub points_event: Vec<PointsEventRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,6 +647,7 @@ impl Db {
         add_column(&conn, "keys", "person_id", "INTEGER")?;
         add_column(&conn, "keys", "owner", "INTEGER NOT NULL DEFAULT 0")?;
         add_column(&conn, "invites", "person", "TEXT")?;
+        add_column(&conn, "usage", "points", "INTEGER")?;
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS keys_person ON keys(person_id) WHERE person_id IS NOT NULL",
             [],
@@ -881,7 +1186,7 @@ impl Db {
             .unwrap_or_default();
         let usage = c
             .prepare(
-                "SELECT id,ts,key_id,member,model,COALESCE(prompt_tokens,0),COALESCE(completion_tokens,0),COALESCE(ms,0),COALESCE(status,0),estimated \
+                "SELECT id,ts,key_id,member,model,COALESCE(prompt_tokens,0),COALESCE(completion_tokens,0),COALESCE(ms,0),COALESCE(status,0),estimated,points \
                  FROM usage WHERE id>? AND id<? ORDER BY id LIMIT ?",
             )
             .and_then(|mut st| {
@@ -897,6 +1202,7 @@ impl Db {
                         ms: r.get(7)?,
                         status: r.get(8)?,
                         estimated: r.get::<_, i64>(9)? != 0,
+                        points: r.get(10)?,
                     })
                 })
                 .map(|rows| rows.flatten().collect())
@@ -915,6 +1221,75 @@ impl Db {
                 .map(|rows| rows.flatten().collect())
             })
             .unwrap_or_default();
+        let rows = |sql: &str| -> Vec<Vec<rusqlite::types::Value>> {
+            c.prepare(sql)
+                .and_then(|mut st| {
+                    let n = st.column_count();
+                    st.query_map([], |r| (0..n).map(|i| r.get(i)).collect())
+                        .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default()
+        };
+        let int = |v: &rusqlite::types::Value| match v {
+            rusqlite::types::Value::Integer(i) => *i,
+            _ => 0,
+        };
+        let text = |v: &rusqlite::types::Value| match v {
+            rusqlite::types::Value::Text(t) => t.clone(),
+            _ => String::new(),
+        };
+        let opt_int = |v: &rusqlite::types::Value| match v {
+            rusqlite::types::Value::Integer(i) => Some(*i),
+            _ => None,
+        };
+        let points_lot = rows(&format!(
+            "SELECT id,key_id,day,source,amount,remaining,expires FROM points_lot WHERE id<{STANDBY_ID_BASE}"
+        ))
+        .iter()
+        .map(|r| LotRow {
+            id: int(&r[0]),
+            key_id: int(&r[1]),
+            day: int(&r[2]),
+            source: text(&r[3]),
+            amount: int(&r[4]),
+            remaining: int(&r[5]),
+            expires: int(&r[6]),
+        })
+        .collect();
+        let points_cap = rows("SELECT key_id,from_key,day,earned FROM points_cap")
+            .iter()
+            .map(|r| CapRow {
+                key_id: int(&r[0]),
+                from_key: int(&r[1]),
+                day: int(&r[2]),
+                earned: int(&r[3]),
+            })
+            .collect();
+        let points_boost = rows("SELECT key_id,day,tokens FROM points_boost")
+            .iter()
+            .map(|r| BoostRow {
+                key_id: int(&r[0]),
+                day: int(&r[1]),
+                tokens: int(&r[2]),
+            })
+            .collect();
+        let points_event = rows(&format!(
+            "SELECT id,ts,key_id,kind,delta,usage_id,note FROM points_event WHERE id<{STANDBY_ID_BASE} ORDER BY id DESC LIMIT {limit}"
+        ))
+        .iter()
+        .map(|r| PointsEventRow {
+            id: int(&r[0]),
+            ts: int(&r[1]),
+            key_id: int(&r[2]),
+            kind: text(&r[3]),
+            delta: int(&r[4]),
+            usage_id: opt_int(&r[5]),
+            note: match &r[6] {
+                rusqlite::types::Value::Text(t) => Some(t.clone()),
+                _ => None,
+            },
+        })
+        .collect();
         drop(c);
         Replica {
             name: self.get_meta("name").unwrap_or_default(),
@@ -922,6 +1297,10 @@ impl Db {
             keys,
             usage,
             people,
+            points_lot,
+            points_cap,
+            points_boost,
+            points_event,
         }
     }
 
@@ -985,11 +1364,50 @@ impl Db {
         }
         for u in &r.usage {
             tx.execute(
-                "INSERT OR IGNORE INTO usage(id,ts,key_id,member,model,prompt_tokens,completion_tokens,ms,status,estimated) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                params![u.id, u.ts, u.key_id, u.member, u.model, u.prompt_tokens, u.completion_tokens, u.ms, u.status, u.estimated as i64],
+                "INSERT OR IGNORE INTO usage(id,ts,key_id,member,model,prompt_tokens,completion_tokens,ms,status,estimated,points) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                params![u.id, u.ts, u.key_id, u.member, u.model, u.prompt_tokens, u.completion_tokens, u.ms, u.status, u.estimated as i64, u.points],
             )?;
         }
         ensure_people(&tx)?;
+        // lots, caps and boosts are state, not history: they replace the standby's copy. Lots the
+        // standby wrote itself (ids above the base) stay until the primary's copy overwrites them.
+        if !r.points_lot.is_empty() || !r.points_cap.is_empty() || !r.points_boost.is_empty() {
+            let lots: Vec<i64> = r.points_lot.iter().map(|l| l.id).collect();
+            let have: Vec<i64> = tx
+                .prepare("SELECT id FROM points_lot WHERE id<?")?
+                .query_map([STANDBY_ID_BASE], |x| x.get(0))?
+                .flatten()
+                .collect();
+            for id in have.iter().filter(|i| !lots.contains(i)) {
+                tx.execute("DELETE FROM points_lot WHERE id=?", [id])?;
+            }
+            tx.execute("DELETE FROM points_cap", [])?;
+            tx.execute("DELETE FROM points_boost", [])?;
+        }
+        for l in &r.points_lot {
+            tx.execute(
+                "INSERT OR REPLACE INTO points_lot(id,key_id,day,source,amount,remaining,expires) VALUES(?,?,?,?,?,?,?)",
+                params![l.id, l.key_id, l.day, l.source, l.amount, l.remaining, l.expires],
+            )?;
+        }
+        for c in &r.points_cap {
+            tx.execute(
+                "INSERT OR REPLACE INTO points_cap(key_id,from_key,day,earned) VALUES(?,?,?,?)",
+                params![c.key_id, c.from_key, c.day, c.earned],
+            )?;
+        }
+        for b in &r.points_boost {
+            tx.execute(
+                "INSERT OR REPLACE INTO points_boost(key_id,day,tokens) VALUES(?,?,?)",
+                params![b.key_id, b.day, b.tokens],
+            )?;
+        }
+        for e in &r.points_event {
+            tx.execute(
+                "INSERT OR IGNORE INTO points_event(id,ts,key_id,kind,delta,usage_id,note) VALUES(?,?,?,?,?,?,?)",
+                params![e.id, e.ts, e.key_id, e.kind, e.delta, e.usage_id, e.note],
+            )?;
+        }
         tx.commit()?;
         drop(c);
         if !r.name.is_empty() {
@@ -1564,6 +1982,206 @@ CREATE TABLE usage(
         assert!(
             db.people().iter().all(|p| p.name != "cleo-mac"),
             "no stray person is left behind"
+        );
+    }
+
+    // ---- points ------------------------------------------------------------
+    use crate::points::{
+        Cmd, DebitKind, Event, KeyKind, MemStore, Outcome, Points, PointsStore, Served as Paid,
+        Source, Who, expiry_of, random_history,
+    };
+
+    const AT: f64 = 100.0 * 86400.0 + 3600.0;
+
+    /// Keys 1 and 2 are linked to members ann and bob, 3 is a guest key, 4 is the owner's.
+    fn points_pool(d: &Path) -> Points<Db> {
+        let db = Db::open(&d.join("points.db")).unwrap();
+        for who in ["ann", "bob"] {
+            machine(&db, who);
+            let daily = if who == "ann" { 1000 } else { 0 };
+            db.create_key(
+                who,
+                NewKey {
+                    daily_tokens: daily,
+                    ..NewKey::default()
+                },
+            )
+            .unwrap();
+            db.link_key(key_id(&db, who), person(&db, who)).unwrap();
+        }
+        db.create_key("guest", NewKey::default()).unwrap();
+        db.reset_key("app", NewKey::default()).unwrap();
+        Points::new(db)
+    }
+
+    fn answer(usage_id: i64, key: KeyId) -> Paid {
+        Paid {
+            usage_id,
+            requester: Who {
+                key: Some(3),
+                person: None,
+                owner: false,
+            },
+            server: Who {
+                key: Some(key),
+                person: Some(key + 10),
+                owner: false,
+            },
+            model_bytes: Some(4 << 30),
+            completion_tokens: 1500,
+            estimated: false,
+            status: 200,
+        }
+    }
+
+    #[test]
+    fn the_database_and_the_memory_store_agree_on_a_random_history() {
+        for seed in 1..=8 {
+            let d = tempfile::tempdir().unwrap();
+            let on_db = points_pool(d.path());
+            let mem = MemStore::default();
+            mem.add_key(1, KeyKind::Member, 1000);
+            mem.add_key(2, KeyKind::Member, 0);
+            mem.add_key(3, KeyKind::Guest, 0);
+            mem.add_key(4, KeyKind::Owner, 0);
+            let on_mem = Points::new(mem);
+            let trace = random_history(&on_db, seed);
+            assert_eq!(trace, random_history(&on_mem, seed), "seed {seed}");
+            for what in ["Earned(", "Priority", "Bought", "Refunded"] {
+                assert!(
+                    trace.iter().any(|t| t.contains(what)),
+                    "seed {seed}: the history never reaches {what}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_is_paid_once_and_its_usage_row_says_how_much() {
+        let d = tempfile::tempdir().unwrap();
+        let p = points_pool(d.path());
+        let db = p.store();
+        db.record_usage(&Usage {
+            key_id: 3,
+            member: "ann",
+            model: "m",
+            prompt: 5,
+            completion: 1500,
+            ms: 9,
+            status: 200,
+            estimated: false,
+        });
+        let usage_id: i64 = db
+            .c()
+            .query_row("SELECT MAX(id) FROM usage", [], |r| r.get(0))
+            .unwrap();
+        let earn = || p.apply(Cmd::Earn(answer(usage_id, 1)), AT).unwrap();
+        assert_eq!(earn(), Outcome::Earned(6));
+        assert_eq!(earn(), Outcome::Earned(0));
+        assert_eq!(p.view(1, AT).balance, 6);
+        let points: Option<i64> = db
+            .c()
+            .query_row("SELECT points FROM usage WHERE id=?", [usage_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(points, Some(6));
+    }
+
+    #[test]
+    fn a_commit_that_fails_halfway_changes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let p = points_pool(d.path());
+        let credit = Event::Credit {
+            day: 100,
+            source: Source::Grant,
+            amount: 5,
+            usage_id: None,
+            from_key: None,
+            note: None,
+        };
+        let too_much = Event::Debit {
+            day: 100,
+            source: Source::Grant,
+            amount: 10,
+            kind: DebitKind::Burn,
+        };
+        assert!(p.store().commit(1, &[credit.clone(), too_much]).is_err());
+        assert_eq!(
+            p.view(1, AT).balance,
+            0,
+            "the credit was rolled back with the debit"
+        );
+        p.store().commit(1, &[credit]).unwrap();
+        assert_eq!(p.view(1, AT).balance, 5);
+    }
+
+    #[test]
+    fn the_sweep_removes_only_expired_lots_and_leaves_balances_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let p = points_pool(d.path());
+        let at = |day: i64| day as f64 * 86400.0 + 5.0;
+        for day in [10, 50] {
+            p.apply(
+                Cmd::Grant {
+                    key: 1,
+                    points: 7,
+                    note: String::new(),
+                },
+                at(day),
+            )
+            .unwrap();
+        }
+        let now = expiry_of(10) + 1.0; // the first lot is gone, the second is not
+        assert_eq!(p.view(1, now).balance, 7);
+        p.store().sweep(now);
+        let lots: Vec<i64> = {
+            let c = p.store().c();
+            let mut st = c
+                .prepare("SELECT day FROM points_lot ORDER BY day")
+                .unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().flatten().collect()
+        };
+        assert_eq!(lots, [50]);
+        assert_eq!(p.view(1, now).balance, 7);
+        let expired: i64 = p
+            .store()
+            .c()
+            .query_row(
+                "SELECT SUM(delta) FROM points_event WHERE kind='expire'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(expired, -7, "the expiry is written down");
+    }
+
+    #[test]
+    fn points_ride_the_replica_to_a_standby() {
+        let d = tempfile::tempdir().unwrap();
+        let p = points_pool(d.path());
+        p.apply(
+            Cmd::Grant {
+                key: 1,
+                points: 9,
+                note: "hello".into(),
+            },
+            AT,
+        )
+        .unwrap();
+        p.apply(Cmd::Priority { key: 1 }, AT).unwrap();
+        let rep = p.store().export_replica(0, 100);
+        let json = serde_json::to_string(&rep).unwrap();
+        let rep: Replica = serde_json::from_str(&json).unwrap();
+
+        let d2 = tempfile::tempdir().unwrap();
+        let standby = Db::open(&d2.path().join("standby.db")).unwrap();
+        standby.import_replica(&rep).unwrap();
+        let on_standby = Points::new(standby);
+        assert_eq!(on_standby.view(1, AT).balance, 7);
+        assert_eq!(
+            on_standby.view(1, AT).oldest_expiry,
+            p.view(1, AT).oldest_expiry
         );
     }
 }

@@ -18,7 +18,7 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [points-01](points-01-people-migration.md) | People table and migration | none (after pod-09) | S | done |
 | [points-02](points-02-key-member-linking.md) | Link keys to members | points-01 | M | done |
 | [points-03](points-03-weighted-queue.md) | Weighted queue | none (after pod-09) | S | done |
-| [points-04](points-04-points-core.md) | Points core: decide, stores, lots, cap, expiry | points-01 | M | todo |
+| [points-04](points-04-points-core.md) | Points core: decide, stores, lots, cap, expiry | points-01 | M | done |
 | [points-05](points-05-earning-in-answer-path.md) | Earning in the answer path | points-02, points-04 | S | todo |
 | [points-06](points-06-points-views.md) | Member and owner views, grant, off switch | points-05 | M | todo |
 | [points-07](points-07-priority.md) | Priority: header, burn, refund, weights | points-03, points-05 | M | todo |
