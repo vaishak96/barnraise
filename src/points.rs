@@ -252,6 +252,50 @@ pub trait PointsStore {
     fn earned(&self, usage_id: i64) -> bool;
 }
 
+/// A shared store is a store: the pool and its tests hold one behind an `Arc`.
+impl<T: PointsStore + ?Sized> PointsStore for std::sync::Arc<T> {
+    fn book(&self, key: KeyId, now: Ts) -> Option<Book> {
+        (**self).book(key, now)
+    }
+    fn commit(&self, key: KeyId, events: &[Event]) -> Result<(), StoreError> {
+        (**self).commit(key, events)
+    }
+    fn enabled(&self) -> bool {
+        (**self).enabled()
+    }
+    fn set_enabled(&self, on: bool) -> Result<(), StoreError> {
+        (**self).set_enabled(on)
+    }
+    fn earned(&self, usage_id: i64) -> bool {
+        (**self).earned(usage_id)
+    }
+}
+
+impl Skip {
+    /// The label of `barnraise_points_skipped_total`.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Skip::Off => "off",
+            Skip::SelfServed => "self_served",
+            Skip::OwnerMachine => "owner_machine",
+            Skip::GuestServer => "guest_server",
+            Skip::Estimated => "estimated",
+            Skip::NotServed => "not_served",
+            Skip::CapReached => "cap_reached",
+        }
+    }
+
+    pub const ALL: [Skip; 7] = [
+        Skip::Off,
+        Skip::SelfServed,
+        Skip::OwnerMachine,
+        Skip::GuestServer,
+        Skip::Estimated,
+        Skip::NotServed,
+        Skip::CapReached,
+    ];
+}
+
 /// What a member sees about their points.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyPoints {

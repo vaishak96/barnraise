@@ -374,7 +374,8 @@ impl crate::points::PointsStore for Db {
     }
 
     fn enabled(&self) -> bool {
-        self.get_meta("points_enabled").as_deref() != Some("0")
+        // off until the owner turns points on (the switch comes with the views)
+        self.get_meta("points_enabled").as_deref() == Some("1")
     }
 
     fn set_enabled(&self, on: bool) -> Result<(), crate::points::StoreError> {
@@ -1118,7 +1119,44 @@ impl Db {
             .unwrap_or((0, 0))
     }
 
-    pub fn record_usage(&self, u: &Usage) {
+    /// Who a key belongs to: `(person, owner's key)`; `None` when there is no such key.
+    pub fn key_party(&self, key: KeyId) -> Option<(Option<PersonId>, bool)> {
+        self.c()
+            .query_row("SELECT person_id, owner FROM keys WHERE id=?", [key], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)? != 0))
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Who runs a machine: `(own machine, person, that person's live key)`; `None` when no
+    /// machine has that name.
+    pub fn machine_party(&self, machine: &str) -> Option<(bool, Option<PersonId>, Option<KeyId>)> {
+        let c = self.c();
+        let (own, person): (i64, Option<PersonId>) = c
+            .query_row(
+                "SELECT own, person_id FROM members WHERE name=?",
+                [machine],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()??;
+        let key = person.and_then(|p| {
+            c.query_row(
+                "SELECT id FROM keys WHERE person_id=? AND revoked=0",
+                [p],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+        Some((own != 0, person, key))
+    }
+
+    /// Write one ledger row and return its id (0 if it could not be written).
+    pub fn record_usage(&self, u: &Usage) -> i64 {
         let c = self.c();
         let id: Option<i64> = self
             .standby_ids
@@ -1131,11 +1169,14 @@ impl Db {
                 )
                 .unwrap_or(STANDBY_ID_BASE + 1)
             });
-        let _ = c.execute(
+        match c.execute(
             "INSERT INTO usage(id,ts,key_id,member,model,prompt_tokens,completion_tokens,ms,status,estimated) \
              VALUES(?,?,?,?,?,?,?,?,?,?)",
             params![id, now_ts(), u.key_id, u.member, u.model, u.prompt, u.completion, u.ms, u.status, u.estimated as i64],
-        );
+        ) {
+            Ok(_) => c.last_insert_rowid(),
+            Err(_) => 0,
+        }
     }
 
     // ---- standby replication ------------------------------------------------
@@ -1996,6 +2037,7 @@ CREATE TABLE usage(
     /// Keys 1 and 2 are linked to members ann and bob, 3 is a guest key, 4 is the owner's.
     fn points_pool(d: &Path) -> Points<Db> {
         let db = Db::open(&d.join("points.db")).unwrap();
+        db.set_enabled(true).unwrap();
         for who in ["ann", "bob"] {
             machine(&db, who);
             let daily = if who == "ann" { 1000 } else { 0 };

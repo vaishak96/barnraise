@@ -261,6 +261,33 @@ pub fn render(p: &Pool) -> String {
             "barnraise_pod_suggestions_total{{outcome=\"{outcome}\"}} {n}"
         );
     }
+    let (earned, skipped, store_errors) = p.points_counts();
+    family(
+        &mut o,
+        "barnraise_points_earned_total",
+        "counter",
+        "Points credited to members since the pool started.",
+    );
+    let _ = writeln!(o, "barnraise_points_earned_total {earned}");
+    family(
+        &mut o,
+        "barnraise_points_skipped_total",
+        "counter",
+        "Answers that earned nothing, by reason, since the pool started.",
+    );
+    for (reason, n) in skipped {
+        let _ = writeln!(
+            o,
+            "barnraise_points_skipped_total{{reason=\"{reason}\"}} {n}"
+        );
+    }
+    family(
+        &mut o,
+        "barnraise_points_store_errors_total",
+        "counter",
+        "Credits lost because the database failed, since the pool started.",
+    );
+    let _ = writeln!(o, "barnraise_points_store_errors_total {store_errors}");
     family(
         &mut o,
         "barnraise_key_requests_total",

@@ -353,3 +353,76 @@ async fn stream_can_be_read_incrementally() {
     while s.next().await.is_some() {}
     c.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_earns_points_when_their_machine_answers_a_guest_key_or_the_owner() {
+    let (mut c, k) = Cluster::with_points().await;
+    assert_eq!(c.ask("m1", &k.guest).await, 200); // ann's machine, a guest key
+    assert!(c.points_of(&k.ann) > 0, "ann earned from a guest key");
+    assert_eq!(c.points_of(&k.bob), 0);
+    assert_eq!(c.ask("m2", &k.owner).await, 200); // bob's machine, the owner's key
+    assert!(
+        c.points_of(&k.bob) > 0,
+        "members earn from the owner's requests (Q29)"
+    );
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_earned_serving_yourself_or_on_the_owners_machine() {
+    let (mut c, k) = Cluster::with_points().await;
+    assert_eq!(c.ask("m1", &k.ann).await, 200, "ann asks ann's own machine");
+    assert_eq!(
+        c.ask("m3", &k.owner).await,
+        200,
+        "the owner asks the owner's machine"
+    );
+    assert_eq!(
+        c.ask("m3", &k.guest).await,
+        200,
+        "a guest asks the owner's machine"
+    );
+    for key in [&k.ann, &k.bob, &k.guest, &k.owner] {
+        assert_eq!(c.points_of(key), 0);
+    }
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_answer_earns_nothing() {
+    let mut c = Cluster::new().await;
+    barnraise::points::PointsStore::set_enabled(&*c.db, true).unwrap();
+    c.add_with(
+        "ann",
+        with_backend(|b| {
+            b.mode = "500";
+            b.has = vec!["m1"];
+        }),
+    )
+    .await;
+    c.refresh().await;
+    let key = c.key.clone();
+    let ann =
+        c.db.create_key("ann-key", barnraise::db::NewKey::default())
+            .unwrap();
+    let person =
+        c.db.people()
+            .into_iter()
+            .find(|p| p.name == "ann")
+            .unwrap()
+            .id;
+    c.db.link_key(c.db.key_by_secret(&ann).unwrap().id, person)
+        .unwrap();
+    assert_ne!(c.ask("m1", &key).await, 200);
+    assert_eq!(c.points_of(&ann), 0);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_points_off_nothing_is_credited() {
+    let (mut c, k) = Cluster::with_points().await;
+    barnraise::points::PointsStore::set_enabled(&*c.db, false).unwrap();
+    assert_eq!(c.ask("m1", &k.guest).await, 200);
+    assert_eq!(c.points_of(&k.ann), 0);
+    c.close().await;
+}

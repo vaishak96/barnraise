@@ -7,6 +7,7 @@ use crate::db::{Db, Key, Member, Usage};
 use crate::discover;
 use crate::guard::{Guard, Limits, Verdict};
 use crate::link::{self, ReqBody, Send2};
+use crate::points::{Cmd, Outcome, Points, PointsStore, Refusal, Served, Skip, Who};
 use crate::queue::{Job, Queue};
 use crate::serve::{self, Gate};
 use crate::shard::ShardState;
@@ -165,6 +166,19 @@ pub struct Pool {
     stop: Notify,
     pub announcement: Mutex<Option<discover::Announcement>>,
     pub(crate) pod: crate::pod_service::PodService,
+    points: Points<PointsDb>,
+    points_stats: PointsStats,
+}
+
+/// Points sit behind one shared store so a test can swap in a failing one.
+pub type PointsDb = Arc<dyn PointsStore + Send + Sync>;
+
+/// What `/metrics` reports about points since the pool started.
+#[derive(Default)]
+struct PointsStats {
+    earned: AtomicU64,
+    skipped: [AtomicU64; Skip::ALL.len()],
+    store_errors: AtomicU64,
 }
 
 // ---- pure routing + quota logic (unit-tested) ---------------------------------
@@ -579,6 +593,19 @@ impl Pool {
         poll_every: f64,
         limits: Limits,
     ) -> Arc<Pool> {
+        let store: PointsDb = db.clone();
+        Pool::with_points(db, identity, read_timeout, poll_every, limits, store)
+    }
+
+    /// A pool whose points live in `store` (the database itself, except in tests).
+    pub fn with_points(
+        db: Arc<Db>,
+        identity: Identity,
+        read_timeout: f64,
+        poll_every: f64,
+        limits: Limits,
+        store: PointsDb,
+    ) -> Arc<Pool> {
         let pod = crate::pod_service::PodService::new(
             db.clone(),
             Arc::new(crate::pod_service::SystemClock),
@@ -606,7 +633,73 @@ impl Pool {
             stop: Notify::new(),
             announcement: Mutex::new(None),
             pod,
+            points: Points::new(store),
+            points_stats: PointsStats::default(),
         })
+    }
+
+    /// The points of this pool.
+    pub fn points(&self) -> &Points<PointsDb> {
+        &self.points
+    }
+
+    /// (points earned, skipped per reason, store errors) since the pool started.
+    pub fn points_counts(&self) -> (u64, Vec<(&'static str, u64)>, u64) {
+        let s = &self.points_stats;
+        (
+            s.earned.load(Ordering::Relaxed),
+            Skip::ALL
+                .iter()
+                .zip(&s.skipped)
+                .map(|(k, n)| (k.reason(), n.load(Ordering::Relaxed)))
+                .collect(),
+            s.store_errors.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Credit the member whose machine finished an answer, if the rules say so. Whatever
+    /// happens here, the client already has its answer: a store error is only counted.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn earn(
+        &self,
+        key: &Key,
+        member: &str,
+        usage_id: i64,
+        model: &str,
+        completion: i64,
+        status: i64,
+        estimated: bool,
+    ) {
+        if usage_id <= 0 {
+            return;
+        }
+        let model_bytes = self.with_state(member, |s| s.info.model_bytes.get(model).copied());
+        let served = served_of(
+            &self.db,
+            key,
+            member,
+            usage_id,
+            model_bytes,
+            completion,
+            status,
+            estimated,
+        );
+        let s = &self.points_stats;
+        match self.points.apply(Cmd::Earn(served), now_ts()) {
+            Ok(Outcome::Earned(n)) => {
+                s.earned.fetch_add(n, Ordering::Relaxed);
+            }
+            Ok(Outcome::Skipped(why)) => {
+                if let Some(i) = Skip::ALL.iter().position(|k| *k == why) {
+                    s.skipped[i].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(Refusal::Store) => {
+                s.store_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!("points: could not record points for answer {usage_id}");
+            }
+            _ => {}
+        }
     }
 
     /// The virtual pod: waits, suggestions and what the owner settled.
@@ -1813,7 +1906,7 @@ fn ledger(
             ms: ctx.t0.elapsed().as_millis() as i64,
         });
     }
-    p.db.record_usage(&Usage {
+    let usage_id = p.db.record_usage(&Usage {
         key_id: ctx.key.id,
         member,
         model: &ctx.model,
@@ -1823,6 +1916,46 @@ fn ledger(
         status,
         estimated,
     });
+    p.earn(
+        &ctx.key, member, usage_id, &ctx.model, completion, status, estimated,
+    );
+}
+
+/// The finished answer as the points rules see it: who asked, whose machine answered.
+#[allow(clippy::too_many_arguments)]
+fn served_of(
+    db: &Db,
+    key: &Key,
+    member: &str,
+    usage_id: i64,
+    model_bytes: Option<u64>,
+    completion: i64,
+    status: i64,
+    estimated: bool,
+) -> Served {
+    let (person, owner) = db.key_party(key.id).unwrap_or((None, false));
+    let server = match db.machine_party(member) {
+        Some((own, person, key)) => Who {
+            key,
+            person,
+            owner: own,
+        },
+        // a sharded model is answered by several machines at once: nobody earns
+        None => Who::default(),
+    };
+    Served {
+        usage_id,
+        requester: Who {
+            key: Some(key.id),
+            person,
+            owner,
+        },
+        server,
+        model_bytes,
+        completion_tokens: completion.clamp(0, i64::from(u32::MAX)) as u32,
+        estimated,
+        status: status.clamp(0, i64::from(u16::MAX)) as u16,
+    }
 }
 
 /// Try one target. `Some` when the client got a response (success or relayed client error).
@@ -2779,5 +2912,140 @@ mod tests {
         }
         assert_eq!(estimate_tokens(0), 1);
         assert_eq!(estimate_tokens(40), 10);
+    }
+
+    // ---- points in the answer path ----------------------------------------
+    use crate::db::NewKey;
+    use crate::points::{Book, Event, KeyKind, StoreError, Ts};
+
+    /// A pool database with members ann (key "ann", a member's), studio (own machine) and
+    /// a machine without a key; keys: ann's, the owner's and a guest key.
+    fn people_db() -> (tempfile::TempDir, Arc<Db>, Key, Key, Key) {
+        let d = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(&d.path().join("p.db")).unwrap());
+        for (name, own) in [("ann-mac", false), ("studio", true), ("keyless", false)] {
+            db.upsert_member(&m(name, own)).unwrap();
+        }
+        let key = |db: &Db, secret: String| db.key_by_secret(&secret).unwrap();
+        let ann = key(&db, db.create_key("ann", NewKey::default()).unwrap());
+        let person = db.person_of_member("ann-mac").unwrap();
+        db.link_key(ann.id, person).unwrap();
+        let owner = key(&db, db.reset_key("app", NewKey::default()).unwrap());
+        let guest = key(&db, db.create_key("guest", NewKey::default()).unwrap());
+        (d, db, ann, owner, guest)
+    }
+
+    fn who_of(db: &Db, key: &Key, member: &str) -> Served {
+        served_of(db, key, member, 1, Some(1 << 30), 10, 200, false)
+    }
+
+    #[test]
+    fn served_of_names_who_asked_and_whose_machine_answered() {
+        let (_d, db, ann, owner, guest) = people_db();
+        let ann_person = db.person_of_member("ann-mac");
+
+        // a guest key asks a member's machine: the member's key can earn
+        let s = who_of(&db, &guest, "ann-mac");
+        assert_eq!(
+            (s.server.key, s.server.person, s.server.owner),
+            (Some(ann.id), ann_person, false)
+        );
+        assert_eq!(
+            (s.requester.key, s.requester.person, s.requester.owner),
+            (Some(guest.id), None, false)
+        );
+
+        // the owner's key is marked, and asks as no member
+        let s = who_of(&db, &owner, "ann-mac");
+        assert_eq!((s.requester.owner, s.requester.person), (true, None));
+
+        // the member's own key asks the member's machine: same person, same key
+        let s = who_of(&db, &ann, "ann-mac");
+        assert_eq!(s.requester.person, s.server.person);
+        assert_eq!(s.requester.key, s.server.key);
+
+        // an own machine is the owner's: marked, and no member key behind it
+        let s = who_of(&db, &guest, "studio");
+        assert_eq!((s.server.owner, s.server.key), (true, None));
+
+        // a machine whose member has no key, and a name that is no machine (a sharded model)
+        assert_eq!(who_of(&db, &guest, "keyless").server.key, None);
+        let s = who_of(&db, &guest, "llama-shard");
+        assert_eq!(
+            (s.server.key, s.server.person, s.server.owner),
+            (None, None, false)
+        );
+
+        // the answer's numbers pass through
+        assert_eq!(
+            (s.completion_tokens, s.status, s.model_bytes),
+            (10, 200, Some(1 << 30))
+        );
+    }
+
+    /// A store that cannot write: reads work, every commit fails.
+    struct Broken;
+
+    impl PointsStore for Broken {
+        fn book(&self, _key: i64, _now: Ts) -> Option<Book> {
+            Some(Book {
+                kind: KeyKind::Member,
+                daily_tokens: 0,
+                lots: vec![],
+                earned_today: HashMap::new(),
+                boost_today: 0,
+            })
+        }
+        fn commit(&self, _key: i64, _events: &[Event]) -> Result<(), StoreError> {
+            Err(StoreError("disk full".into()))
+        }
+        fn enabled(&self) -> bool {
+            true
+        }
+        fn set_enabled(&self, _on: bool) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn earned(&self, _usage_id: i64) -> bool {
+            false
+        }
+    }
+
+    fn pool_with(db: Arc<Db>, store: PointsDb) -> Arc<Pool> {
+        let id = Identity::generate(&tls::default_sans()).unwrap();
+        Pool::with_points(db, id, 5.0, 60.0, Limits::default(), store)
+    }
+
+    #[test]
+    fn a_store_that_fails_is_counted_and_never_reaches_the_answer() {
+        let (_d, db, _ann, _owner, guest) = people_db();
+        let p = pool_with(db, Arc::new(Broken));
+        p.earn(&guest, "ann-mac", 5, "m1", 100, 200, false);
+        let (earned, _, errors) = p.points_counts();
+        assert_eq!((earned, errors), (0, 1));
+    }
+
+    #[test]
+    fn answers_that_cannot_earn_are_counted_by_reason() {
+        let (_d, db, ann, _owner, guest) = people_db();
+        db.set_enabled(true).unwrap();
+        let p = pool_with(db.clone(), db);
+        p.earn(&ann, "ann-mac", 1, "m1", 100, 200, false); // self
+        p.earn(&guest, "studio", 2, "m1", 100, 200, false); // the owner's machine
+        p.earn(&guest, "ann-mac", 3, "m1", 100, 200, true); // estimated
+        p.earn(&guest, "ann-mac", 4, "m1", 100, 502, false); // failed
+        p.earn(&guest, "ann-mac", 5, "m1", 100, 200, false); // paid
+        let (earned, skipped, errors) = p.points_counts();
+        let n = |r: &str| skipped.iter().find(|(k, _)| *k == r).unwrap().1;
+        assert_eq!(
+            (
+                earned,
+                n("self_served"),
+                n("owner_machine"),
+                n("estimated"),
+                n("not_served"),
+                errors
+            ),
+            (1, 1, 1, 1, 1, 0)
+        );
     }
 }

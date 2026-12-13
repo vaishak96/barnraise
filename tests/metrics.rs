@@ -251,3 +251,41 @@ async fn the_member_overview_has_the_pod_card_but_no_suggestion_and_shows_none()
     );
     c.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn points_counters_say_what_was_earned_and_why_not() {
+    let (mut c, k) = Cluster::with_points().await;
+    let token = "bra_metrics_test";
+    *c.pool.metrics_token.lock().unwrap() = token.into();
+    assert_eq!(c.ask("m1", &k.guest).await, 200); // ann earns
+    assert_eq!(c.ask("m1", &k.ann).await, 200); // self served
+    assert_eq!(c.ask("m3", &k.guest).await, 200); // the owner's machine
+    let (s, text) = scrape(&c, Some(token)).await;
+    assert_eq!(s, 200);
+    assert_exposition(&text);
+    assert!(metric(&text, "barnraise_points_earned_total") >= 1.0);
+    assert_eq!(
+        metric(
+            &text,
+            "barnraise_points_skipped_total{reason=\"self_served\"}"
+        ),
+        1.0
+    );
+    assert_eq!(
+        metric(
+            &text,
+            "barnraise_points_skipped_total{reason=\"owner_machine\"}"
+        ),
+        1.0
+    );
+    assert_eq!(
+        metric(
+            &text,
+            "barnraise_points_skipped_total{reason=\"cap_reached\"}"
+        ),
+        0.0
+    );
+    assert_eq!(metric(&text, "barnraise_points_store_errors_total"), 0.0);
+    assert!(text.contains("# TYPE barnraise_points_earned_total counter"));
+    c.close().await;
+}
