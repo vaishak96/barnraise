@@ -382,6 +382,8 @@ pub struct AddOpts {
     pub backend: BackendOpts,
     pub share: barnraise::agent::Share,
     pub allow_pull: bool,
+    /// Use this backend instead of the fake one (the fake still starts, unused).
+    pub backend_url: Option<String>,
 }
 
 impl Default for AddOpts {
@@ -397,6 +399,7 @@ impl Default for AddOpts {
             backend: BackendOpts::default(),
             share: Default::default(),
             allow_pull: true,
+            backend_url: None,
         }
     }
 }
@@ -472,7 +475,7 @@ impl Cluster {
         let identity = Identity::generate(&tls::default_sans()).unwrap();
         let cfg = AgentCfg {
             name: name.into(),
-            backend_url: backend.url(),
+            backend_url: o.backend_url.clone().unwrap_or_else(|| backend.url()),
             backend_kind: "auto".into(),
             backend_key: None,
             models: o.models.iter().map(|s| s.to_string()).collect(),

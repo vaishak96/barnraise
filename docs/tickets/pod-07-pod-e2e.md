@@ -1,6 +1,6 @@
 # pod-07 E2E: this Mac plus 4 simulated machines
 
-Size S (1 d) | Depends on: pod-06 | Status: todo
+Size S (1 d) | Depends on: pod-06 | Status: done
 
 ## Why
 Proves the whole **placement suggestion** loop on a real **pool** with real agents, and that the **owner** stays in control (ADR 0001).

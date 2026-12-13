@@ -12,7 +12,7 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [pod-04](pod-04-pod-advise.md) | Pure pod module: advise, shown, dismissed, card | pod-01 | M | done |
 | [pod-05](pod-05-pod-service.md) | PodService: waits, facts, store, puller | pod-03, pod-04 | M | done |
 | [pod-06](pod-06-pod-card-app.md) | Pod card and suggestion card in the app | pod-05 | M | done |
-| [pod-07](pod-07-pod-e2e.md) | E2E: this Mac plus 4 simulated machines | pod-06 | S | todo |
+| [pod-07](pod-07-pod-e2e.md) | E2E: this Mac plus 4 simulated machines | pod-06 | S | done |
 | [pod-08](pod-08-pod-simulation.md) | Simulation harness and golden file | pod-04, pod-05 | M | todo |
 | [pod-09](pod-09-pod-docs.md) | Docs, glossary, release note for the virtual pod | pod-07, pod-08 | S | todo |
 | [points-01](points-01-people-migration.md) | People table and migration | none (after pod-09) | S | todo |
