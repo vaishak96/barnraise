@@ -56,6 +56,9 @@ enum Cmd {
         /// no URL in the code; find the pool by mDNS
         #[arg(long)]
         discover: bool,
+        /// the member the joining machine belongs to (made if new)
+        #[arg(long)]
+        person: Option<String>,
     },
     /// run the pool endpoint + dashboard
     Serve {
@@ -178,11 +181,13 @@ enum Cmd {
     Pause,
     /// accept requests again
     Resume,
-    /// API keys: list | create NAME | revoke NAME
+    /// Keys: list | create NAME | revoke NAME | link ID MEMBER | unlink ID
     Keys {
-        #[arg(value_parser = ["list", "create", "revoke"], default_value = "list")]
+        #[arg(value_parser = ["list", "create", "revoke", "link", "unlink"], default_value = "list")]
         action: String,
         name: Option<String>,
+        /// the member a key is linked to (with `link`)
+        member: Option<String>,
         #[arg(long, default_value_t = 0)]
         daily_tokens: i64,
         #[arg(long, default_value_t = 0)]
@@ -191,6 +196,18 @@ enum Cmd {
         max_concurrent: i64,
         #[arg(long)]
         keep_local: bool,
+    },
+    /// Points: list | grant KEY N (N below zero takes points back) | on | off
+    Points {
+        #[arg(value_parser = ["list", "grant", "on", "off"], default_value = "list")]
+        action: String,
+        /// the key, by name or id (with `grant`)
+        key: Option<String>,
+        /// how many points; below zero takes them back (with `grant`)
+        #[arg(allow_hyphen_values = true)]
+        points: Option<i64>,
+        #[arg(long, default_value = "")]
+        note: String,
     },
     /// make a new certificate for this pool or member
     RotateCert {
@@ -444,6 +461,7 @@ pub fn make_invite(
     hours: f64,
     urls: &[String],
     want: &[String],
+    person: Option<&str>,
 ) -> Result<String, String> {
     let cfg: Value = read_json_file(&home().join("pool.json"))
         .ok_or("no pool here: run `barnraise init` first")?;
@@ -462,7 +480,7 @@ pub fn make_invite(
         return Err("--hours and --uses must be positive".into());
     }
     let secret = db
-        .create_invite(uses, hours, own)
+        .create_invite(uses, hours, own, person)
         .map_err(|e| e.to_string())?;
     let backup = db.standbys().into_iter().next().map(|(fp, url)| Backup {
         urls: vec![url],
@@ -478,7 +496,14 @@ pub fn make_invite(
     ))
 }
 
-fn cmd_invite(own: bool, uses: i64, hours: f64, url: Vec<String>, discover: bool) {
+fn cmd_invite(
+    own: bool,
+    uses: i64,
+    hours: f64,
+    url: Vec<String>,
+    discover: bool,
+    person: Option<String>,
+) {
     let cfg = pool_cfg();
     let mut urls = url;
     if urls.is_empty() && !discover {
@@ -492,7 +517,7 @@ fn cmd_invite(own: bool, uses: i64, hours: f64, url: Vec<String>, discover: bool
     }
     println!(
         "{}",
-        make_invite(own, uses, hours, &urls, &[]).unwrap_or_else(|e| die(e))
+        make_invite(own, uses, hours, &urls, &[], person.as_deref()).unwrap_or_else(|e| die(e))
     );
 }
 
@@ -1007,7 +1032,7 @@ async fn cmd_pause(act: &str) {
     );
 }
 
-fn cmd_keys(action: &str, name: Option<String>, k: NewKey) {
+fn cmd_keys(action: &str, name: Option<String>, member: Option<String>, k: NewKey) {
     let db = pool_db();
     match action {
         "create" => {
@@ -1019,6 +1044,27 @@ fn cmd_keys(action: &str, name: Option<String>, k: NewKey) {
                 .unwrap_or_else(|e| die(format!("error: {e}")));
             println!("{secret}");
             eprintln!("shown once; only its hash is stored.");
+        }
+        "link" => {
+            let (Some(id), Some(member)) = (name.and_then(|n| n.parse().ok()), member) else {
+                die("usage: keys link ID MEMBER")
+            };
+            let person = db
+                .people()
+                .into_iter()
+                .find(|p| p.name == member)
+                .unwrap_or_else(|| die(format!("no member called {member}")));
+            db.link_key(id, person.id)
+                .unwrap_or_else(|e| die(format!("cannot link: {e}")));
+            println!("linked");
+        }
+        "unlink" => {
+            let Some(id) = name.and_then(|n| n.parse().ok()) else {
+                die("usage: keys unlink ID")
+            };
+            db.unlink_key(id)
+                .unwrap_or_else(|e| die(format!("cannot unlink: {e}")));
+            println!("unlinked");
         }
         "revoke" => println!(
             "{}",
@@ -1041,14 +1087,73 @@ fn cmd_keys(action: &str, name: Option<String>, k: NewKey) {
                 );
                 let q = |n: i64| if n > 0 { n.to_string() } else { "-".into() };
                 println!(
-                    "{:<4}{:<16}{:>13}{:>10}  {}/{}  {}",
+                    "{:<4}{:<16}{:>13}{:>10}  {}/{}  {}{}",
                     k.id,
                     k.name,
                     k.tokens_today,
                     k.requests_today,
                     q(k.daily_tokens),
                     q(k.daily_requests),
-                    flags
+                    flags,
+                    k.linked_to
+                        .map(|m| format!(" member {m}"))
+                        .unwrap_or_default()
+                );
+            }
+        }
+    }
+}
+
+fn cmd_points(action: &str, key: Option<String>, points: Option<i64>, note: String) {
+    use crate::points::{Cmd as P, Points, PointsStore};
+    let db = pool_db();
+    let pts = Points::new(db.clone());
+    let now = crate::util::now_ts();
+    let apply = |c| {
+        pts.apply(c, now)
+            .unwrap_or_else(|r| die(format!("refused: {r:?}")))
+    };
+    match action {
+        "on" | "off" => {
+            apply(P::SetEnabled(action == "on"));
+            println!("points are {action}");
+        }
+        "grant" => {
+            let (Some(ident), Some(points)) = (key, points) else {
+                die("usage: points grant KEY N")
+            };
+            let keys = db.keys_with_usage();
+            let Some(k) = keys
+                .iter()
+                .find(|k| !k.revoked && (k.name == ident || k.id.to_string() == ident))
+            else {
+                die("no such active key")
+            };
+            apply(P::Grant {
+                key: k.id,
+                points,
+                note,
+            });
+            println!("granted {points} to {}", k.name);
+        }
+        _ => {
+            println!("points are {}", if db.enabled() { "on" } else { "off" });
+            println!(
+                "{:<4}{:<16}{:<16}{:>9}  {:<12}{:>13}",
+                "id", "key", "member", "points", "expire on", "earned today"
+            );
+            for k in db.keys_with_usage() {
+                let Some(member) = k.linked_to.as_deref().filter(|_| !k.revoked) else {
+                    continue;
+                };
+                let v = pts.view(k.id, now);
+                let date = v
+                    .oldest_expiry
+                    .and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0))
+                    .map_or("-".into(), |d| d.format("%Y-%m-%d").to_string());
+                println!(
+                    "{:<4}{:<16}{:<16}{:>9}  {:<12}{:>13}",
+                    k.id, k.name, member, v.balance, date, v.earned_today
                 );
             }
         }
@@ -1086,7 +1191,8 @@ pub async fn main() {
             hours,
             url,
             discover,
-        } => cmd_invite(own, uses, hours, url, discover),
+            person,
+        } => cmd_invite(own, uses, hours, url, discover, person),
         Cmd::Serve {
             bind,
             port,
@@ -1180,6 +1286,7 @@ pub async fn main() {
         Cmd::Keys {
             action,
             name,
+            member,
             daily_tokens,
             daily_requests,
             max_concurrent,
@@ -1187,6 +1294,7 @@ pub async fn main() {
         } => cmd_keys(
             &action,
             name,
+            member,
             NewKey {
                 daily_tokens,
                 daily_requests,
@@ -1194,6 +1302,12 @@ pub async fn main() {
                 keep_local,
             },
         ),
+        Cmd::Points {
+            action,
+            key,
+            points,
+            note,
+        } => cmd_points(&action, key, points, note),
         Cmd::RotateCert {
             pool,
             agent,

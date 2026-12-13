@@ -202,6 +202,8 @@ function poolView(v) {
   const kreq = h('input', { type: 'number', value: '0', min: '0' });
   const kconc = h('input', { type: 'number', value: '4', min: '1' });
   const klocal = checkbox('Only my own machines may answer for this key', false);
+  const pointsBox = h('div', { class: 'card' });
+  const gkey = h('select', {}), gnum = h('input', { type: 'number', value: '10', step: '1' }), gnote = h('input', { type: 'text', placeholder: 'why (optional)', maxlength: '200' });
   const stepBox = h('div'), conf = h('div'), statBox = h('div'), mem = h('div'), models = h('div'), keys = h('div'), extra = h('div'), live = h('div'), today = h('div', { class: 'stats' });
   const sure = (msg, yes, fn) => {
     conf.textContent = '';
@@ -210,6 +212,7 @@ function poolView(v) {
   };
   v.append(podBox, head, conf, stepBox,
     h('h2', {}, 'Live activity'), today, live, h('h2', {}, 'Machines'), mem, h('h2', {}, 'Stats per machine'), statBox, keys,
+    pointsBox,
     h('details', { class: 'card' }, h('summary', {}, 'Make a key for an app'),
       h('div', { class: 'hint' }, 'A key lets a program (or a friend on the Ask tab) use this pool. It is shown once.'),
       h('div', { class: 'grid2' }, field('Key name', kname), field('Most requests at once', kconc),
@@ -226,6 +229,19 @@ function poolView(v) {
     h('h2', {}, 'Models'), models, extra);
   return () => {
     const p = S.pool; if (!p) return;
+    pointsBox.textContent = '';
+    const on = p.points && p.points.enabled;
+    const members = p.keys.filter(k => !k.revoked && k.points);
+    const chosen = gkey.value;
+    gkey.textContent = '';
+    members.forEach(k => gkey.append(h('option', { value: String(k.id) }, `${k.linked_to} (${k.points.balance})`)));
+    if (chosen) gkey.value = chosen;
+    pointsBox.append(h('h2', {}, 'Points'),
+      h('div', {}, on ? 'Points are on: a member whose machines answer other people earns points.' : 'Points are off: nothing is earned. Balances are kept.', ' ',
+        btn(on ? 'Turn points off' : 'Turn points on', () => call('points-set', { enabled: !on }))),
+      members.length ? h('div', { class: 'row' }, gkey, gnum, gnote, btn('Give or take back', () => call('points-grant', { key_id: +gkey.value, points: +gnum.value, note: gnote.value })))
+        : h('div', { class: 'dim' }, 'No key is linked to a member yet. Link a key to a member in the table above to give points.'),
+      h('div', { class: 'hint' }, 'A negative number takes points back, never below zero. Points have no cash value and expire after 90 days.'));
     steps(stepBox);
     podBox.textContent = '';
     if (p.pod) podBox.append(podCard(p.pod));
@@ -260,17 +276,27 @@ function poolView(v) {
     models.textContent = '';
     models.append(Object.keys(by).length ? table(['model', 'machines that have it', 'ready to answer now'], Object.keys(by).sort().map(k => [k, by[k].n, by[k].w])) : h('div', { class: 'dim' }, 'No models yet. They appear when a machine joins and shares one.'));
     keys.textContent = '';
-    const row = k => [k.name, k.tokens_today, k.requests_today,
+    const free = (p.people || []).filter(x => !x.owner && !p.keys.some(k => !k.revoked && k.linked_to === x.name));
+    const who = k => k.owner ? 'Owner' : k.linked_to ? h('span', {}, k.linked_to, ' ', btn('Unlink', () => call('key-unlink', { key_id: k.id }))) : k.revoked ? '' : h('details', {}, h('summary', {}, 'Guest. Link to member'),
+      free.length ? free.map(x => btn(x.name, () => call('key-link', { key_id: k.id, person: x.name }))) : h('span', { class: 'dim' }, 'Every member already has a key.'));
+    const pts = k => k.points ? `${k.points.balance}` + (k.points.enabled ? '' : ' (off)') : '-';
+    const row = k => [k.name, who(k), pts(k), k.tokens_today, k.requests_today,
       (k.daily_tokens ? k.daily_tokens + ' tokens' : 'no token limit') + ', ' + (k.daily_requests ? k.daily_requests + ' requests' : 'no request limit'),
       k.keep_local ? 'yes' : 'no', k.tokens_total, k.queued, k.queued ? (k.oldest_wait_ms / 1000).toFixed(1) + ' s' : '-',
       k.revoked ? '' : btn('Revoke', () => sure(`Revoke the key "${k.name}"? Any app using it stops working at once, and this cannot be undone. You can make a new key.`, 'Yes, revoke it', () => call('key-revoke', { name: k.name })))];
-    const head7 = ['key', 'tokens today', 'requests today', 'daily limit', 'own machines only', 'tokens in total', 'waiting', 'longest wait', ''];
+    const head7 = ['key', 'member', 'points', 'tokens today', 'requests today', 'daily limit', 'own machines only', 'tokens in total', 'waiting', 'longest wait', ''];
     const live7 = p.keys.filter(k => !k.revoked), dead = p.keys.filter(k => k.revoked);
     const rev = h('details', {}, h('summary', {}, `Revoked keys (${dead.length})`), table(head7, dead.map(row)));
     if (ui.revOpen) rev.open = true;
     rev.addEventListener('toggle', () => { ui.revOpen = rev.open; });
     keys.append(h('h2', {}, 'Keys for apps'), h('div', { class: 'hint' }, 'A token is a small piece of a word. The AI reads and writes in tokens, so tokens measure how much work was done.'), live7.length ? table(head7, live7.map(row))
       : h('div', { class: 'dim' }, 'No keys yet. Make one under Keys for apps so a program can use this pool.'),
+      free.length ? h('div', { class: 'row' }, h('span', { class: 'dim' }, 'Members with no key: '), free.map(x => btn(`Create key for ${x.name}`, () => go(async () => {
+        const r = await call('key-create-for', { person: x.name });
+        keyOut.textContent = '';
+        keyOut.append(h('div', { class: 'ok' }, `Key for ${x.name} (shown once, only its hash is stored). Send it to them yourself. Base URL: ${r.url}`),
+          h('div', { class: 'code' }, r.key), btn('Copy key', e => copy(r.key, e.target)));
+      })))) : h('span'),
       dead.length ? rev : h('span'),
       h('div', { class: 'dim' }, `Waiting line: ${p.queue.depth} requests waiting now; each key can have ${p.queue.cap_per_key} waiting, each for up to ${p.queue.max_wait_s} s.`));
     extra.textContent = '';
@@ -347,6 +373,7 @@ function memberPoolView(v) {
     }
     const o = d.overview;
     intro.append(h('div', {}, 'Pool ', h('b', {}, o.pool), '. You can look but not change anything here: the owner manages invites and keys.'));
+    if (o.points) intro.append(h('div', { class: 'note' }, o.points.line));
     tot.textContent = '';
     tot.append(table(['', 'requests answered', 'tokens produced'], [['whole pool today', o.today.requests, o.today.tokens], ['this machine today', o.mine.requests, o.mine.tokens]]));
     live.textContent = '';
@@ -485,7 +512,7 @@ function joinView(v) {
             schedule: schC.box.checked ? s1.value + '-' + s2.value : '', allow_shard: shC.box.checked,
             shard_mem: shC.box.checked ? +shM.value : 0, connection: conn.value, port: conn.value === 'lan' ? +port.value : 0,
           });
-          ui.joinedMsg = `You are in. This machine now answers questions for ${info.pool_name || 'the pool'}. You can pause or leave at any time on this page.`; ui.leftMsg = '';
+          ui.joinedMsg = `You are in. This machine now answers questions for ${info.pool_name || 'the pool'}. You can pause or leave at any time on this page. Ask the owner for a key: it is how you see your points and ask the pool yourself.`; ui.leftMsg = '';
           tab = 'machine';
         })))));
     auto().then(() => { warn.textContent = missing() || ''; });
@@ -541,6 +568,13 @@ function askView(v) {
   const send = btn('Send', () => sendIt()), stop = btn('Stop', () => chat.abort && chat.abort.abort());
   const fresh = btn('New conversation', () => { chat.messages = []; box.textContent = ''; });
   const think = checkbox('Let the model think first (slower, more tokens)', false);
+  const prio = checkbox('Priority: a larger share of turns when everyone is busy (costs 2 points, only if your question has to wait)', false);
+  const prioWhy = h('div', { class: 'dim' });
+  const limitMsg = h('span', { class: 'dim' });
+  const limit = btn('Raise today\'s limit', () => go(async () => {
+    try { const r = await call('ask-limit', { tokens: 1000 }); limitMsg.textContent = `Raised by ${r.bought} tokens for ${r.points} points. Good until midnight UTC.`; }
+    catch (e) { limitMsg.textContent = e.message; }
+  }));
   stop.style.display = 'none';
   let loaded = '';
   async function loadModels() {
@@ -573,7 +607,7 @@ function askView(v) {
     try {
       const r = await fetch('/api/ask', { method: 'POST', signal: chat.abort.signal,
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
-        body: JSON.stringify({ model: model.value, messages: chat.messages, think: think.box.checked }) });
+        body: JSON.stringify({ model: model.value, messages: chat.messages, think: think.box.checked, priority: prio.box.checked && !prio.box.disabled }) });
       if (!r.ok) throw new Error((await r.json()).error || 'request failed');
       const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
       for (;;) {
@@ -597,7 +631,7 @@ function askView(v) {
       chat.messages.push({ role: 'assistant', content: got });
       const p = meta && meta.prompt_tokens, c = meta && meta.completion_tokens;
       ans.append(h('div', { class: 'meta' }, meta
-        ? `answered by ${meta.member || 'a machine'} \u00b7 ` + (p != null && c != null ? `${p} in + ${c} out = ${p + c} tokens` : 'token count not reported') + ` \u00b7 ${(meta.ms / 1000).toFixed(1)} s` + (meta.why ? ` \u00b7 ${meta.why}` : '')
+        ? `answered by ${meta.member || 'a machine'} \u00b7 ` + (p != null && c != null ? `${p} in + ${c} out = ${p + c} tokens` : 'token count not reported') + ` \u00b7 ${(meta.ms / 1000).toFixed(1)} s` + (meta.why ? ` \u00b7 ${meta.why}` : '') + ({ used: ' \u00b7 priority used', unavailable: ' \u00b7 priority not available (you need 2 points)', off: ' \u00b7 points are off, so no priority' }[meta.priority] || '')
         : 'answer cut short'));
     } catch (e) {
       out.textContent = e.name === 'AbortError' ? (got || '(stopped)') : 'Could not get an answer: ' + e.message;
@@ -610,7 +644,7 @@ function askView(v) {
   }
   input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendIt(); } });
   v.append(h('h2', {}, 'Ask'), total, keyBox,
-    h('div', { class: 'card' }, h('div', { class: 'row' }, h('label', {}, 'Model'), model, fresh), think.el, box, input,
+    h('div', { class: 'card' }, h('div', { class: 'row' }, h('label', {}, 'Model'), model, fresh), think.el, prio.el, prioWhy, h('div', { class: 'row' }, limit, limitMsg), box, input,
       h('div', { class: 'row' }, send, stop), noModels, status));
   loadModels();
   return () => {
@@ -624,6 +658,11 @@ function askView(v) {
       keyBox.append(h('div', { class: 'card' }, h('div', {}, 'The pool owner gives you a key (it starts with br-). Paste it once. It stays in this app\'s memory only and is gone when you close the app.'),
         field('Key', key), btn('Use this key', () => go(async () => { await call('ask-key', { key: key.value }); key.value = ''; await loadModels(); }))));
     }
+    const why = k.role === 'none' ? 'Asking needs a pool.' : k.role === 'owner' ? 'Your key always has priority, at no cost.' : k.needs_key ? 'Paste your key above first: points belong to your key.' : '';
+    prio.box.disabled = !!why; if (why) prio.box.checked = false;
+    limit.disabled = !!why;
+    limit.title = why || 'Spend points for 1000 more tokens today (1 point buys 500 tokens). At most twice the daily limit can be bought in a day.';
+    prioWhy.textContent = why;
     if (!model.options.length && !chat.busy) loadModels();
     noModels.textContent = !model.options.length && k.role !== 'none' && !k.needs_key
       ? (k.role === 'owner' ? 'No machine is ready to answer yet. Go to Invite and send the code to a friend.' : 'No machine in the pool is ready to answer yet. Wait a minute or ask the pool owner.') : '';

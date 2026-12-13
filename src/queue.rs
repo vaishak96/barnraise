@@ -1,11 +1,13 @@
 //! The job queue at the core of the pool.
 //!
 //! Every request becomes a [`Job`]. When no member can take it right now, it waits here
-//! instead of failing. Waiting jobs are served fair-share across API keys (round-robin, one
-//! job per key per turn, so a key with 100 queued jobs cannot starve a key with 1) and in
-//! arrival order within a key. The queue is in memory: it is not persisted.
+//! instead of failing. Waiting jobs are served fair-share across keys by weighted fair
+//! queuing: every job gets an end tag and the smallest tag goes first, so with equal weights
+//! keys take turns (a key with 100 queued jobs cannot starve a key with 1), a key of weight 4
+//! gets four turns for each turn of a key of weight 1, and within a key jobs go in arrival
+//! order. The queue is in memory: it is not persisted.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -48,6 +50,11 @@ impl Job {
     }
 }
 
+/// Tag units one job costs at weight 1; divisible by every weight from 1 to 4.
+const TAG_UNIT: u64 = 12;
+/// The largest weight a key can have in the queue.
+pub const MAX_WEIGHT: u32 = 4;
+
 /// One waiting job. `G` is what the dispatcher hands it when a place frees up.
 pub struct Waiter<G> {
     pub id: u64,
@@ -55,12 +62,17 @@ pub struct Waiter<G> {
     pub job: Job,
     pub since: Instant,
     pub tx: oneshot::Sender<G>,
+    /// Where the job starts and ends in virtual time; the job with the smallest end is served first.
+    start: u64,
+    tag: u64,
 }
 
 pub struct Queue<G> {
     per_key: BTreeMap<i64, VecDeque<Waiter<G>>>,
-    /// The key served last: the next turn starts after it.
-    last_key: Option<i64>,
+    /// The start of the job served last.
+    virtual_time: u64,
+    /// Where the newest job of each key ends (its start plus its cost), while that matters.
+    last_tag: HashMap<i64, u64>,
     next_id: u64,
 }
 
@@ -68,7 +80,8 @@ impl<G> Default for Queue<G> {
     fn default() -> Self {
         Queue {
             per_key: BTreeMap::new(),
-            last_key: None,
+            virtual_time: 0,
+            last_tag: HashMap::new(),
             next_id: 1,
         }
     }
@@ -99,11 +112,13 @@ impl<G> Queue<G> {
         self.per_key.is_empty()
     }
 
-    /// Add a job unless `key` already has `cap` waiting.
+    /// Add a job unless `key` already has `cap` waiting. `weight` (clamped to 1..=4) is the
+    /// key's share of turns compared with other keys.
     pub fn push(
         &mut self,
         key: i64,
         job: Job,
+        weight: u32,
         now: Instant,
         cap: usize,
     ) -> Result<(u64, oneshot::Receiver<G>), Full> {
@@ -113,12 +128,22 @@ impl<G> Queue<G> {
         let (tx, rx) = oneshot::channel();
         let id = self.next_id;
         self.next_id += 1;
+        let weight = u64::from(weight.clamp(1, MAX_WEIGHT));
+        // a key's jobs follow each other; a key that was idle starts at the present, so it
+        // gets no burst, and a key arriving into a backlog is next in line at once
+        let start = self
+            .virtual_time
+            .max(self.last_tag.get(&key).copied().unwrap_or(0));
+        let tag = start + TAG_UNIT / weight;
+        self.last_tag.insert(key, tag);
         self.per_key.entry(key).or_default().push_back(Waiter {
             id,
             key,
             job,
             since: now,
             tx,
+            start,
+            tag,
         });
         Ok((id, rx))
     }
@@ -135,32 +160,44 @@ impl<G> Queue<G> {
         if q.is_empty() {
             self.per_key.remove(&key);
         }
+        self.forget_tags();
         w
     }
 
-    /// Pick the next job to serve: keys take turns, starting after the key served last, and
-    /// within a key the oldest job that `grant` can place goes first. `grant` returns what to
-    /// hand over, or `None` when the job cannot be placed right now.
+    /// A key with nothing waiting whose last job ended before the present needs no history.
+    fn forget_tags(&mut self) {
+        if self.per_key.is_empty() {
+            // nobody waits: the next busy spell starts from zero
+            self.last_tag.clear();
+            self.virtual_time = 0;
+            return;
+        }
+        let (per_key, now) = (&self.per_key, self.virtual_time);
+        self.last_tag
+            .retain(|k, tag| per_key.contains_key(k) || *tag > now);
+    }
+
+    /// Pick the next job to serve: the one with the smallest end tag (ties by arrival) that
+    /// `grant` can place. `grant` returns what to hand over, or `None` when the job cannot be
+    /// placed right now; a job that cannot be placed loses nothing.
     pub fn grant_next(
         &mut self,
         mut grant: impl FnMut(&Job) -> Option<G>,
     ) -> Option<(Waiter<G>, G)> {
-        let keys: Vec<i64> = self.per_key.keys().copied().collect();
-        let start = self
-            .last_key
-            .and_then(|l| keys.iter().position(|k| *k > l))
-            .unwrap_or(0);
-        for k in keys.iter().cycle().skip(start).take(keys.len()) {
-            let q = self.per_key.get_mut(k)?;
-            for i in 0..q.len() {
-                if let Some(g) = grant(&q[i].job) {
-                    let w = q.remove(i)?;
-                    if q.is_empty() {
-                        self.per_key.remove(k);
-                    }
-                    self.last_key = Some(*k);
-                    return Some((w, g));
+        let mut order: Vec<(u64, u64, i64)> =
+            self.waiting().map(|w| (w.tag, w.id, w.key)).collect();
+        order.sort_unstable();
+        for (_, id, key) in order {
+            let q = self.per_key.get_mut(&key)?;
+            let i = q.iter().position(|w| w.id == id)?;
+            if let Some(g) = grant(&q[i].job) {
+                let w = q.remove(i)?;
+                if q.is_empty() {
+                    self.per_key.remove(&key);
                 }
+                self.virtual_time = w.start;
+                self.forget_tags();
+                return Some((w, g));
             }
         }
         None
@@ -212,7 +249,7 @@ mod tests {
         let mut q = Queue::<u32>::default();
         let now = Instant::now();
         let ids: Vec<u64> = (0..3)
-            .map(|_| q.push(1, chat("m"), now, 10).unwrap().0)
+            .map(|_| q.push(1, chat("m"), 1, now, 10).unwrap().0)
             .collect();
         assert_eq!(
             drain(&mut q, |_| true)
@@ -228,10 +265,10 @@ mod tests {
         let mut q = Queue::<u32>::default();
         let now = Instant::now();
         for _ in 0..6 {
-            q.push(1, chat("m"), now, 10).unwrap();
+            q.push(1, chat("m"), 1, now, 10).unwrap();
         }
         for _ in 0..2 {
-            q.push(2, chat("m"), now, 10).unwrap();
+            q.push(2, chat("m"), 1, now, 10).unwrap();
         }
         let keys: Vec<i64> = drain(&mut q, |_| true).iter().map(|x| x.0).collect();
         assert_eq!(keys, [1, 2, 1, 2, 1, 1, 1, 1]);
@@ -241,8 +278,8 @@ mod tests {
     fn a_job_that_cannot_be_placed_does_not_block_the_ones_behind_it() {
         let mut q = Queue::<u32>::default();
         let now = Instant::now();
-        q.push(1, chat("big"), now, 10).unwrap();
-        let (b, _) = q.push(1, chat("small"), now, 10).unwrap();
+        q.push(1, chat("big"), 1, now, 10).unwrap();
+        let (b, _) = q.push(1, chat("small"), 1, now, 10).unwrap();
         let got = drain(&mut q, |j| j.model() == "small");
         assert_eq!(got, [(1, b)]);
         assert_eq!(q.len(), 1);
@@ -252,10 +289,13 @@ mod tests {
     fn per_key_cap_and_removal() {
         let mut q = Queue::<u32>::default();
         let now = Instant::now();
-        let (id, _rx) = q.push(1, chat("m"), now, 2).unwrap();
-        q.push(1, chat("m"), now, 2).unwrap();
-        assert!(q.push(1, chat("m"), now, 2).is_err());
-        assert!(q.push(2, chat("m"), now, 2).is_ok(), "the cap is per key");
+        let (id, _rx) = q.push(1, chat("m"), 1, now, 2).unwrap();
+        q.push(1, chat("m"), 1, now, 2).unwrap();
+        assert!(q.push(1, chat("m"), 1, now, 2).is_err());
+        assert!(
+            q.push(2, chat("m"), 1, now, 2).is_ok(),
+            "the cap is per key"
+        );
         assert!(q.remove(id).is_some() && q.remove(id).is_none());
         assert_eq!(q.depth(1), 1);
         let snap = q.snapshot(now + Duration::from_secs(3));
@@ -279,5 +319,127 @@ mod tests {
             ctx_tokens: 200,
         };
         assert_eq!((j.model(), j.keep_local(), j.kind()), ("m", true, "chat"));
+    }
+
+    /// Backlog `backlog` jobs for each (key, weight), then serve `grants` and count per key.
+    fn shares(weights: &[(i64, u32)], backlog: usize, grants: usize) -> BTreeMap<i64, usize> {
+        let mut q = Queue::<u32>::default();
+        let now = Instant::now();
+        for _ in 0..backlog {
+            for (k, w) in weights {
+                q.push(*k, chat("m"), *w, now, backlog).unwrap();
+            }
+        }
+        let mut got = BTreeMap::new();
+        for _ in 0..grants {
+            let (w, _) = q.grant_next(|_| Some(0)).unwrap();
+            *got.entry(w.key).or_insert(0) += 1;
+        }
+        got
+    }
+
+    #[test]
+    fn ratio_four_to_one() {
+        let got = shares(&[(1, 4), (2, 1)], 60, 50);
+        assert!(
+            got[&1].abs_diff(40) <= 1 && got[&2].abs_diff(10) <= 1,
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn weight_one_not_starved() {
+        // weights 4, 4 and 1 share nine ways: the weight-1 key gets at least 1/9 of the grants
+        let got = shares(&[(1, 4), (2, 4), (3, 1)], 60, 90);
+        assert!(got[&3] >= 10, "{got:?}");
+        // and it is served among the first few turns, not after the heavy backlog
+        let mut q = Queue::<u32>::default();
+        let now = Instant::now();
+        for _ in 0..30 {
+            q.push(1, chat("m"), 4, now, 30).unwrap();
+        }
+        q.push(2, chat("m"), 1, now, 30).unwrap();
+        let order: Vec<i64> = drain(&mut q, |_| true).iter().map(|x| x.0).collect();
+        let pos = order.iter().position(|k| *k == 2).unwrap();
+        assert!(pos <= 5, "weight-1 key waited behind {pos} heavy jobs");
+    }
+
+    #[test]
+    fn unplaceable_skipped() {
+        // the weight-4 key's job cannot be placed: the weight-1 key is served, and the
+        // heavy job is still there when it can be placed
+        let mut q = Queue::<u32>::default();
+        let now = Instant::now();
+        let (heavy, _) = q.push(1, chat("big"), 4, now, 10).unwrap();
+        let (light, _) = q.push(2, chat("small"), 1, now, 10).unwrap();
+        let got = drain(&mut q, |j| j.model() == "small");
+        assert_eq!(got, [(2, light)]);
+        assert_eq!(q.len(), 1);
+        assert_eq!(drain(&mut q, |_| true), [(1, heavy)]);
+    }
+
+    #[test]
+    fn weight_clamped() {
+        let zero = shares(&[(1, 0), (2, 1)], 20, 20);
+        assert_eq!((zero[&1], zero[&2]), (10, 10), "weight 0 acts as 1");
+        let nine = shares(&[(1, 9), (2, 1)], 60, 50);
+        assert!(nine[&1].abs_diff(40) <= 1, "weight 9 acts as 4: {nine:?}");
+    }
+
+    #[test]
+    fn tags_forgotten() {
+        let mut q = Queue::<u32>::default();
+        let now = Instant::now();
+        for k in 0..20 {
+            q.push(k, chat("m"), 1 + (k as u32 % 4), now, 5).unwrap();
+        }
+        let (gone, _) = q.push(99, chat("m"), 1, now, 5).unwrap();
+        q.remove(gone);
+        drain(&mut q, |_| true);
+        assert!(q.is_empty());
+        assert!(q.last_tag.is_empty(), "history of idle keys is dropped");
+    }
+
+    #[test]
+    fn a_key_returning_after_a_long_idle_gets_no_burst() {
+        let mut q = Queue::<u32>::default();
+        let now = Instant::now();
+        // key 2 is served once, then idles while key 1 keeps a backlog and is served 20 times
+        q.push(2, chat("m"), 1, now, 5).unwrap();
+        for _ in 0..25 {
+            q.push(1, chat("m"), 1, now, 30).unwrap();
+        }
+        for _ in 0..21 {
+            q.grant_next(|_| Some(0)).unwrap();
+        }
+        // key 2 comes back with a backlog of its own: the keys alternate, and key 2 does not
+        // get the turns it missed
+        for _ in 0..4 {
+            q.push(2, chat("m"), 1, now, 5).unwrap();
+        }
+        let keys: Vec<i64> = drain(&mut q, |_| true).iter().map(|x| x.0).collect();
+        assert_eq!(keys[..8], [2, 1, 2, 1, 2, 1, 2, 1]);
+    }
+
+    #[test]
+    fn a_priority_job_goes_before_an_earlier_normal_job_when_each_key_has_one() {
+        let mut q = Queue::<u32>::default();
+        let now = Instant::now();
+        let (normal, _) = q.push(1, chat("m"), 1, now, 5).unwrap();
+        let (priority, _) = q.push(2, chat("m"), 4, now, 5).unwrap();
+        assert_eq!(drain(&mut q, |_| true), [(2, priority), (1, normal)]);
+    }
+
+    #[test]
+    fn a_key_arriving_into_a_backlog_is_next_in_line() {
+        let mut q = Queue::<u32>::default();
+        let now = Instant::now();
+        for _ in 0..4 {
+            q.push(1, chat("m"), 1, now, 5).unwrap();
+        }
+        q.grant_next(|_| Some(0)).unwrap();
+        let (late, _) = q.push(2, chat("m"), 1, now, 5).unwrap();
+        let (w, _) = q.grant_next(|_| Some(0)).unwrap();
+        assert_eq!(w.id, late);
     }
 }

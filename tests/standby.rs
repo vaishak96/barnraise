@@ -126,7 +126,7 @@ async fn member(p: &Node, s: &Node, name: &str) -> (Arc<Agent>, FakeBackend) {
         advertise: String::new(),
         pool_urls: vec![p.url()],
         pool_name: String::new(),
-        invite_secret: Some(p.db.create_invite(1, 1.0, true).unwrap()),
+        invite_secret: Some(p.db.create_invite(1, 1.0, true, None).unwrap()),
         host: None,
         port: None,
         left: false,
@@ -372,4 +372,38 @@ async fn invites_carry_the_standby() {
             .is_none()
     );
     let _ = json!({});
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn people_replicate_to_the_standby_and_an_older_payload_still_imports() {
+    let _g = serial();
+    let (mut p, s) = pair().await;
+    p.db.upsert_member(&Member {
+        name: "bob-laptop".into(),
+        url: "http://127.0.0.1:1".into(),
+        token: "t".into(),
+        own: false,
+        fp: String::new(),
+    })
+    .unwrap();
+    until("people replicated", 10, || {
+        s.db.person_of_member("bob-laptop").is_some()
+    })
+    .await;
+    assert_eq!(s.db.people(), p.db.people());
+    assert_eq!(s.db.owner_person(), p.db.owner_person());
+    assert_eq!(
+        s.db.person_of_member("bob-laptop"),
+        p.db.person_of_member("bob-laptop")
+    );
+
+    // a payload from a primary that predates people: no people, no person ids
+    let old = json!({"name": "pool", "members": [
+        {"name": "old", "url": "http://127.0.0.1:2", "token": "t", "own": true, "fp": ""}],
+        "keys": [], "usage": []});
+    let rep: barnraise::db::Replica = serde_json::from_value(old).unwrap();
+    s.db.import_replica(&rep).unwrap();
+    assert_eq!(s.db.person_of_member("old"), Some(s.db.owner_person()));
+    s.pool.stop();
+    p.die().await;
 }

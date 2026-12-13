@@ -3,10 +3,13 @@
 //! Members are reached over one mutual-TLS HTTP/2 link each: either an outbound tunnel the
 //! member opened (no open port on the member) or a connection the pool dials (LAN mode).
 
-use crate::db::{Db, Key, Member, Usage};
+use crate::db::{Db, Key, KeyId, Member, Usage};
 use crate::discover;
 use crate::guard::{Guard, Limits, Verdict};
 use crate::link::{self, ReqBody, Send2};
+use crate::points::{
+    Burn, Cmd, KeyPoints, Outcome, Points, PointsStore, Refusal, Served, Skip, Tier, Who,
+};
 use crate::queue::{Job, Queue};
 use crate::serve::{self, Gate};
 use crate::shard::ShardState;
@@ -165,18 +168,75 @@ pub struct Pool {
     stop: Notify,
     pub announcement: Mutex<Option<discover::Announcement>>,
     pub(crate) pod: crate::pod_service::PodService,
+    points: Points<PointsDb>,
+    points_stats: PointsStats,
+    /// The UTC day of the last points sweep.
+    swept_day: std::sync::atomic::AtomicI64,
+}
+
+/// Points sit behind one shared store so a test can swap in a failing one.
+pub type PointsDb = Arc<dyn PointsStore + Send + Sync>;
+
+/// What `/metrics` reports about points since the pool started.
+#[derive(Default)]
+struct PointsStats {
+    earned: AtomicU64,
+    skipped: [AtomicU64; Skip::ALL.len()],
+    store_errors: AtomicU64,
+}
+
+/// A reading of [`PointsStats`]: points earned, answers skipped per reason, failed store writes.
+pub struct PointsCounts {
+    pub earned: u64,
+    pub skipped: Vec<(&'static str, u64)>,
+    pub store_errors: u64,
+}
+
+/// One plain sentence about a member's points, for the member view.
+pub fn points_line(v: &KeyPoints) -> String {
+    let date = |ts: u64| {
+        chrono::DateTime::from_timestamp(ts as i64, 0)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_default()
+    };
+    let later = "Spend them on the Ask tab: priority, or a higher daily limit.";
+    let mut s = String::new();
+    if !v.enabled {
+        s.push_str("Points are off, nothing is being earned. ");
+    }
+    match v.oldest_expiry.filter(|_| v.balance > 0) {
+        None => s.push_str(
+            "You have no points yet. Your machines earn them when they answer other people.",
+        ),
+        Some(at) => {
+            let verb = if v.expiring == 1 { "expires" } else { "expire" };
+            s.push_str(&format!(
+                "Your points: {}. {} {verb} on {}. Earned today: {}.",
+                v.balance,
+                v.expiring,
+                date(at),
+                v.earned_today
+            ));
+        }
+    }
+    format!("{s} {later}")
 }
 
 // ---- pure routing + quota logic (unit-tested) ---------------------------------
 /// Quota check done before routing. `Err` carries the 429 message.
-pub fn check_quota(key: &Key, tokens_today: i64, requests_today: i64) -> Result<(), String> {
+pub fn check_quota(
+    key: &Key,
+    tokens_today: i64,
+    requests_today: i64,
+    boost_tokens: i64,
+) -> Result<(), String> {
     if key.daily_requests > 0 && requests_today >= key.daily_requests {
         return Err(format!(
             "daily request quota reached for key {:?}",
             key.name
         ));
     }
-    if key.daily_tokens > 0 && tokens_today >= key.daily_tokens {
+    if key.daily_tokens > 0 && tokens_today >= key.daily_tokens + boost_tokens {
         return Err(format!("daily token quota reached for key {:?}", key.name));
     }
     Ok(())
@@ -579,6 +639,19 @@ impl Pool {
         poll_every: f64,
         limits: Limits,
     ) -> Arc<Pool> {
+        let store: PointsDb = db.clone();
+        Pool::with_points(db, identity, read_timeout, poll_every, limits, store)
+    }
+
+    /// A pool whose points live in `store` (the database itself, except in tests).
+    pub fn with_points(
+        db: Arc<Db>,
+        identity: Identity,
+        read_timeout: f64,
+        poll_every: f64,
+        limits: Limits,
+        store: PointsDb,
+    ) -> Arc<Pool> {
         let pod = crate::pod_service::PodService::new(
             db.clone(),
             Arc::new(crate::pod_service::SystemClock),
@@ -606,7 +679,89 @@ impl Pool {
             stop: Notify::new(),
             announcement: Mutex::new(None),
             pod,
+            points: Points::new(store),
+            points_stats: PointsStats::default(),
+            swept_day: std::sync::atomic::AtomicI64::new(i64::MIN),
         })
+    }
+
+    /// Tidy expired points the first time it is asked on each UTC day; true if it did.
+    pub fn sweep_if_due(&self, now: f64) -> bool {
+        let day = crate::points::day_of(now);
+        if self.swept_day.swap(day, Ordering::Relaxed) == day {
+            return false;
+        }
+        self.db.sweep(now);
+        true
+    }
+
+    /// Are points on? (The owner can turn them off.)
+    pub fn points_on(&self) -> bool {
+        self.points.store().enabled()
+    }
+
+    /// The points of this pool.
+    pub fn points(&self) -> &Points<PointsDb> {
+        &self.points
+    }
+
+    /// What points did since the pool started.
+    pub fn points_counts(&self) -> PointsCounts {
+        let s = &self.points_stats;
+        PointsCounts {
+            earned: s.earned.load(Ordering::Relaxed),
+            skipped: Skip::ALL
+                .iter()
+                .zip(&s.skipped)
+                .map(|(k, n)| (k.reason(), n.load(Ordering::Relaxed)))
+                .collect(),
+            store_errors: s.store_errors.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Credit the member whose machine finished an answer, if the rules say so. Whatever
+    /// happens here, the client already has its answer: a store error is only counted.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn earn(
+        &self,
+        key: &Key,
+        member: &str,
+        usage_id: i64,
+        model: &str,
+        completion: i64,
+        status: i64,
+        estimated: bool,
+    ) {
+        if usage_id <= 0 {
+            return;
+        }
+        let model_bytes = self.with_state(member, |s| s.info.model_bytes.get(model).copied());
+        let served = served_of(
+            &self.db,
+            key,
+            member,
+            usage_id,
+            model_bytes,
+            completion,
+            status,
+            estimated,
+        );
+        let s = &self.points_stats;
+        match self.points.apply(Cmd::Earn(served), now_ts()) {
+            Ok(Outcome::Earned(n)) => {
+                s.earned.fetch_add(n, Ordering::Relaxed);
+            }
+            Ok(Outcome::Skipped(why)) => {
+                if let Some(i) = Skip::ALL.iter().position(|k| *k == why) {
+                    s.skipped[i].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(Refusal::Store) => {
+                s.store_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!("points: could not record points for answer {usage_id}");
+            }
+            _ => {}
+        }
     }
 
     /// The virtual pod: waits, suggestions and what the owner settled.
@@ -818,6 +973,7 @@ impl Pool {
         tokio::spawn(async move {
             loop {
                 p.poll_all().await;
+                p.sweep_if_due(crate::util::now_ts());
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs_f64(p.poll_every)) => {}
                     _ = p.stop.notified() => return,
@@ -959,8 +1115,18 @@ impl Pool {
             .into_iter()
             .map(|a| json!({"id": a.id, "ts": a.ts, "machine": a.machine, "tokens": a.tokens, "ms": a.ms}))
             .collect();
+        let points = match self.db.machine_party(member) {
+            Some((false, Some(_), Some(key))) => {
+                let v = self.points.view(key, now_ts());
+                json!({"line": points_line(&v), "points": v})
+            }
+            Some((false, Some(_), None)) => {
+                json!({"line": "Ask the owner for a key to see your points."})
+            }
+            _ => Value::Null,
+        };
         json!({"pool": snap["pool"], "machines": machines, "models": self.models(false),
-               "today": {"requests": requests, "tokens": tokens},
+               "today": {"requests": requests, "tokens": tokens}, "points": points,
                "mine": {"requests": mine.requests, "tokens": mine.tokens}, "activity": feed,
                "pod": self.pod_card_json()})
     }
@@ -1000,15 +1166,25 @@ impl Pool {
             .collect();
         drop(inner);
         let (depths, total) = self.queue_view();
+        let people = serde_json::to_value(self.db.people()).unwrap_or(json!([]));
         let mut keys = serde_json::to_value(self.db.keys_with_usage()).unwrap_or(json!([]));
         for k in keys.as_array_mut().into_iter().flatten() {
             let d = depths.iter().find(|d| Some(d.key) == k["id"].as_i64());
             k["queued"] = json!(d.map_or(0, |d| d.depth));
             k["oldest_wait_ms"] = json!(d.map_or(0, |d| d.oldest.as_millis() as i64));
         }
+        for k in keys.as_array_mut().into_iter().flatten() {
+            let linked = !k["linked_to"].is_null() && k["revoked"] == false;
+            k["points"] = match k["id"].as_i64().filter(|_| linked) {
+                Some(id) => {
+                    serde_json::to_value(self.points.view(id, now_ts())).unwrap_or_default()
+                }
+                None => Value::Null,
+            };
+        }
         let (cap, wait) = *lock(&self.queue_cfg);
         json!({"pool": self.db.get_meta("name").unwrap_or_else(|| "pool".into()), "members": rows,
-               "keys": keys, "time": now_ts(), "fingerprint": self.identity.fp,
+               "keys": keys, "people": people, "points": {"enabled": self.points_on()}, "time": now_ts(), "fingerprint": self.identity.fp,
                "shard": self.shard_status(), "standby": self.standby_view(),
                "activity": self.recent_activity(), "stats": crate::metrics::view(self),
                "queue": {"depth": total, "cap_per_key": cap, "max_wait_s": wait.as_secs(),
@@ -1061,21 +1237,32 @@ impl Pool {
 }
 
 // ---- the queue ------------------------------------------------------------
+/// The queue weight a request gets, and the points that paid for it.
+struct QueueTier {
+    weight: u32,
+    burned: Vec<Burn>,
+}
+
 /// A job waiting in the queue. Dropping it (the client went away) takes the job out again.
 struct Waiting {
     pool: Arc<Pool>,
     id: u64,
-    key: i64,
+    key: KeyId,
     kind: &'static str,
     model: String,
     since: Instant,
     rx: Option<oneshot::Receiver<Member>>,
     done: bool,
+    /// Points burned for this wait; given back if the job leaves the queue unserved.
+    burned: Vec<Burn>,
 }
 
 impl Waiting {
     fn finish(&mut self, outcome: &str) {
         self.done = true;
+        if outcome != "served" {
+            self.pool.refund(self.key, std::mem::take(&mut self.burned));
+        }
         if outcome != "cancelled" {
             self.pool.pod.record_wait(crate::pod::Wait {
                 model: self.model.clone(),
@@ -1110,6 +1297,48 @@ impl Drop for Waiting {
 }
 
 impl Pool {
+    /// The queue weight for a request that has to wait, and whether it cost points. The owner's
+    /// key always has weight 4, free; any other key gets it only by asking with the
+    /// `X-Barnraise-Priority: 1` header and spending points. What became of the request's wish
+    /// is told to the client in `x-barnraise-priority`.
+    fn queue_tier(&self, ctx: &Ctx) -> QueueTier {
+        let owner = self.db.key_party(ctx.key.id).is_some_and(|(_, o)| o);
+        let normal = QueueTier {
+            weight: Tier::Normal.weight(),
+            burned: vec![],
+        };
+        if !ctx.want_priority && !owner {
+            return normal;
+        }
+        let (tier, burned) = match self
+            .points
+            .apply(Cmd::Priority { key: ctx.key.id }, now_ts())
+        {
+            Ok(Outcome::Tier(t)) => (t, vec![]),
+            Ok(Outcome::Burned(b)) => (Tier::Priority, b),
+            _ => (Tier::Normal, vec![]),
+        };
+        if ctx.want_priority {
+            *lock(&ctx.priority) = Some(match tier {
+                Tier::Priority => "used",
+                Tier::Normal if !self.points_on() => "off",
+                Tier::Normal => "unavailable",
+            });
+        }
+        QueueTier {
+            weight: tier.weight(),
+            burned,
+        }
+    }
+
+    /// Give back the points a wait cost. Never blocks for long and never panics: it runs when a
+    /// client goes away.
+    fn refund(&self, key: KeyId, burned: Vec<Burn>) {
+        if !burned.is_empty() {
+            let _ = self.points.apply(Cmd::Refund { key, burned }, now_ts());
+        }
+    }
+
     /// `cap` jobs may wait per key, each for at most `wait`. A zero `wait` turns queueing off.
     pub fn set_queue(&self, cap: usize, wait: Duration) {
         *lock(&self.queue_cfg) = (cap, wait);
@@ -1187,21 +1416,28 @@ impl Pool {
     }
 
     /// Wait for a member to take `job`: up to the configured wait, then give up with a 503.
-    async fn wait_in_queue(self: &Arc<Self>, key: &Key, job: Job) -> Result<Member, ApiError> {
+    async fn wait_in_queue(self: &Arc<Self>, ctx: &Ctx, job: Job) -> Result<Member, ApiError> {
+        let key = &ctx.key;
         let (cap, wait) = *lock(&self.queue_cfg);
         let (kind, model) = (job.kind(), job.model().to_string());
         let since = Instant::now();
+        let QueueTier { weight, burned } = self.queue_tier(ctx);
         let (id, rx) = {
             let mut q = lock(&self.queue);
-            let r = q.push(key.id, job, since, cap);
+            let r = q.push(key.id, job, weight, since, cap);
             self.queue_len.store(q.len(), Ordering::SeqCst);
-            r.map_err(|_| {
-                ApiError::new(
-                    429,
-                    format!("too many queued requests for key {:?}", key.name),
-                )
-                .retry_after(5)
-            })?
+            match r {
+                Ok(x) => x,
+                Err(_) => {
+                    drop(q);
+                    self.refund(key.id, burned);
+                    return Err(ApiError::new(
+                        429,
+                        format!("too many queued requests for key {:?}", key.name),
+                    )
+                    .retry_after(5));
+                }
+            }
         };
         let mut w = Waiting {
             pool: self.clone(),
@@ -1212,6 +1448,7 @@ impl Pool {
             since,
             rx: Some(rx),
             done: false,
+            burned,
         };
         self.dispatch(); // a place may have freed up while we were queueing
         let Some(rx) = w.rx.as_mut() else {
@@ -1352,6 +1589,8 @@ type S = State<Arc<Pool>>;
 pub fn router(pool: Arc<Pool>) -> Router {
     Router::new()
         .route("/v1/models", get(models))
+        .route("/v1/barnraise/points", get(my_points))
+        .route("/v1/barnraise/points/limit", post(buy_limit))
         .route("/pool/register", post(register))
         .route("/pool/leave", post(leave))
         .route("/pool/replicate", get(replicate))
@@ -1419,6 +1658,65 @@ async fn models(State(p): S, h: HeaderMap) -> ApiResult {
     Ok(json_response(200, &json!({"object": "list", "data": data})))
 }
 
+/// The numbers of the key making the request. Only a key linked to a member has points.
+async fn my_points(State(p): S, h: HeaderMap) -> ApiResult {
+    p.standby_gate()?;
+    let key = key_of(&p, &h)?;
+    match p.db.key_party(key.id) {
+        Some((Some(_), false)) => {}
+        Some((_, true)) => return Err(ApiError::new(403, "the owner's key holds no points")),
+        _ => return Err(ApiError::new(403, "guest key")),
+    }
+    let v = p.points.view(key.id, now_ts());
+    Ok(json_response(
+        200,
+        &serde_json::to_value(v).unwrap_or_default(),
+    ))
+}
+
+/// Spend points to raise today's daily limit: `{"tokens": n}`.
+async fn buy_limit(State(p): S, req: Request) -> ApiResult {
+    p.standby_gate()?;
+    let (parts, body) = req.into_parts();
+    let key = key_of(&p, &parts.headers)?;
+    let d = read_json(&parts.headers, body, 1024).await?;
+    let tokens = d["tokens"]
+        .as_u64()
+        .filter(|t| (1..=u64::from(u32::MAX)).contains(t))
+        .ok_or_else(|| ApiError::new(400, "tokens: a whole number of tokens, 1 or more"))?;
+    match p.points.apply(
+        Cmd::BuyLimit {
+            key: key.id,
+            tokens,
+        },
+        now_ts(),
+    ) {
+        Ok(Outcome::Bought { points }) => Ok(json_response(
+            200,
+            &json!({"bought": tokens, "points": points}),
+        )),
+        Ok(_) => Err(ApiError::new(500, "unexpected answer from points")),
+        Err(Refusal::Insufficient { have, need }) => Err(ApiError::new(
+            402,
+            format!("that costs {need} points and you have {have}"),
+        )),
+        Err(Refusal::Guest) => Err(ApiError::new(403, "only a key linked to a member can buy")),
+        Err(Refusal::Off) => Err(ApiError::new(403, "points are off")),
+        Err(Refusal::OverMax) => Err(ApiError::new(
+            422,
+            "that is more than twice this key's daily limit in one day",
+        )),
+        Err(Refusal::NoLimit) => Err(ApiError::new(
+            422,
+            "this key has no daily limit, so there is nothing to raise",
+        )),
+        Err(Refusal::UnknownKey) => Err(unauthorized()),
+        Err(Refusal::Store) => {
+            Err(ApiError::new(503, "points are unavailable right now").retry_after(5))
+        }
+    }
+}
+
 async fn register(State(p): S, req: Request) -> ApiResult {
     let (parts, body) = req.into_parts();
     let d = read_json(&parts.headers, body, 16384).await?;
@@ -1437,6 +1735,7 @@ async fn register(State(p): S, req: Request) -> ApiResult {
     let db = &p.db;
     let refuse = || ApiError::new(403, "registration refused");
     let invite = get("invite");
+    let mut person = None;
     let own = match db.member(name) {
         // same machine again: a new address is fine, a new certificate needs a fresh invite
         Some(ex) if same(&ex.token, token) => {
@@ -1449,9 +1748,13 @@ async fn register(State(p): S, req: Request) -> ApiResult {
             ex.own
         }
         Some(_) => return Err(refuse()),
-        None => invite
-            .and_then(|i| db.consume_invite(i))
-            .ok_or_else(refuse)?,
+        None => {
+            let joined = invite
+                .and_then(|i| db.consume_invite(i))
+                .ok_or_else(refuse)?;
+            person = joined.person;
+            joined.own
+        }
     };
     let m = Member {
         name: name.into(),
@@ -1462,6 +1765,10 @@ async fn register(State(p): S, req: Request) -> ApiResult {
     };
     db.upsert_member(&m)
         .map_err(|e| ApiError::new(500, e.to_string()))?;
+    if let Some(person) = person.filter(|_| !own) {
+        db.assign_machine(name, &person)
+            .map_err(|e| ApiError::new(500, e.to_string()))?;
+    }
     if url != "tunnel" {
         p.poll(&m).await;
     }
@@ -1586,8 +1893,16 @@ async fn chat(State(p): S, req: Request) -> ApiResult {
     let stream = req
         .get("stream")
         .is_some_and(|s| !matches!(s, Value::Null | Value::Bool(false)) && s != &json!(0));
-    let (tokens, reqs) = p.db.usage_today(key.id);
-    check_quota(&key, tokens, reqs).map_err(|m| ApiError::new(429, m))?;
+    // the owner's key is never limited; a member's may have bought some extra today
+    if !p.db.key_party(key.id).is_some_and(|(_, owner)| owner) {
+        let (tokens, reqs) = p.db.usage_today(key.id);
+        let boost = if key.daily_tokens > 0 {
+            i64::try_from(p.points.view(key.id, now_ts()).boost_today).unwrap_or(i64::MAX)
+        } else {
+            0
+        };
+        check_quota(&key, tokens, reqs, boost).map_err(|m| ApiError::new(429, m))?;
+    }
     let kslot = {
         let mut inner = lock(&p.inner);
         let n = inner.key_in_flight.entry(key.id).or_insert(0);
@@ -1622,6 +1937,7 @@ async fn chat(State(p): S, req: Request) -> ApiResult {
         .take(200)
         .collect();
     let affinity = crate::affinity::key(&model, &req, Some(&session));
+    let want_priority = header(&parts.headers, "x-barnraise-priority") == "1";
     let ctx = Ctx {
         affinity,
         key,
@@ -1633,6 +1949,9 @@ async fn chat(State(p): S, req: Request) -> ApiResult {
         out_tokens: expect_out(&req),
         ctx_tokens: expect_out(&req) + estimate_tokens(raw_len) as u32,
         why: Mutex::new(String::new()),
+        want_priority,
+        // answered "unused" unless the request has to queue and priority is then decided
+        priority: Mutex::new(want_priority.then_some("unused")),
     };
     route(&p, ctx, keep, kslot).await
 }
@@ -1651,6 +1970,10 @@ pub(crate) struct Ctx {
     pub ctx_tokens: u32,
     /// Why the scheduler chose the machine now answering.
     pub why: Mutex<String>,
+    /// The client sent `X-Barnraise-Priority: 1`.
+    pub want_priority: bool,
+    /// What became of that wish: unused (placed at once), used, unavailable or off.
+    pub priority: Mutex<Option<&'static str>>,
 }
 
 /// Where one attempt goes.
@@ -1702,7 +2025,7 @@ async fn route(p: &Arc<Pool>, ctx: Ctx, keep_local: bool, kslot: KeySlot) -> Api
             // everyone who could serve this is busy: the job waits for a place instead of failing
             None if tried.is_empty() && listed && p.queue_enabled() => {
                 p.wait_in_queue(
-                    &ctx.key,
+                    &ctx,
                     Job::Chat {
                         model: model.clone(),
                         keep_local,
@@ -1803,7 +2126,7 @@ fn ledger(
             ms: ctx.t0.elapsed().as_millis() as i64,
         });
     }
-    p.db.record_usage(&Usage {
+    let usage_id = p.db.record_usage(&Usage {
         key_id: ctx.key.id,
         member,
         model: &ctx.model,
@@ -1813,6 +2136,46 @@ fn ledger(
         status,
         estimated,
     });
+    p.earn(
+        &ctx.key, member, usage_id, &ctx.model, completion, status, estimated,
+    );
+}
+
+/// The finished answer as the points rules see it: who asked, whose machine answered.
+#[allow(clippy::too_many_arguments)]
+fn served_of(
+    db: &Db,
+    key: &Key,
+    member: &str,
+    usage_id: i64,
+    model_bytes: Option<u64>,
+    completion: i64,
+    status: i64,
+    estimated: bool,
+) -> Served {
+    let (person, owner) = db.key_party(key.id).unwrap_or((None, false));
+    let server = match db.machine_party(member) {
+        Some((own, person, key)) => Who {
+            key,
+            person,
+            owner: own,
+        },
+        // a sharded model is answered by several machines at once: nobody earns
+        None => Who::default(),
+    };
+    Served {
+        usage_id,
+        requester: Who {
+            key: Some(key.id),
+            person,
+            owner,
+        },
+        server,
+        model_bytes,
+        completion_tokens: completion.clamp(0, i64::from(u32::MAX)) as u32,
+        estimated,
+        status: status.clamp(0, i64::from(u16::MAX)) as u16,
+    }
 }
 
 /// Try one target. `Some` when the client got a response (success or relayed client error).
@@ -1844,11 +2207,14 @@ async fn attempt(
         }
         None
     };
-    let hdr = [
+    let mut hdr = vec![
         ("x-barnraise-member", name.clone()),
         ("x-barnraise-attempts", attempt.to_string()),
         ("x-barnraise-why", lock(&ctx.why).clone()),
     ];
+    if let Some(v) = *lock(&ctx.priority) {
+        hdr.push(("x-barnraise-priority", v.to_string()));
+    }
     let sent = match &target {
         Target::Member(m) => {
             p.call(m, hyper::Method::POST, CHAT, link::full(ctx.body.clone()))
@@ -1940,6 +2306,8 @@ async fn attempt(
                 out_tokens: ctx.out_tokens,
                 ctx_tokens: ctx.ctx_tokens,
                 why: Mutex::new(String::new()),
+                want_priority: false,
+                priority: Mutex::new(None),
             };
             let (p, kslot) = (p.clone(), kslot.take());
             let relay_name = name.clone();
@@ -1958,12 +2326,8 @@ async fn attempt(
                 )
                 .await;
             });
-            let h = [
-                hdr[0].clone(),
-                hdr[1].clone(),
-                hdr[2].clone(),
-                ("cache-control", "no-cache".into()),
-            ];
+            let mut h = hdr.clone();
+            h.push(("cache-control", "no-cache".into()));
             Some(respond(
                 200,
                 "text/event-stream",
@@ -2717,21 +3081,40 @@ mod tests {
     #[test]
     fn quota_limits() {
         assert!(
-            check_quota(&key(0, 0), 1_000_000, 1_000_000).is_ok(),
+            check_quota(&key(0, 0), 1_000_000, 1_000_000, 0).is_ok(),
             "0 means unlimited"
         );
-        assert!(check_quota(&key(0, 2), 0, 1).is_ok());
+        assert!(check_quota(&key(0, 2), 0, 1, 0).is_ok());
         assert!(
-            check_quota(&key(0, 2), 0, 2)
+            check_quota(&key(0, 2), 0, 2, 0)
                 .unwrap_err()
                 .contains("request quota")
         );
-        assert!(check_quota(&key(15, 0), 11, 1).is_ok());
+        assert!(check_quota(&key(15, 0), 11, 1, 0).is_ok());
         assert!(
-            check_quota(&key(15, 0), 22, 2)
+            check_quota(&key(15, 0), 22, 2, 0)
                 .unwrap_err()
                 .contains("token quota")
         );
+    }
+
+    #[test]
+    fn bought_limit_raises_the_token_quota_and_nothing_else() {
+        // 15 tokens a day and 10 bought: 25 in all
+        assert!(check_quota(&key(15, 0), 24, 1, 10).is_ok());
+        assert!(
+            check_quota(&key(15, 0), 25, 1, 10)
+                .unwrap_err()
+                .contains("token quota")
+        );
+        // the request quota is not for sale
+        assert!(
+            check_quota(&key(0, 2), 0, 2, 10)
+                .unwrap_err()
+                .contains("request quota")
+        );
+        // a key with no token limit has nothing to raise
+        assert!(check_quota(&key(0, 0), 1_000_000, 1, 10).is_ok());
     }
 
     #[test]
@@ -2769,5 +3152,206 @@ mod tests {
         }
         assert_eq!(estimate_tokens(0), 1);
         assert_eq!(estimate_tokens(40), 10);
+    }
+
+    // ---- points in the answer path ----------------------------------------
+    use crate::db::NewKey;
+    use crate::points::{Book, Event, KeyKind, StoreError};
+
+    /// A pool database with members ann (key "ann", a member's), studio (own machine) and
+    /// a machine without a key; keys: ann's, the owner's and a guest key.
+    fn people_db() -> (tempfile::TempDir, Arc<Db>, Key, Key, Key) {
+        let d = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(&d.path().join("p.db")).unwrap());
+        for (name, own) in [("ann-mac", false), ("studio", true), ("keyless", false)] {
+            db.upsert_member(&m(name, own)).unwrap();
+        }
+        let key = |db: &Db, secret: String| db.key_by_secret(&secret).unwrap();
+        let ann = key(&db, db.create_key("ann", NewKey::default()).unwrap());
+        let person = db.person_of_member("ann-mac").unwrap();
+        db.link_key(ann.id, person).unwrap();
+        let owner = key(&db, db.reset_key("app", NewKey::default()).unwrap());
+        let guest = key(&db, db.create_key("guest", NewKey::default()).unwrap());
+        (d, db, ann, owner, guest)
+    }
+
+    fn who_of(db: &Db, key: &Key, member: &str) -> Served {
+        served_of(db, key, member, 1, Some(1 << 30), 10, 200, false)
+    }
+
+    #[test]
+    fn served_of_names_who_asked_and_whose_machine_answered() {
+        let (_d, db, ann, owner, guest) = people_db();
+        let ann_person = db.person_of_member("ann-mac");
+
+        // a guest key asks a member's machine: the member's key can earn
+        let s = who_of(&db, &guest, "ann-mac");
+        assert_eq!(
+            (s.server.key, s.server.person, s.server.owner),
+            (Some(ann.id), ann_person, false)
+        );
+        assert_eq!(
+            (s.requester.key, s.requester.person, s.requester.owner),
+            (Some(guest.id), None, false)
+        );
+
+        // the owner's key is marked, and asks as no member
+        let s = who_of(&db, &owner, "ann-mac");
+        assert_eq!((s.requester.owner, s.requester.person), (true, None));
+
+        // the member's own key asks the member's machine: same person, same key
+        let s = who_of(&db, &ann, "ann-mac");
+        assert_eq!(s.requester.person, s.server.person);
+        assert_eq!(s.requester.key, s.server.key);
+
+        // an own machine is the owner's: marked, and no member key behind it
+        let s = who_of(&db, &guest, "studio");
+        assert_eq!((s.server.owner, s.server.key), (true, None));
+
+        // a machine whose member has no key, and a name that is no machine (a sharded model)
+        assert_eq!(who_of(&db, &guest, "keyless").server.key, None);
+        let s = who_of(&db, &guest, "llama-shard");
+        assert_eq!(
+            (s.server.key, s.server.person, s.server.owner),
+            (None, None, false)
+        );
+
+        // the answer's numbers pass through
+        assert_eq!(
+            (s.completion_tokens, s.status, s.model_bytes),
+            (10, 200, Some(1 << 30))
+        );
+    }
+
+    /// A store that cannot write: reads work, every commit fails.
+    struct Broken;
+
+    impl PointsStore for Broken {
+        fn book(&self, _key: KeyId, _now: f64) -> Option<Book> {
+            Some(Book {
+                kind: KeyKind::Member,
+                daily_tokens: 0,
+                lots: vec![],
+                earned_today: HashMap::new(),
+                boost_today: 0,
+            })
+        }
+        fn commit(&self, _key: KeyId, _events: &[Event]) -> Result<(), StoreError> {
+            Err(StoreError("disk full".into()))
+        }
+        fn enabled(&self) -> bool {
+            true
+        }
+        fn set_enabled(&self, _on: bool) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn earned(&self, _usage_id: i64) -> bool {
+            false
+        }
+    }
+
+    fn pool_with(db: Arc<Db>, store: PointsDb) -> Arc<Pool> {
+        let id = Identity::generate(&tls::default_sans()).unwrap();
+        Pool::with_points(db, id, 5.0, 60.0, Limits::default(), store)
+    }
+
+    #[test]
+    fn a_store_that_fails_is_counted_and_never_reaches_the_answer() {
+        let (_d, db, _ann, _owner, guest) = people_db();
+        let p = pool_with(db, Arc::new(Broken));
+        p.earn(&guest, "ann-mac", 5, "m1", 100, 200, false);
+        let c = p.points_counts();
+        assert_eq!((c.earned, c.store_errors), (0, 1));
+    }
+
+    #[test]
+    fn answers_that_cannot_earn_are_counted_by_reason() {
+        let (_d, db, ann, _owner, guest) = people_db();
+        db.set_enabled(true).unwrap();
+        let p = pool_with(db.clone(), db);
+        p.earn(&ann, "ann-mac", 1, "m1", 100, 200, false); // self
+        p.earn(&guest, "studio", 2, "m1", 100, 200, false); // the owner's machine
+        p.earn(&guest, "ann-mac", 3, "m1", 100, 200, true); // estimated
+        p.earn(&guest, "ann-mac", 4, "m1", 100, 502, false); // failed
+        p.earn(&guest, "ann-mac", 5, "m1", 100, 200, false); // paid
+        let c = p.points_counts();
+        let n = |r: &str| c.skipped.iter().find(|(k, _)| *k == r).unwrap().1;
+        assert_eq!(
+            (
+                c.earned,
+                n("self_served"),
+                n("owner_machine"),
+                n("estimated"),
+                n("not_served"),
+                c.store_errors
+            ),
+            (1, 1, 1, 1, 1, 0)
+        );
+    }
+
+    #[test]
+    fn the_pool_sweeps_expired_points_once_a_day() {
+        use crate::db::DAY;
+        use crate::points::{Cmd, expiry_of};
+        let (_d, db, ann, _owner, _guest) = people_db();
+        db.set_enabled(true).unwrap();
+        let p = pool_with(db.clone(), db.clone());
+        let grant = Cmd::Grant {
+            key: ann.id,
+            points: 7,
+            note: String::new(),
+        };
+        p.points().apply(grant, 10.0 * DAY + 5.0).unwrap();
+        let expired = || -> i64 {
+            db.export_replica(0, 100)
+                .points_event
+                .iter()
+                .filter(|e| e.kind == "expire")
+                .map(|e| e.delta)
+                .sum()
+        };
+        let day = expiry_of(10) + 60.0;
+        assert!(p.sweep_if_due(day), "the first look of the day sweeps");
+        assert_eq!(expired(), -7, "the expiry is written down");
+        assert!(!p.sweep_if_due(day + 3600.0), "once a day, not every poll");
+        assert!(p.sweep_if_due(day + DAY), "and again the next day");
+    }
+
+    // ---- what a member reads about their points ------------------------------
+    fn pts(balance: u64, expiring: u64, expiry: u64, today: u64, enabled: bool) -> KeyPoints {
+        KeyPoints {
+            balance,
+            expiring,
+            oldest_expiry: (balance > 0).then_some(expiry),
+            earned_today: today,
+            boost_today: 0,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn the_points_line_says_what_a_member_has_and_when_it_goes() {
+        // 2027-03-01 00:00 UTC
+        let mar1 = 1_803_859_200;
+        assert_eq!(
+            points_line(&pts(0, 0, 0, 0, true)),
+            "You have no points yet. Your machines earn them when they answer other people. \
+             Spend them on the Ask tab: priority, or a higher daily limit."
+        );
+        assert_eq!(
+            points_line(&pts(1, 1, mar1, 1, true)),
+            "Your points: 1. 1 expires on 2027-03-01. Earned today: 1. \
+             Spend them on the Ask tab: priority, or a higher daily limit."
+        );
+        // several lots: the line speaks of the soonest to expire
+        assert_eq!(
+            points_line(&pts(120, 30, mar1, 15, true)),
+            "Your points: 120. 30 expire on 2027-03-01. Earned today: 15. \
+             Spend them on the Ask tab: priority, or a higher daily limit."
+        );
+        assert!(
+            points_line(&pts(120, 30, mar1, 0, false))
+                .starts_with("Points are off, nothing is being earned. Your points: 120.")
+        );
     }
 }

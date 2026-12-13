@@ -384,6 +384,8 @@ pub struct AddOpts {
     pub allow_pull: bool,
     /// Use this backend instead of the fake one (the fake still starts, unused).
     pub backend_url: Option<String>,
+    /// The member this machine belongs to (the invite names them).
+    pub person: Option<&'static str>,
 }
 
 impl Default for AddOpts {
@@ -400,8 +402,17 @@ impl Default for AddOpts {
             share: Default::default(),
             allow_pull: true,
             backend_url: None,
+            person: None,
         }
     }
+}
+
+/// The secrets of the four kinds of key a points test needs.
+pub struct PointsKeys {
+    pub guest: String,
+    pub owner: String,
+    pub ann: String,
+    pub bob: String,
 }
 
 pub struct Cluster {
@@ -487,7 +498,8 @@ impl Cluster {
             advertise: format!("https://127.0.0.1:{port}"),
             pool_urls: vec![format!("http://127.0.0.1:{}", self.port)],
             pool_name: String::new(),
-            invite_secret: register.then(|| self.db.create_invite(1, 1.0, o.own).unwrap()),
+            invite_secret: register
+                .then(|| self.db.create_invite(1, 1.0, o.own, o.person).unwrap()),
             host: None,
             port: None,
             left: false,
@@ -542,6 +554,62 @@ impl Cluster {
             },
         );
         self.members.get_mut(name).unwrap()
+    }
+
+    /// A pool with points on and three machines: ann's (model m1), bob's (m2) and the
+    /// owner's own (m3). Keys: ann's and bob's are linked to them, the owner's is the
+    /// `app` key, and `guest` is linked to nobody.
+    pub async fn with_points() -> (Cluster, PointsKeys) {
+        use barnraise::points::PointsStore;
+        let mut c = Cluster::new().await;
+        c.db.set_enabled(true).unwrap();
+        for (name, model, own) in [
+            ("ann", "m1", false),
+            ("bob", "m2", false),
+            ("studio", "m3", true),
+        ] {
+            c.add_with(
+                name,
+                AddOpts {
+                    own,
+                    backend: BackendOpts {
+                        has: vec![model],
+                        ..BackendOpts::default()
+                    },
+                    ..AddOpts::default()
+                },
+            )
+            .await;
+        }
+        let person = |db: &Db, n: &str| db.people().into_iter().find(|p| p.name == n).unwrap().id;
+        let mut keys = PointsKeys {
+            guest: c.key.clone(),
+            owner: c.db.reset_key("app", NewKey::default()).unwrap(),
+            ann: c.db.create_key("ann-key", NewKey::default()).unwrap(),
+            bob: c.db.create_key("bob-key", NewKey::default()).unwrap(),
+        };
+        for (secret, who) in [(&mut keys.ann, "ann"), (&mut keys.bob, "bob")] {
+            let id = c.db.key_by_secret(secret).unwrap().id;
+            c.db.link_key(id, person(&c.db, who)).unwrap();
+        }
+        c.refresh().await;
+        (c, keys)
+    }
+
+    /// One chat for `model` with `key`; the status.
+    pub async fn ask(&self, model: &str, key: &str) -> u16 {
+        let mut body = chat();
+        body["model"] = json!(model);
+        self.request(&body, Some(key), &[]).await.0
+    }
+
+    /// The points balance of the key whose secret is `key`.
+    pub fn points_of(&self, key: &str) -> u64 {
+        let id = self.db.key_by_secret(key).unwrap().id;
+        self.pool
+            .points()
+            .view(id, barnraise::util::now_ts())
+            .balance
     }
 
     pub async fn refresh(&self) {

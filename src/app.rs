@@ -434,9 +434,13 @@ async fn ask(State(a): S, req: Request) -> Response {
         Err(e) => return fail(502, &e),
     };
     let t0 = std::time::Instant::now();
-    let up = client
+    let mut req = client
         .post(format!("{}/v1/chat/completions", target.url))
-        .bearer_auth(&target.key)
+        .bearer_auth(&target.key);
+    if v["priority"] == true {
+        req = req.header("x-barnraise-priority", "1");
+    }
+    let up = req
         .json(&{
             let mut body = json!({"model": model, "messages": v["messages"], "stream": true,
                                       "stream_options": {"include_usage": true}});
@@ -470,6 +474,12 @@ async fn ask(State(a): S, req: Request) -> Response {
     let member = up
         .headers()
         .get("x-barnraise-member")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let priority = up
+        .headers()
+        .get("x-barnraise-priority")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
@@ -509,7 +519,7 @@ async fn ask(State(a): S, req: Request) -> Response {
             g.1 += prompt.unwrap_or(0) + completion.unwrap_or(0);
         }
         let summary = json!({"member": member, "why": why, "prompt_tokens": prompt, "completion_tokens": completion,
-                             "ms": t0.elapsed().as_millis() as i64});
+                             "ms": t0.elapsed().as_millis() as i64, "priority": priority});
         let _ = tx
             .send(Ok(bytes::Bytes::from(format!(
                 "event: barnraise\ndata: {summary}\n\n"
@@ -637,6 +647,28 @@ fn port_of(v: &Value, k: &str, default: u16) -> Result<u16, String> {
     u16::try_from(p).map_err(|_| format!("{k}: not a port"))
 }
 
+/// What the owner is told when the points rules refuse a command.
+fn refusal_text(r: crate::points::Refusal) -> String {
+    use crate::points::Refusal::*;
+    match r {
+        UnknownKey => "no such key".into(),
+        Guest => "that key holds no points: only a key linked to a member does".into(),
+        Off => "points are off".into(),
+        Insufficient { have, need } => format!("needs {need} points, has {have}"),
+        OverMax => "that is more than the daily limit allows".into(),
+        NoLimit => "this key has no daily limit, so there is nothing to raise".into(),
+        Store => "the database could not be written".into(),
+    }
+}
+
+fn person_named(db: &crate::db::Db, name: &str) -> Result<crate::db::PersonId, String> {
+    db.people()
+        .into_iter()
+        .find(|p| p.name == name)
+        .map(|p| p.id)
+        .ok_or_else(|| format!("no member called {name}"))
+}
+
 fn need_pool(rt: &Rt) -> Result<&PoolRun, String> {
     rt.pool
         .as_ref()
@@ -662,6 +694,7 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
                 minutes as f64 / 60.0,
                 std::slice::from_ref(&p.base_url),
                 &names(v, "want"),
+                Some(text(v, "person")).filter(|n| !n.is_empty()),
             )?;
             Ok(
                 json!({"code": code, "link": format!("barnraise://join?invite={code}"),
@@ -711,6 +744,100 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
                 .map_err(|e| e.message())?;
             Ok(json!({"ok": true}))
         }
+        "key-link" => {
+            let db = &need_pool(rt)?.pool.db;
+            let person = person_named(db, text(v, "person"))?;
+            db.link_key(num(v, "key_id", -1, i64::MAX)?, person)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"ok": true}))
+        }
+        "key-create-for" => {
+            let p = need_pool(rt)?;
+            let db = &p.pool.db;
+            let who = text(v, "person");
+            let person = person_named(db, who)?;
+            let name = format!("{who}-key");
+            let key = db
+                .create_key(&name, NewKey::default())
+                .map_err(|e| format!("cannot create key: {e}"))?;
+            if let Err(e) = db
+                .key_by_secret(&key)
+                .ok_or("key lost".to_string())
+                .and_then(|k| db.link_key(k.id, person).map_err(|e| e.to_string()))
+            {
+                db.revoke_key(&name);
+                return Err(e);
+            }
+            Ok(json!({"key": key, "name": name, "url": format!("{}/v1", p.base_url)}))
+        }
+        "key-unlink" => {
+            need_pool(rt)?
+                .pool
+                .db
+                .unlink_key(num(v, "key_id", -1, i64::MAX)?)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"ok": true}))
+        }
+        "person-merge" => {
+            let db = &need_pool(rt)?.pool.db;
+            let (from, to) = (
+                person_named(db, text(v, "from"))?,
+                person_named(db, text(v, "to"))?,
+            );
+            db.merge_people(from, to).map_err(|e| e.to_string())?;
+            Ok(json!({"ok": true}))
+        }
+        "ask-limit" => {
+            let t = ask_target(rt).map_err(|(_, e)| e)?;
+            if t.owner.is_some() {
+                return Err("the owner's key has no daily limit".into());
+            }
+            let tokens = num(v, "tokens", 0, i64::from(u32::MAX))?;
+            let client = tls::pinned_reqwest(&t.fp, 3.0, 30.0)?;
+            let r = client
+                .post(format!("{}/v1/barnraise/points/limit", t.url))
+                .bearer_auth(&t.key)
+                .json(&json!({ "tokens": tokens }))
+                .send()
+                .await
+                .map_err(|e| format!("cannot reach the pool: {e}"))?;
+            let ok = r.status().is_success();
+            let body: Value = r.json().await.unwrap_or(Value::Null);
+            if !ok {
+                return Err(body["error"]["message"]
+                    .as_str()
+                    .or_else(|| body["error"].as_str())
+                    .unwrap_or("the pool refused")
+                    .to_string());
+            }
+            Ok(json!({"ok": true, "bought": body["bought"], "points": body["points"]}))
+        }
+        "points-grant" => {
+            let p = need_pool(rt)?;
+            let points = v["points"]
+                .as_i64()
+                .filter(|n| n.abs() <= 1_000_000_000)
+                .ok_or("points: a whole number, positive to give or negative to take back")?;
+            let note = text(v, "note").chars().take(200).collect::<String>();
+            let key = num(v, "key_id", -1, i64::MAX)?;
+            p.pool
+                .points()
+                .apply(
+                    crate::points::Cmd::Grant { key, points, note },
+                    crate::util::now_ts(),
+                )
+                .map_err(refusal_text)?;
+            Ok(json!({"ok": true}))
+        }
+        "points-set" => {
+            let on = v["enabled"].as_bool().ok_or("enabled: true or false")?;
+            need_pool(rt)?
+                .pool
+                .points()
+                .apply(crate::points::Cmd::SetEnabled(on), crate::util::now_ts())
+                .map_err(refusal_text)?;
+            Ok(json!({"ok": true}))
+        }
         "key-revoke" => Ok(json!({"ok": need_pool(rt)?.pool.db.revoke_key(text(v, "name"))})),
         "member-remove" => Ok(json!({"ok": need_pool(rt)?.pool.db.remove_member(text(v, "name"))})),
         "join-code-create" => {
@@ -721,6 +848,7 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
                 joincode::lifetime().as_secs_f64() / 3600.0,
                 std::slice::from_ref(&p.base_url),
                 &names(v, "want"),
+                None,
             )?;
             let code = p.pool.issue_join_code(invite);
             Ok(json!({"code": code, "url": p.base_url,

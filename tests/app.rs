@@ -1487,3 +1487,193 @@ async fn my_machine_switches_flip_and_are_kept_in_the_config() {
         400
     );
 }
+
+#[tokio::test]
+async fn the_owner_links_a_guest_key_to_a_member_and_the_keys_table_says_so() {
+    let _g = serial();
+    let a = AppProc::start(free_port()).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": free_port()}),
+    )
+    .await;
+    // an invite naming a member makes that member; a key starts as a guest key
+    a.ok("invite", json!({"person": "bob"})).await;
+    a.ok("key-create", json!({"name": "bobs"})).await;
+    let key_id = async |a: &AppProc| {
+        let st = a.state().await;
+        let k = st["pool"]["keys"].as_array().unwrap().iter().cloned();
+        let k = k.into_iter().find(|k| k["name"] == "bobs").unwrap();
+        (k["id"].as_i64().unwrap(), k["linked_to"].clone())
+    };
+    let (id, linked) = key_id(&a).await;
+    assert_eq!(linked, Value::Null, "a new key is a guest key");
+    let people = a.state().await["pool"]["people"].clone();
+    assert!(
+        people
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "bob")
+    );
+
+    a.ok("key-link", json!({"key_id": id, "person": "bob"}))
+        .await;
+    assert_eq!(key_id(&a).await.1, "bob");
+    assert_eq!(
+        a.act("key-link", json!({"key_id": id, "person": "bob"}))
+            .await
+            .0,
+        400,
+        "a second link is refused"
+    );
+    assert_eq!(
+        a.act("key-link", json!({"key_id": id, "person": "nobody"}))
+            .await
+            .0,
+        400
+    );
+    a.ok("key-unlink", json!({"key_id": id})).await;
+    assert_eq!(key_id(&a).await.1, Value::Null);
+
+    // two members who are one person, merged
+    a.ok("invite", json!({"person": "bob-phone"})).await;
+    a.ok("person-merge", json!({"from": "bob-phone", "to": "bob"}))
+        .await;
+    let people = a.state().await["pool"]["people"].clone();
+    assert!(
+        !people
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "bob-phone")
+    );
+}
+
+#[tokio::test]
+async fn the_owner_creates_a_key_for_a_person_and_sees_the_secret_once() {
+    let _g = serial();
+    let a = AppProc::start(free_port()).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": free_port()}),
+    )
+    .await;
+    a.ok("invite", json!({"person": "cleo"})).await;
+    let made = a.ok("key-create-for", json!({"person": "cleo"})).await;
+    let secret = made["key"].as_str().unwrap().to_string();
+    assert!(secret.starts_with("br-"), "{made}");
+    let st = a.state().await;
+    let k = st["pool"]["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["linked_to"] == "cleo")
+        .unwrap()
+        .clone();
+    assert!(
+        k.to_string().contains("\"points\":{"),
+        "the new key is a member's key"
+    );
+    assert!(!st.to_string().contains(&secret), "only the hash is kept");
+    assert_eq!(
+        a.act("key-create-for", json!({"person": "cleo"})).await.0,
+        400,
+        "a person has one key"
+    );
+    assert_eq!(
+        a.act("key-create-for", json!({"person": "nobody"})).await.0,
+        400
+    );
+}
+
+#[tokio::test]
+async fn the_owner_grants_points_and_turns_them_off_and_the_keys_table_shows_them() {
+    let _g = serial();
+    let a = AppProc::start(free_port()).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": free_port()}),
+    )
+    .await;
+    a.ok("invite", json!({"person": "bob"})).await;
+    a.ok("key-create", json!({"name": "bobs"})).await;
+    a.ok("key-create", json!({"name": "visitor"})).await;
+    let key = async |a: &AppProc, name: &str| {
+        let st = a.state().await;
+        let keys = st["pool"]["keys"].as_array().unwrap().clone();
+        keys.into_iter().find(|k| k["name"] == name).unwrap()
+    };
+    let (bobs, visitor) = (
+        key(&a, "bobs").await["id"].clone(),
+        key(&a, "visitor").await["id"].clone(),
+    );
+    a.ok("key-link", json!({"key_id": bobs, "person": "bob"}))
+        .await;
+
+    // a guest key holds no points, and says so; a member's key starts at zero
+    assert_eq!(key(&a, "visitor").await["points"], Value::Null);
+    assert_eq!(key(&a, "bobs").await["points"]["balance"], 0);
+    assert_eq!(a.state().await["pool"]["points"]["enabled"], true);
+
+    a.ok(
+        "points-grant",
+        json!({"key_id": bobs, "points": 50, "note": "thanks"}),
+    )
+    .await;
+    assert_eq!(key(&a, "bobs").await["points"]["balance"], 50);
+    let expires = key(&a, "bobs").await["points"]["oldest_expiry"]
+        .as_f64()
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    assert!(
+        expires > now + 89.0 * 86400.0 && expires < now + 91.0 * 86400.0,
+        "expires in 90 days"
+    );
+
+    a.ok("points-grant", json!({"key_id": bobs, "points": -80}))
+        .await;
+    assert_eq!(
+        key(&a, "bobs").await["points"]["balance"],
+        0,
+        "taking back stops at zero"
+    );
+    assert_eq!(
+        a.act("points-grant", json!({"key_id": visitor, "points": 5}))
+            .await
+            .0,
+        400,
+        "a guest key cannot be granted points"
+    );
+
+    // off: shown as off, balances kept
+    a.ok("points-grant", json!({"key_id": bobs, "points": 7}))
+        .await;
+    a.ok("points-set", json!({"enabled": false})).await;
+    let st = a.state().await;
+    assert_eq!(st["pool"]["points"]["enabled"], false);
+    let bobs_now = key(&a, "bobs").await;
+    assert_eq!(
+        (
+            bobs_now["points"]["enabled"].clone(),
+            bobs_now["points"]["balance"].clone()
+        ),
+        (json!(false), json!(7))
+    );
+    a.ok("points-set", json!({"enabled": true})).await;
+    assert_eq!(a.state().await["pool"]["points"]["enabled"], true);
+
+    // owner actions need the session token like every other action
+    let r =
+        a.c.post(a.url("/api/do/points-set"))
+            .header("origin", format!("http://127.0.0.1:{}", a.port))
+            .json(&json!({"enabled": false}))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(a.state().await["pool"]["points"]["enabled"], true);
+}

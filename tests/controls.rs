@@ -1,5 +1,6 @@
 //! Auth on every hop, quotas, keep-local, owner controls, leaving (port of tests/test_controls.py).
 mod common;
+use barnraise::db::NewKey;
 use chrono::NaiveDate;
 use common::*;
 use serde_json::{Value, json};
@@ -119,7 +120,7 @@ async fn registration_needs_a_valid_single_use_invite() {
     };
     assert_eq!(post(body.clone()).await, 403);
     assert_eq!(post(json!({"name": "x", "url": "https://127.0.0.1:1", "fp": "a".repeat(64), "token": "t".repeat(30), "invite": "bri_forged"})).await, 403);
-    let inv = c.db.create_invite(1, 1.0, false).unwrap();
+    let inv = c.db.create_invite(1, 1.0, false, None).unwrap();
     let mut with = body.clone();
     with["invite"] = json!(inv);
     assert_eq!(post(with.clone()).await, 200);
@@ -129,9 +130,226 @@ async fn registration_needs_a_valid_single_use_invite() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_machine_joining_with_a_named_invite_belongs_to_that_member() {
+    let mut c = Cluster::new().await;
+    let named = c.db.create_invite(1, 1.0, false, Some("cleo")).unwrap();
+    let plain = c.db.create_invite(1, 1.0, false, None).unwrap();
+    let join = |name: &str, invite: &str| {
+        json!({"name": name, "url": "https://127.0.0.1:1", "fp": "a".repeat(64),
+               "token": "t".repeat(30), "invite": invite})
+    };
+    let port = c.port;
+    for (name, invite) in [("cleo-mac", &named), ("dev-box", &plain)] {
+        let r = raw(
+            port,
+            "POST",
+            "/pool/register",
+            Some(&join(name, invite)),
+            &[],
+        )
+        .await;
+        assert_eq!(r.0, 200);
+    }
+    let people = c.db.people();
+    let cleo = people.iter().find(|p| p.name == "cleo").unwrap().id;
+    assert_eq!(c.db.person_of_member("cleo-mac"), Some(cleo));
+    let dev = people.iter().find(|p| p.name == "dev-box").unwrap().id;
+    assert_eq!(
+        c.db.person_of_member("dev-box"),
+        Some(dev),
+        "else a person named after the machine"
+    );
+    assert!(people.iter().all(|p| p.name != "cleo-mac"));
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_key_passes_quota_and_routing_like_any_other() {
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    let secret =
+        c.db.create_key(
+            "linked",
+            NewKey {
+                daily_requests: 2,
+                ..NewKey::default()
+            },
+        )
+        .unwrap();
+    let id = c.db.key_by_secret(&secret).unwrap().id;
+    c.db.create_invite(1, 1.0, false, Some("cleo")).unwrap();
+    let cleo =
+        c.db.people()
+            .into_iter()
+            .find(|p| p.name == "cleo")
+            .unwrap()
+            .id;
+    c.db.link_key(id, cleo).unwrap();
+    let ask = async || c.request(&chat(), Some(&secret), &[]).await.0;
+    assert_eq!(ask().await, 200);
+    assert_eq!(ask().await, 200);
+    assert_eq!(ask().await, 429, "the daily request limit still applies");
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_reads_their_own_points_and_a_guest_key_is_told_it_has_none() {
+    let mut c = Cluster::new().await;
+    c.add("ann").await;
+    let ann = c.db.create_key("ann-key", NewKey::default()).unwrap();
+    let ann_id = c.db.key_by_secret(&ann).unwrap().id;
+    let person = c.db.person_of_member("ann").unwrap();
+    c.db.link_key(ann_id, person).unwrap();
+    let owner = c.db.reset_key("app", NewKey::default()).unwrap();
+    let get = |c: &Cluster, key: &str| {
+        let port = c.port;
+        let h = [("authorization", format!("Bearer {key}"))];
+        async move {
+            let (s, body) = raw(port, "GET", "/v1/barnraise/points", None, &h).await;
+            (
+                s,
+                serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+                body,
+            )
+        }
+    };
+    let (s, _, body) = get(&c, &c.key).await;
+    assert_eq!(s, 403);
+    assert!(contains(&body, b"guest key"));
+    assert_eq!(
+        get(&c, &owner).await.0,
+        403,
+        "the owner's key holds no points"
+    );
+    assert_eq!(get(&c, "br-nope").await.0, 401);
+
+    use barnraise::points::{Cmd, Outcome};
+    let granted = c.pool.points().apply(
+        Cmd::Grant {
+            key: ann_id,
+            points: 12,
+            note: "t".into(),
+        },
+        barnraise::util::now_ts(),
+    );
+    assert_eq!(granted, Ok(Outcome::Granted));
+    let (s, v, _) = get(&c, &ann).await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        (
+            v["balance"].clone(),
+            v["earned_today"].clone(),
+            v["enabled"].clone()
+        ),
+        (json!(12), json!(0), json!(true))
+    );
+    assert!(v["oldest_expiry"].as_u64().unwrap() > 0);
+
+    assert!(c.db.revoke_key("ann-key"));
+    assert_eq!(get(&c, &ann).await.0, 401, "a revoked key reads nothing");
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn points_buy_back_a_key_that_hit_its_daily_limit_and_every_refusal_has_its_code() {
+    use barnraise::points::{Cmd, PointsStore};
+    let mut c = Cluster::new().await;
+    c.add("ann").await;
+    // 20 tokens a day: two answers of 11 tokens pass it
+    let key =
+        c.db.create_key(
+            "ann-key",
+            NewKey {
+                daily_tokens: 20,
+                ..NewKey::default()
+            },
+        )
+        .unwrap();
+    let id = c.db.key_by_secret(&key).unwrap().id;
+    c.db.link_key(id, c.db.person_of_member("ann").unwrap())
+        .unwrap();
+    // the owner's key is limited on paper too, to show that the limit is skipped
+    let owner =
+        c.db.reset_key(
+            "app",
+            NewKey {
+                daily_tokens: 5,
+                daily_requests: 1,
+                ..NewKey::default()
+            },
+        )
+        .unwrap();
+    let grant = |n: i64| {
+        c.pool
+            .points()
+            .apply(
+                Cmd::Grant {
+                    key: id,
+                    points: n,
+                    note: "t".into(),
+                },
+                barnraise::util::now_ts(),
+            )
+            .unwrap();
+    };
+    let buy = |key: &str, tokens: i64| {
+        let port = c.port;
+        let h = [("authorization", format!("Bearer {key}"))];
+        let body = json!({ "tokens": tokens });
+        async move {
+            let (s, b) = raw(port, "POST", "/v1/barnraise/points/limit", Some(&body), &h).await;
+            (
+                s,
+                serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let ask = || async { c.request(&chat(), Some(&key), &[]).await.0 };
+    assert_eq!(ask().await, 200);
+    assert_eq!(ask().await, 200);
+    assert_eq!(ask().await, 429, "22 tokens used, the limit is 20");
+
+    // no points yet: 402, and nothing changes
+    assert_eq!(buy(&key, 20).await.0, 402);
+    assert_eq!(c.points_of(&key), 0);
+    assert_eq!(ask().await, 429);
+
+    grant(5);
+    let (s, v) = buy(&key, 20).await;
+    assert_eq!(
+        (s, v["bought"].clone(), v["points"].clone()),
+        (200, json!(20), json!(1))
+    );
+    assert_eq!(c.points_of(&key), 4, "one point for up to 500 tokens");
+    assert_eq!(
+        ask().await,
+        200,
+        "the raised limit lets the next request through"
+    );
+
+    // more than twice the daily limit in all: 422
+    assert_eq!(buy(&key, 21).await.0, 422);
+    assert_eq!(c.points_of(&key), 4);
+    // a guest key, the owner's key, and points off: 403
+    assert_eq!(buy(&c.key, 20).await.0, 403);
+    assert_eq!(buy(&owner, 20).await.0, 403);
+    c.db.set_enabled(false).unwrap();
+    assert_eq!(buy(&key, 1).await.0, 403);
+    c.db.set_enabled(true).unwrap();
+    assert_eq!(buy(&key, 0).await.0, 400, "a number of tokens is needed");
+    assert_eq!(buy("br-nope", 1).await.0, 401);
+
+    // the owner's key is never limited
+    for _ in 0..3 {
+        assert_eq!(c.request(&chat(), Some(&owner), &[]).await.0, 200);
+    }
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn expired_invite_rejected() {
     let mut c = Cluster::new().await;
-    let inv = c.db.create_invite(1, -1.0, false).unwrap();
+    let inv = c.db.create_invite(1, -1.0, false, None).unwrap();
     let body = json!({"name": "x", "url": "https://127.0.0.1:1", "fp": "a".repeat(64), "token": "t".repeat(30), "invite": inv});
     assert_eq!(
         raw(c.port, "POST", "/pool/register", Some(&body), &[])
@@ -146,7 +364,7 @@ async fn expired_invite_rejected() {
 async fn name_cannot_be_hijacked_without_its_token() {
     let mut c = Cluster::new().await;
     c.add("a").await;
-    let inv = c.db.create_invite(1, 1.0, false).unwrap();
+    let inv = c.db.create_invite(1, 1.0, false, None).unwrap();
     let body = json!({"name": "a", "url": "https://127.0.0.1:2", "fp": "b".repeat(64), "token": "z".repeat(30), "invite": inv});
     assert_eq!(
         raw(c.port, "POST", "/pool/register", Some(&body), &[])

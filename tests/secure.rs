@@ -186,7 +186,7 @@ fn make_agent(cfg: AgentCfg, id: &Identity) -> Arc<Agent> {
 async fn tunnel_agent(p: &Pooled, name: &str, own: bool) -> Tunnel {
     let backend = FakeBackend::new(name, BackendOpts::default()).await;
     let id = Identity::generate(&tls::default_sans()).unwrap();
-    let invite = p.db.create_invite(1, 1.0, own).unwrap();
+    let invite = p.db.create_invite(1, 1.0, own, None).unwrap();
     let cfg = agent_cfg(
         name,
         &backend.url(),
@@ -406,7 +406,7 @@ async fn man_in_the_middle_with_another_certificate_is_rejected_on_every_hop() {
     // hop 1: a member whose invite pins a different pool certificate (a MITM stands in the way)
     let other = Identity::generate(&tls::default_sans()).unwrap();
     let id = Identity::generate(&tls::default_sans()).unwrap();
-    let invite = p.db.create_invite(1, 1.0, false).unwrap();
+    let invite = p.db.create_invite(1, 1.0, false, None).unwrap();
     let a = make_agent(
         agent_cfg(
             "a",
@@ -473,7 +473,7 @@ async fn man_in_the_middle_with_another_certificate_is_rejected_on_every_hop() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_used_invite_cannot_be_replayed() {
     let mut p = Pooled::https().await;
-    let invite = p.db.create_invite(1, 1.0, false).unwrap();
+    let invite = p.db.create_invite(1, 1.0, false, None).unwrap();
     let (i1, i2) = (
         Identity::generate(&tls::default_sans()).unwrap(),
         Identity::generate(&tls::default_sans()).unwrap(),
@@ -520,7 +520,7 @@ async fn a_used_invite_cannot_be_replayed() {
         "a new certificate without an invite must be refused"
     );
     assert_eq!(p.db.member("a").unwrap().fp, i1.fp);
-    let fresh = p.db.create_invite(1, 1.0, false).unwrap();
+    let fresh = p.db.create_invite(1, 1.0, false, None).unwrap();
     again.cfg.lock().unwrap().invite_secret = Some(fresh);
     assert!(
         again.register_once().await,

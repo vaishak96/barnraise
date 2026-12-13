@@ -287,6 +287,43 @@ async fn cli_end_to_end_state() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cli_links_a_key_to_the_member_an_invite_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("h");
+    let bin = env!("CARGO_BIN_EXE_barnraise");
+    let run = |args: &[&str]| {
+        let o = Command::new(bin)
+            .env("BARNRAISE_HOME", &home)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).to_string(),
+        )
+    };
+    assert!(run(&["init", "--name", "testpool"]).0);
+    assert!(
+        !run(&["keys", "link", "1", "bob"]).0,
+        "no such key or member yet"
+    );
+    run(&["keys", "create", "bobs-key"]);
+    let (ok, code) = run(&[
+        "invite",
+        "--person",
+        "bob",
+        "--url",
+        "https://10.0.0.5:8740",
+    ]);
+    assert!(ok && code.trim().starts_with("br1_"));
+    assert!(run(&["keys", "link", "1", "bob"]).1.contains("linked"));
+    assert!(run(&["keys"]).1.contains("member bob"));
+    assert!(!run(&["keys", "link", "1", "bob"]).0, "already linked");
+    assert!(run(&["keys", "unlink", "1"]).1.contains("unlinked"));
+    assert!(!run(&["keys"]).1.contains("member bob"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cli_leave_without_running_agent() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("h");
@@ -380,4 +417,66 @@ fn an_old_agents_info_still_parses_and_a_new_one_carries_the_new_facts() {
         (p.chip.as_deref(), p.free_disk_gb),
         (Some("Apple M2"), Some(100.0))
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_lists_grants_and_switches_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("h");
+    let bin = env!("CARGO_BIN_EXE_barnraise");
+    let run = |args: &[&str]| {
+        let o = Command::new(bin)
+            .env("BARNRAISE_HOME", &home)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).to_string(),
+        )
+    };
+    assert!(run(&["init", "--name", "testpool"]).0);
+    run(&["keys", "create", "bobs-key"]);
+    run(&["keys", "create", "visitor"]);
+    run(&[
+        "invite",
+        "--person",
+        "bob",
+        "--url",
+        "https://10.0.0.5:8740",
+    ]);
+    assert!(run(&["keys", "link", "1", "bob"]).0);
+
+    let (ok, listing) = run(&["points"]);
+    assert!(ok && listing.contains("points are on"), "{listing}");
+    assert!(
+        listing.contains("bobs-key") && !listing.contains("visitor"),
+        "only members' keys hold points: {listing}"
+    );
+    assert!(
+        run(&["points", "grant", "bobs-key", "40"])
+            .1
+            .contains("granted")
+    );
+    assert!(
+        run(&["points", "list"])
+            .1
+            .lines()
+            .any(|l| l.contains("bobs-key") && l.contains("40"))
+    );
+    assert!(run(&["points", "grant", "bobs-key", "-100"]).0);
+    assert!(
+        run(&["points", "list"])
+            .1
+            .lines()
+            .any(|l| l.contains("bobs-key") && l.contains(" 0 "))
+    );
+    assert!(
+        !run(&["points", "grant", "visitor", "5"]).0,
+        "a guest key has no points"
+    );
+    assert!(run(&["points", "off"]).1.contains("off"));
+    assert!(run(&["points"]).1.contains("points are off"));
+    assert!(run(&["points", "on"]).1.contains("on"));
+    assert!(run(&["points"]).1.contains("points are on"));
 }

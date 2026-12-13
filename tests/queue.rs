@@ -26,18 +26,22 @@ impl Api {
     }
 
     async fn chat_as(&self, key: Option<&str>) -> Resp {
-        let r = self
+        self.chat_with(key, &[]).await
+    }
+
+    async fn chat_with(&self, key: Option<&str>, headers: &[(&str, &str)]) -> Resp {
+        let mut r = self
             .http
             .post(format!(
                 "http://127.0.0.1:{}/v1/chat/completions",
                 self.port
             ))
             .bearer_auth(key.unwrap_or(&self.key))
-            .json(&chat())
-            .send()
-            .await
-            .unwrap();
-        collect(r).await
+            .json(&chat());
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        collect(r.send().await.unwrap()).await
     }
 
     async fn chat(&self) -> Resp {
@@ -53,6 +57,33 @@ fn busy(delay: f64) -> AddOpts {
             ..Default::default()
         },
         ..Default::default()
+    }
+}
+
+/// Wait (up to 5 s) until `ready` holds; a race on a fixed sleep proves nothing under load.
+async fn until(what: &str, ready: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if ready() {
+            return;
+        }
+        sleep(10).await;
+    }
+    panic!("gave up waiting for {what}");
+}
+
+/// The `n`th request (from 0) of a run has been sent: the first holds the only place, each
+/// later one is waiting in the queue behind it.
+async fn is_placed_or_queued(c: &Cluster, n: usize) {
+    if n == 0 {
+        until("the first request to be running", || {
+            c.members["a"].agent.in_flight() == 1
+        })
+        .await;
+    } else {
+        until("the request to join the queue", || {
+            c.pool.queue_depth() >= n
+        })
+        .await;
     }
 }
 
@@ -159,21 +190,24 @@ async fn two_keys_share_a_busy_member_fairly() {
     let done = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
     let mut tasks = vec![];
     // the heavy key queues four jobs first, then the light key arrives with two
-    for (label, key) in [
+    for (n, (label, key)) in [
         ("A", None),
         ("A", None),
         ("A", None),
         ("A", None),
         ("B", Some(key_b.clone())),
         ("B", Some(key_b.clone())),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let (api, done) = (api.clone(), done.clone());
         tasks.push(tokio::spawn(async move {
             let r = api.chat_as(key.as_deref()).await;
             assert_eq!(r.0, 200);
             done.lock().unwrap().push(label);
         }));
-        sleep(60).await;
+        is_placed_or_queued(&c, n).await;
     }
     for t in tasks {
         t.await.unwrap();
@@ -279,5 +313,199 @@ async fn a_404_leaves_a_no_machine_wait_whether_the_model_is_too_big_or_unknown(
         got,
         [("m1", WaitKind::NoMachine), ("ghost", WaitKind::NoMachine)]
     );
+    c.close().await;
+}
+
+/// A member called `name` with a key and `points` points.
+fn member_with_points(c: &Cluster, name: &str, points: i64) -> String {
+    use barnraise::points::Cmd;
+    c.db.create_invite(1, 1.0, false, Some(name)).unwrap();
+    let key =
+        c.db.create_key(&format!("{name}-key"), NewKey::default())
+            .unwrap();
+    let id = c.db.key_by_secret(&key).unwrap().id;
+    let person =
+        c.db.people()
+            .into_iter()
+            .find(|p| p.name == name)
+            .unwrap()
+            .id;
+    c.db.link_key(id, person).unwrap();
+    c.pool
+        .points()
+        .apply(
+            Cmd::Grant {
+                key: id,
+                points,
+                note: "test".into(),
+            },
+            barnraise::util::now_ts(),
+        )
+        .unwrap();
+    key
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_spends_points_is_served_ahead_of_normal_requests_queued_earlier() {
+    let mut c = Cluster::new().await;
+    c.add_with("a", busy(0.25)).await;
+    c.pool.set_queue(16, Duration::from_secs(20));
+    let pat = member_with_points(&c, "pat", 12);
+    c.refresh().await;
+    let api = Api::of(&c);
+    let done = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mut tasks = vec![];
+    // a normal key queues four requests, then pat asks three times for priority
+    let plan: Vec<(String, Option<String>, bool)> = (1..=4)
+        .map(|i| (format!("A{i}"), None, false))
+        .chain((1..=3).map(|i| (format!("P{i}"), Some(pat.clone()), true)))
+        .collect();
+    for (n, (label, key, priority)) in plan.into_iter().enumerate() {
+        let (api, done) = (api.clone(), done.clone());
+        tasks.push(tokio::spawn(async move {
+            let h: &[(&str, &str)] = if priority {
+                &[("x-barnraise-priority", "1")]
+            } else {
+                &[]
+            };
+            let r = api.chat_with(key.as_deref(), h).await;
+            assert_eq!(r.0, 200);
+            done.lock().unwrap().push(label);
+            r.1.get("x-barnraise-priority").cloned()
+        }));
+        is_placed_or_queued(&c, n).await;
+    }
+    let mut said = vec![];
+    for t in tasks {
+        said.push(t.await.unwrap());
+    }
+    let order = done.lock().unwrap().clone();
+    let at = |l: &str| order.iter().position(|x| x == l).unwrap();
+    assert!(
+        at("P3") < at("A3"),
+        "priority requests go before normal ones queued earlier: {order:?}"
+    );
+    assert!(
+        said[..4].iter().all(Option::is_none),
+        "no header asked, none answered"
+    );
+    assert!(
+        said[4..].iter().all(|s| s.as_deref() == Some("used")),
+        "{said:?}"
+    );
+    assert_eq!(
+        c.points_of(&pat),
+        6,
+        "three served requests burned two points each"
+    );
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_priority_request_that_times_out_in_the_queue_gets_its_points_back() {
+    let mut c = Cluster::new().await;
+    c.add_with("a", busy(2.0)).await;
+    c.pool.set_queue(16, Duration::from_millis(600));
+    let pat = member_with_points(&c, "pat", 10);
+    c.refresh().await;
+    let api = Api::of(&c);
+    let running = {
+        let api = api.clone();
+        tokio::spawn(async move { api.chat().await.0 })
+    };
+    sleep(200).await;
+    let r = api
+        .chat_with(Some(&pat), &[("x-barnraise-priority", "1")])
+        .await;
+    assert_eq!(r.0, 503, "nobody became free in time");
+    assert_eq!(
+        c.points_of(&pat),
+        10,
+        "the two points burned for the wait came back"
+    );
+    running.await.unwrap();
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_priority_header_says_why_priority_was_not_used() {
+    use barnraise::points::PointsStore;
+    let mut c = Cluster::new().await;
+    c.add_with("a", busy(0.3)).await;
+    c.pool.set_queue(16, Duration::from_secs(20));
+    let rich = member_with_points(&c, "rich", 10);
+    let poor = member_with_points(&c, "poor", 1);
+    let owner = c.db.reset_key("app", NewKey::default()).unwrap();
+    c.refresh().await;
+    let api = Api::of(&c);
+    let ask = |key: String| {
+        let api = api.clone();
+        async move {
+            let r = api
+                .chat_with(Some(&key), &[("x-barnraise-priority", "1")])
+                .await;
+            assert_eq!(r.0, 200);
+            r.1.get("x-barnraise-priority").cloned()
+        }
+    };
+    // each request below has to queue: keep the machine busy before it
+    let hold = || {
+        let api = api.clone();
+        tokio::spawn(async move {
+            api.chat().await;
+        })
+    };
+    let mut held = vec![];
+    for (key, why, expect) in [
+        (c.key.clone(), "a guest key", "unavailable"),
+        (poor.clone(), "fewer than 2 points", "unavailable"),
+        (owner.clone(), "the owner's key, free", "used"),
+    ] {
+        held.push(hold());
+        until("the machine to be busy", || {
+            c.members["a"].agent.in_flight() == 1
+        })
+        .await;
+        assert_eq!(ask(key).await.as_deref(), Some(expect), "{why}");
+    }
+    assert_eq!(c.points_of(&poor), 1, "nothing was burned");
+    c.db.set_enabled(false).unwrap();
+    for (key, why, expect) in [
+        (rich.clone(), "points off", "off"),
+        (
+            owner.clone(),
+            "the owner keeps weight 4 with points off",
+            "used",
+        ),
+    ] {
+        held.push(hold());
+        until("the machine to be busy", || {
+            c.members["a"].agent.in_flight() == 1
+        })
+        .await;
+        assert_eq!(ask(key).await.as_deref(), Some(expect), "{why}");
+    }
+    assert_eq!(c.points_of(&rich), 10);
+    for h in held {
+        h.await.unwrap();
+    }
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_asks_for_priority_and_is_placed_at_once_says_unused_and_burns_nothing() {
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    let rich = member_with_points(&c, "rich", 10);
+    c.refresh().await;
+    let r = Api::of(&c)
+        .chat_with(Some(&rich), &[("x-barnraise-priority", "1")])
+        .await;
+    assert_eq!(r.0, 200);
+    assert_eq!(
+        r.1.get("x-barnraise-priority").map(String::as_str),
+        Some("unused")
+    );
+    assert_eq!(c.points_of(&rich), 10, "nothing was burned");
     c.close().await;
 }
