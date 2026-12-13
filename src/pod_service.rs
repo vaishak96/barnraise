@@ -2,6 +2,7 @@
 //! and starts a download when the owner says "Load it" (spec 14, module 3).
 
 use crate::link;
+use crate::pod::Reason;
 use crate::pod::{
     BackendKind, Cfg, Input, MachineFacts, ModelFact, PodCard, Pulling, Seen, Suggestion, Wait,
     advise, card, dismissed, shown,
@@ -64,6 +65,79 @@ pub struct PodView {
     pub loading: Vec<Loading>,
     /// Machines whose member has not allowed downloads.
     pub cannot_load: Vec<String>,
+}
+
+impl LoadError {
+    /// What the owner reads when "Load it" does not work.
+    pub fn message(&self) -> String {
+        match self {
+            LoadError::UnknownSuggestion => {
+                "That suggestion is out of date: the pool no longer makes it. Look at the card again.".into()
+            }
+            LoadError::MachineGone => "That machine has left the pool.".into(),
+            LoadError::Refused(why) => format!("The machine said no: {why}"),
+            LoadError::Unreachable => "The machine did not answer.".into(),
+        }
+    }
+}
+
+impl PodView {
+    /// The Pod card as JSON for the app. Members get the card without suggestions or progress.
+    pub fn to_json(&self, address: &str, with_suggestions: bool) -> serde_json::Value {
+        use serde_json::json;
+        let gib = |b: u64| (b as f64 / GIB * 10.0).round() / 10.0;
+        let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
+        let c = &self.card;
+        let mut j = json!({
+            "address": address, "machines": c.machines,
+            "total_mem_gb": gib(c.total_mem), "free_mem_gb": gib(c.free_mem),
+            "memory_note": match c.hiding_memory {
+                0 => String::new(),
+                1 => "1 machine hides memory".to_string(),
+                n => format!("{n} machines hide memory"),
+            },
+            "models": c.models.iter().map(|m| json!({"name": m.name, "machines": m.machines, "loaded": m.loaded})).collect::<Vec<_>>(),
+            "queue_depth": c.queue_depth, "cannot_load": self.cannot_load,
+        });
+        if with_suggestions {
+            j["suggestions"] = self
+                .suggestions
+                .iter()
+                .map(|s| {
+                    let mut text = format!("Load {} on {}? ", s.model, s.machine);
+                    text += &match s.reason {
+                        Reason::NoMachine => "No machine can serve it now.".to_string(),
+                        Reason::Waited => format!(
+                            "{} for it waited up to {} s in the last 10 minutes.",
+                            if s.waits == 1 {
+                                "1 request".to_string()
+                            } else {
+                                format!("{} requests", s.waits)
+                            },
+                            s.longest_s.round()
+                        ),
+                    };
+                    text += &format!(" Download {}.", gb(s.bytes));
+                    if let Some(d) = s.needs_disk {
+                        text += &format!(" Needs about {} of free disk space.", gb(d));
+                    }
+                    if let Some(m) = s.needs_mem {
+                        text += &format!(" Needs about {} of free memory.", gb(m));
+                    }
+                    json!({"id": s.id, "machine": s.machine, "model": s.model, "text": text})
+                })
+                .collect();
+            j["loading"] = self
+                .loading
+                .iter()
+                .map(|l| {
+                    json!({"machine": l.machine, "model": l.model,
+                                "pct": (l.completed * 100).checked_div(l.total).unwrap_or(0)})
+                })
+                .collect();
+        }
+        j
+    }
 }
 
 pub struct PodService {
@@ -354,6 +428,18 @@ impl Pool {
         self.pod.view(&facts(self), self.queue_depth())
     }
 
+    /// The Pod card for member screens: no suggestions, and nothing is marked shown.
+    pub fn pod_card_json(&self) -> serde_json::Value {
+        let facts = facts(self);
+        PodView {
+            card: card(&facts, self.queue_depth()),
+            suggestions: vec![],
+            loading: vec![],
+            cannot_load: vec![],
+        }
+        .to_json("", false)
+    }
+
     pub async fn pod_load(&self, id: &str) -> Result<(), LoadError> {
         self.pod.load(id, &facts(self), &PoolPuller(self)).await
     }
@@ -598,5 +684,54 @@ mod tests {
         let mut ms = pair();
         ms[1].can_pull = false;
         assert_eq!(s.view(&ms, 0).cannot_load, ["small"]);
+    }
+
+    #[test]
+    fn the_json_says_it_in_plain_words_and_members_get_no_suggestions() {
+        let (s, clock, _) = svc();
+        s.record_wait(Wait {
+            model: "q:4b".into(),
+            waited_s: 38.0,
+            at: clock.now() - 5.0,
+            kind: WaitKind::Queued,
+        });
+        let hides = |name: &str, can_pull: bool| MachineFacts {
+            free_mem: None,
+            total_mem: None,
+            free_disk: None,
+            can_pull,
+            ..machine(name, &[])
+        };
+        let ms = vec![
+            machine("big", &["q:4b"]),
+            hides("small", true),
+            hides("shy", false),
+        ];
+        let v = s.view(&ms, 2);
+        let j = v.to_json("https://pool:8740", true);
+        assert_eq!(j["address"], "https://pool:8740");
+        assert_eq!(
+            (j["machines"].as_u64(), j["queue_depth"].as_u64()),
+            (Some(3), Some(2))
+        );
+        assert_eq!(
+            (j["total_mem_gb"].as_f64(), j["free_mem_gb"].as_f64()),
+            (Some(32.0), Some(16.0))
+        );
+        assert_eq!(j["memory_note"], "2 machines hide memory");
+        assert_eq!(j["cannot_load"], serde_json::json!(["shy"]));
+        assert_eq!(
+            j["models"],
+            serde_json::json!([{"name": "q:4b", "machines": 1, "loaded": 0}])
+        );
+        assert_eq!(
+            j["suggestions"][0]["text"],
+            "Load q:4b on small? 1 request for it waited up to 38 s in the last 10 minutes. \
+             Download 4.0 GB. Needs about 5.5 GB of free disk space. Needs about 5.7 GB of free memory."
+        );
+        assert_eq!(j["suggestions"][0]["machine"], "small");
+        let member = v.to_json("https://pool:8740", false);
+        assert!(member.get("suggestions").is_none() && member.get("loading").is_none());
+        assert_eq!(member["machines"], 3);
     }
 }

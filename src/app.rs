@@ -195,6 +195,7 @@ async fn poolview(State(a): S, h: HeaderMap) -> Response {
         let mut s = p.pool.snapshot();
         s["url"] = json!(p.base_url);
         s["mode"] = json!(p.mode);
+        s["pod"] = p.pool.pod_view().to_json(&p.base_url, true);
         return js(200, &json!({"role": "owner", "pool": s}));
     }
     let Some(r) = &rt.agent else {
@@ -548,6 +549,7 @@ async fn view(rt: &Rt, tally: (f64, i64)) -> Value {
         s["url"] = json!(p.base_url);
         s["mode"] = json!(p.mode);
         s["port"] = json!(p.port);
+        s["pod"] = p.pool.pod_view().to_json(&p.base_url, true);
         s
     });
     let agent = match &rt.agent {
@@ -681,6 +683,29 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
                 .create_key(n, k)
                 .map_err(|e| format!("cannot create key: {e}"))?;
             Ok(json!({"key": key, "name": n, "url": format!("{}/v1", p.base_url)}))
+        }
+        "pod-load" => {
+            let p = need_pool(rt)?;
+            p.pool
+                .pod_load(text(v, "id"))
+                .await
+                .map_err(|e| e.message())?;
+            Ok(json!({"ok": true}))
+        }
+        "pod-hide" => {
+            need_pool(rt)?
+                .pool
+                .pod_hide(text(v, "id"))
+                .map_err(|e| e.message())?;
+            Ok(json!({"ok": true}))
+        }
+        "pod-stop" => {
+            need_pool(rt)?
+                .pool
+                .pod_stop(text(v, "machine"))
+                .await
+                .map_err(|e| e.message())?;
+            Ok(json!({"ok": true}))
         }
         "key-revoke" => Ok(json!({"ok": need_pool(rt)?.pool.db.revoke_key(text(v, "name"))})),
         "member-remove" => Ok(json!({"ok": need_pool(rt)?.pool.db.remove_member(text(v, "name"))})),

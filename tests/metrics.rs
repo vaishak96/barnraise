@@ -173,3 +173,79 @@ async fn a_failing_member_shows_errors() {
     assert!(metric(&t, "barnraise_member_errors_total{member=\"flaky\"}") >= 1.0);
     c.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pod_suggestions_are_counted_once_per_shown_loaded_and_hidden() {
+    use barnraise::pod::{Wait, WaitKind};
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    for name in ["b", "c"] {
+        let o = AddOpts {
+            backend: BackendOpts {
+                has: vec!["other"],
+                ..BackendOpts::default()
+            },
+            ..AddOpts::default()
+        };
+        c.add_with(name, o).await;
+    }
+    *c.pool.metrics_token.lock().unwrap() = "bra_metrics_test".into();
+    c.refresh().await;
+    let slow = || Wait {
+        model: "m1".into(),
+        waited_s: 30.0,
+        at: barnraise::util::now_ts(),
+        kind: WaitKind::Queued,
+    };
+    c.pool.pod().record_wait(slow());
+    let first = c.pool.pod_view().suggestions;
+    assert_eq!(first.len(), 1, "{first:?}");
+    c.pool.pod_load(&first[0].id).await.unwrap();
+    // b is downloading; the demand still stands, so the next machine is suggested
+    c.refresh().await;
+    let second = c.pool.pod_view().suggestions;
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert_ne!(second[0].machine, first[0].machine);
+    c.pool.pod_hide(&second[0].id).unwrap();
+    let t = scrape(&c, Some("bra_metrics_test")).await.1;
+    assert_exposition(&t);
+    let n = |o: &str| {
+        metric(
+            &t,
+            &format!("barnraise_pod_suggestions_total{{outcome=\"{o}\"}}"),
+        )
+    };
+    assert_eq!((n("shown"), n("loaded"), n("hidden")), (2.0, 1.0, 1.0));
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_member_overview_has_the_pod_card_but_no_suggestion_and_shows_none() {
+    use barnraise::pod::{Wait, WaitKind};
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    let o = AddOpts {
+        backend: BackendOpts {
+            has: vec!["other"],
+            ..BackendOpts::default()
+        },
+        ..AddOpts::default()
+    };
+    c.add_with("b", o).await;
+    c.refresh().await;
+    c.pool.pod().record_wait(Wait {
+        model: "m1".into(),
+        waited_s: 30.0,
+        at: barnraise::util::now_ts(),
+        kind: WaitKind::Queued,
+    });
+    let pod = c.pool.overview_for("a")["pod"].clone();
+    assert_eq!(pod["machines"], 2, "{pod}");
+    assert!(pod.get("suggestions").is_none(), "{pod}");
+    assert_eq!(
+        c.pool.pod().counts().0,
+        0,
+        "a member's view shows nothing to the owner"
+    );
+    c.close().await;
+}

@@ -165,7 +165,30 @@ function startPool(v) {
     h('div', { class: 'hint' }, 'In LAN and Internet modes the pool listens on the network over HTTPS (TLS 1.3, certificate pinned by every invite). Loopback is the default for a reason: only widen it on purpose.'));
 }
 
+// The Pod card: the pool as one computer, then what the pool suggests the owner load.
+function podCard(pod) {
+  const mem = pod.free_mem_gb != null && pod.total_mem_gb > 0 ? `${pod.free_mem_gb} GB free of ${pod.total_mem_gb} GB` : 'memory not shared';
+  const out = h('div', { class: 'card pod' },
+    h('div', {}, h('b', {}, 'Pod card'), '  ', h('span', { class: 'dim' }, 'this pool as one computer')),
+    kv([
+      ['address', h('span', { class: 'on' }, pod.address + '/v1')],
+      ['machines', `${pod.machines}, ${mem}${pod.memory_note ? ' (' + pod.memory_note + ')' : ''}`],
+      ['models', pod.models.length ? pod.models.map(m => h('div', {}, `${m.name}: on ${m.machines} machine${m.machines === 1 ? '' : 's'}${m.loaded ? ', loaded on ' + m.loaded : ''}`)) : 'none yet'],
+      ['waiting now', String(pod.queue_depth)],
+    ]));
+  if ((pod.cannot_load || []).length) out.append(h('div', { class: 'hint' }, 'Cannot load models here (the member has not allowed it): ' + pod.cannot_load.join(', ')));
+  (pod.loading || []).forEach(l => out.append(h('div', { class: 'row' },
+    `Loading ${l.model} on ${l.machine}: ${l.pct}% `, bar(l.pct, 100), ' ',
+    btn('Stop', () => go(() => call('pod-stop', { machine: l.machine }))))));
+  (pod.suggestions || []).forEach(s => out.append(h('div', { class: 'warn pod-suggest' },
+    h('div', {}, s.text),
+    h('div', { class: 'row' }, btn('Load it', () => go(() => call('pod-load', { id: s.id }))), ' ',
+      btn('Not now', () => go(() => call('pod-hide', { id: s.id })))))));
+  return out;
+}
+
 function poolView(v) {
+  const podBox = h('div');
   const head = h('div', { class: 'card' });
   const keyOut = h('div');
   const kname = h('input', { type: 'text', placeholder: 'e.g. laptop-app', maxlength: '40' });
@@ -179,7 +202,7 @@ function poolView(v) {
     conf.append(h('div', { class: 'err' }, msg, ' ', btn(yes, () => { conf.textContent = ''; go(fn); }), ' ', btn('Cancel', () => { conf.textContent = ''; })));
     conf.scrollIntoView({ block: 'nearest' });
   };
-  v.append(head, conf, stepBox,
+  v.append(podBox, head, conf, stepBox,
     h('h2', {}, 'Live activity'), today, live, h('h2', {}, 'Machines'), mem, h('h2', {}, 'Stats per machine'), statBox, keys,
     h('details', { class: 'card' }, h('summary', {}, 'Make a key for an app'),
       h('div', { class: 'hint' }, 'A key lets a program (or a friend on the Ask tab) use this pool. It is shown once.'),
@@ -198,6 +221,8 @@ function poolView(v) {
   return () => {
     const p = S.pool; if (!p) return;
     steps(stepBox);
+    podBox.textContent = '';
+    if (p.pod) podBox.append(podCard(p.pod));
     head.textContent = '';
     head.append(h('div', {}, h('span', { class: 'on' }, p.pool), '  ', h('span', { class: 'dim' }, p.mode === 'local' ? 'this machine only' : p.mode)),
       h('div', {}, 'Address: ', h('span', { class: 'on' }, p.url + '/v1')),

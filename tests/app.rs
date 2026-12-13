@@ -1348,3 +1348,85 @@ async fn my_machine_shows_exactly_what_it_tells_the_pool_and_the_owner_can_say_n
         assert_eq!(stat["hardware"].is_null(), !share, "{stat}");
     }
 }
+
+#[tokio::test]
+async fn the_owner_state_has_a_pod_card_and_no_suggestion_at_rest() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let a = AppProc::start(free_port()).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": free_port()}),
+    )
+    .await;
+    let mut members = vec![];
+    for name in ["east", "west"] {
+        let b = AppProc::start(free_port()).await;
+        let code = a.ok("invite", json!({"own": false})).await["code"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        b.ok(
+            "join",
+            json!({"invite": code, "name": name, "backend": fb.url(), "models": ["m1"]}),
+        )
+        .await;
+        members.push(b);
+    }
+    until(30, "the card lists both machines", async || {
+        a.state().await["pool"]["pod"]["models"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|m| m["name"] == "m1" && m["machines"] == 2))
+    })
+    .await;
+    let pod = a.state().await["pool"]["pod"].clone();
+    assert_eq!(pod["machines"], 2, "{pod}");
+    assert!(pod["total_mem_gb"].as_f64().unwrap() > 0.0, "{pod}");
+    assert_eq!(pod["suggestions"], json!([]));
+    assert_eq!(pod["loading"], json!([]));
+    assert!(
+        pod["address"].as_str().unwrap().starts_with("http"),
+        "{pod}"
+    );
+}
+
+#[tokio::test]
+async fn pod_actions_keep_csrf_and_origin_rules_and_a_stale_card_gets_a_plain_message() {
+    let _g = serial();
+    let a = AppProc::start(free_port()).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": free_port()}),
+    )
+    .await;
+    for act in ["pod-load", "pod-hide", "pod-stop"] {
+        let r =
+            a.c.post(a.url(&format!("/api/do/{act}")))
+                .header("origin", format!("http://127.0.0.1:{}", a.port))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(r.status(), 403, "{act}: no csrf token");
+        let r =
+            a.c.post(a.url(&format!("/api/do/{act}")))
+                .header("origin", "http://evil.example")
+                .header("x-csrf-token", &a.csrf)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(r.status(), 403, "{act}: foreign origin");
+    }
+    for act in ["pod-load", "pod-hide"] {
+        let (s, v) = a.act(act, json!({"id": "0000000000000000"})).await;
+        assert_eq!(s, 400, "{act}");
+        assert!(v["error"].as_str().unwrap().contains("out of date"), "{v}");
+    }
+    let (s, v) = a.act("pod-stop", json!({"machine": "nobody"})).await;
+    assert_eq!(s, 400);
+    assert!(
+        v["error"].as_str().unwrap().contains("left the pool"),
+        "{v}"
+    );
+}

@@ -1,6 +1,6 @@
 # pod-06 Pod card and suggestion card in the app
 
-Size M (2 d) | Depends on: pod-05 | Status: todo
+Size M (2 d) | Depends on: pod-05 | Status: done
 
 ## Why
 The **owner** sees the **virtual pod** as one computer in the **Pod card** and answers each **placement suggestion** with "Load it" or "Not now".

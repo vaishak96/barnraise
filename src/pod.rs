@@ -118,8 +118,9 @@ pub struct Suggestion {
     pub needs_disk: Option<u64>,
     /// Free memory the model would need, when the machine hides its own.
     pub needs_mem: Option<u64>,
-    /// Waits in the window that asked for this model.
+    /// Waits in the window that asked for this model, and the longest of them in seconds.
     pub waits: u32,
+    pub longest_s: f64,
 }
 
 /// Can `m` be asked to download `model`? `Some((needs_disk, needs_mem))` says what a machine that
@@ -162,6 +163,7 @@ fn candidate(
 /// Waits that count: longer than the trigger, or a `NoMachine` wait at any length.
 struct Demand {
     seconds: f64,
+    longest_s: f64,
     waits: u32,
     no_machine: bool,
 }
@@ -174,10 +176,12 @@ pub fn advise(input: &Input, now: f64) -> Vec<Suggestion> {
         if no_machine || w.waited_s > cfg.wait_trigger_s {
             let d = demand.entry(&w.model).or_insert(Demand {
                 seconds: 0.0,
+                longest_s: 0.0,
                 waits: 0,
                 no_machine: false,
             });
             d.seconds += w.waited_s;
+            d.longest_s = d.longest_s.max(w.waited_s);
             d.waits += 1;
             d.no_machine |= no_machine;
         }
@@ -249,6 +253,7 @@ pub fn advise(input: &Input, now: f64) -> Vec<Suggestion> {
             needs_disk,
             needs_mem,
             waits: d.waits,
+            longest_s: d.longest_s,
         });
     }
     out

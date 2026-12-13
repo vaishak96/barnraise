@@ -948,7 +948,8 @@ impl Pool {
             .collect();
         json!({"pool": snap["pool"], "machines": machines, "models": self.models(false),
                "today": {"requests": requests, "tokens": tokens},
-               "mine": {"requests": mine.requests, "tokens": mine.tokens}, "activity": feed})
+               "mine": {"requests": mine.requests, "tokens": mine.tokens}, "activity": feed,
+               "pod": self.pod_card_json()})
     }
 
     // ---- dashboard snapshot -----------------------------------------
