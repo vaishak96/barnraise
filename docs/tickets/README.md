@@ -24,7 +24,7 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [points-07](points-07-priority.md) | Priority: header, burn, refund, weights | points-03, points-05 | M | done |
 | [points-08](points-08-daily-limit-purchase.md) | Daily limit purchase | points-05 | S | done |
 | [points-09](points-09-points-e2e.md) | E2E: this Mac plus 4 simulated machines | points-07, points-08 | S | done |
-| [points-10](points-10-points-simulation.md) | Simulation checks and golden file (points) | points-07, points-08, pod-08 | M | todo |
+| [points-10](points-10-points-simulation.md) | Simulation checks and golden file (points) | points-07, points-08, pod-08 | M | done |
 | [points-11](points-11-points-docs.md) | Docs, spec amendments, release notes (points) | points-09, points-10 | S | todo |
 
 Total: pod 13.5 d, points 13.5 d, 27 d.
