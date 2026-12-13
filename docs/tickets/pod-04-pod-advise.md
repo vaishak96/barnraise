@@ -1,6 +1,6 @@
 # pod-04 Pure pod module: advise, shown, dismissed, card
 
-Size M (2 d) | Depends on: pod-01 | Status: todo
+Size M (2 d) | Depends on: pod-01 | Status: done
 
 ## Why
 The **virtual pod** decides when and where to make a **placement suggestion**. A pure function makes every rule testable without a network.
