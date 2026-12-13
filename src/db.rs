@@ -28,6 +28,8 @@ CREATE INDEX IF NOT EXISTS usage_key_ts ON usage(key_id, ts);
 CREATE TABLE IF NOT EXISTS standbys(fp TEXT PRIMARY KEY, url TEXT NOT NULL DEFAULT '', approved REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS queue_log(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, key_id INTEGER, kind TEXT, outcome TEXT, wait_ms INTEGER);
+CREATE TABLE IF NOT EXISTS people(
+  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, owner INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS pod_suggestions(
   machine TEXT NOT NULL, model TEXT NOT NULL, first_shown REAL NOT NULL, last_shown REAL NOT NULL,
   hidden_until REAL NOT NULL DEFAULT 0, loaded_at REAL, PRIMARY KEY(machine, model));
@@ -62,6 +64,70 @@ impl crate::pod_service::SuggestStore for Db {
             params![s.machine, s.model, s.first_shown, s.last_shown, s.hidden_until, s.loaded_at],
         );
     }
+}
+
+pub type KeyId = i64;
+pub type PersonId = i64;
+
+/// A human being: the owner, or one member (who may run several machines).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Person {
+    pub id: PersonId,
+    pub name: String,
+    pub owner: bool,
+}
+
+/// Add a column to databases written before it existed.
+fn add_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> R<()> {
+    let has: bool = conn
+        .prepare(&format!(
+            "SELECT 1 FROM pragma_table_info('{table}') WHERE name='{column}'"
+        ))?
+        .exists([])?;
+    if !has {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Make sure the owner person exists and every machine belongs to a person: own machines to
+/// the owner, any other machine to a person named after it. Safe to run any number of times.
+fn ensure_people(conn: &Connection) -> R<()> {
+    conn.execute(
+        "INSERT INTO people(name,owner,created) SELECT 'owner',1,? WHERE NOT EXISTS (SELECT 1 FROM people WHERE owner=1)",
+        [now_ts()],
+    )?;
+    conn.execute(
+        "UPDATE members SET person_id=(SELECT id FROM people WHERE owner=1) WHERE own=1 AND person_id IS NULL",
+        [],
+    )?;
+    let loose: Vec<String> = conn
+        .prepare("SELECT name FROM members WHERE person_id IS NULL")?
+        .query_map([], |r| r.get(0))?
+        .flatten()
+        .collect();
+    for name in loose {
+        // a machine called like an existing person (the owner's, say) still gets its own person
+        let mut person = name.clone();
+        while conn
+            .prepare("SELECT 1 FROM people WHERE name=?")?
+            .exists([&person])?
+        {
+            person = format!("{person} (member)");
+        }
+        conn.execute(
+            "INSERT INTO people(name,owner,created) VALUES(?,0,?)",
+            params![person, now_ts()],
+        )?;
+        conn.execute(
+            "UPDATE members SET person_id=last_insert_rowid() WHERE name=?",
+            [&name],
+        )?;
+    }
+    Ok(())
 }
 
 /// Start of the current UTC day (unix seconds).
@@ -172,6 +238,10 @@ pub struct KeyRow {
     pub keep_local: bool,
     pub revoked: bool,
     pub created: f64,
+    #[serde(default)]
+    pub person_id: Option<PersonId>,
+    #[serde(default)]
+    pub owner: bool,
 }
 
 /// One ledger row as replicated (no prompt text exists in it).
@@ -197,6 +267,8 @@ pub struct Replica {
     pub members: Vec<MemberRow>,
     pub keys: Vec<KeyRow>,
     pub usage: Vec<UsageRow>,
+    #[serde(default)]
+    pub people: Vec<Person>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +278,8 @@ pub struct MemberRow {
     pub token: String,
     pub own: bool,
     pub fp: String,
+    #[serde(default)]
+    pub person_id: Option<PersonId>,
 }
 
 type R<T> = rusqlite::Result<T>;
@@ -226,6 +300,18 @@ impl Db {
                 [],
             )?;
         }
+        add_column(&conn, "members", "person_id", "INTEGER")?;
+        add_column(&conn, "keys", "person_id", "INTEGER")?;
+        add_column(&conn, "keys", "owner", "INTEGER NOT NULL DEFAULT 0")?;
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS keys_person ON keys(person_id) WHERE person_id IS NOT NULL",
+            [],
+        )?;
+        ensure_people(&conn)?;
+        conn.execute(
+            "UPDATE keys SET owner=1 WHERE name='app' AND revoked=0 AND owner=0",
+            [],
+        )?;
         // suggestions nobody has looked at for a month are not worth keeping
         conn.execute(
             "DELETE FROM pod_suggestions WHERE last_shown < ?",
@@ -299,7 +385,42 @@ impl Db {
              ON CONFLICT(name) DO UPDATE SET url=excluded.url, token=excluded.token, fp=excluded.fp",
             params![m.name, m.url, m.token, m.own as i64, now_ts(), m.fp],
         )?;
-        Ok(())
+        ensure_people(&self.c())
+    }
+
+    pub fn people(&self) -> Vec<Person> {
+        let c = self.c();
+        let Ok(mut st) = c.prepare("SELECT id,name,owner FROM people ORDER BY id") else {
+            return vec![];
+        };
+        st.query_map([], |r| {
+            Ok(Person {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                owner: r.get::<_, i64>(2)? != 0,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn person_of_member(&self, machine: &str) -> Option<PersonId> {
+        self.c()
+            .query_row(
+                "SELECT person_id FROM members WHERE name=?",
+                [machine],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
+    pub fn owner_person(&self) -> PersonId {
+        self.c()
+            .query_row("SELECT id FROM people WHERE owner=1", [], |r| r.get(0))
+            .unwrap_or_default()
     }
 
     /// Is `fp` the pinned certificate of any member? (TLS client-certificate check.)
@@ -372,7 +493,12 @@ impl Db {
                 [name],
             )?;
         }
-        self.create_key(name, k)
+        let secret = self.create_key(name, k)?;
+        if name == "app" {
+            self.c()
+                .execute("UPDATE keys SET owner=1 WHERE hash=?", [sha(&secret)])?;
+        }
+        Ok(secret)
     }
 
     pub fn key_by_secret(&self, secret: &str) -> Option<Key> {
@@ -487,7 +613,7 @@ impl Db {
     pub fn export_replica(&self, usage_after: i64, limit: i64) -> Replica {
         let c = self.c();
         let members = c
-            .prepare("SELECT name,url,token,own,fp FROM members")
+            .prepare("SELECT name,url,token,own,fp,person_id FROM members")
             .and_then(|mut st| {
                 st.query_map([], |r| {
                     Ok(MemberRow {
@@ -496,13 +622,14 @@ impl Db {
                         token: r.get(2)?,
                         own: r.get::<_, i64>(3)? != 0,
                         fp: r.get(4)?,
+                        person_id: r.get(5)?,
                     })
                 })
                 .map(|rows| rows.flatten().collect())
             })
             .unwrap_or_default();
         let keys = c
-            .prepare("SELECT id,name,hash,daily_tokens,daily_requests,max_concurrent,keep_local,revoked,created FROM keys")
+            .prepare("SELECT id,name,hash,daily_tokens,daily_requests,max_concurrent,keep_local,revoked,created,person_id,owner FROM keys")
             .and_then(|mut st| {
                 st.query_map([], |r| {
                     Ok(KeyRow {
@@ -515,6 +642,8 @@ impl Db {
                         keep_local: r.get::<_, i64>(6)? != 0,
                         revoked: r.get::<_, i64>(7)? != 0,
                         created: r.get(8)?,
+                        person_id: r.get(9)?,
+                        owner: r.get::<_, i64>(10)? != 0,
                     })
                 })
                 .map(|rows| rows.flatten().collect())
@@ -543,12 +672,26 @@ impl Db {
                 .map(|rows| rows.flatten().collect())
             })
             .unwrap_or_default();
+        let people = c
+            .prepare("SELECT id,name,owner FROM people ORDER BY id")
+            .and_then(|mut st| {
+                st.query_map([], |r| {
+                    Ok(Person {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        owner: r.get::<_, i64>(2)? != 0,
+                    })
+                })
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
         drop(c);
         Replica {
             name: self.get_meta("name").unwrap_or_default(),
             members,
             keys,
             usage,
+            people,
         }
     }
 
@@ -556,6 +699,25 @@ impl Db {
     pub fn import_replica(&self, r: &Replica) -> R<()> {
         let mut c = self.c();
         let tx = c.transaction()?;
+        // an older primary sends no people: keep ours and fill in below
+        if !r.people.is_empty() {
+            let ids: Vec<i64> = r.people.iter().map(|p| p.id).collect();
+            let have: Vec<i64> = tx
+                .prepare("SELECT id FROM people")?
+                .query_map([], |x| x.get(0))?
+                .flatten()
+                .collect();
+            for id in have.iter().filter(|i| !ids.contains(i)) {
+                tx.execute("DELETE FROM people WHERE id=?", [id])?;
+            }
+            for p in &r.people {
+                tx.execute(
+                    "INSERT INTO people(id,name,owner,created) VALUES(?,?,?,?) \
+                     ON CONFLICT(id) DO UPDATE SET name=excluded.name, owner=excluded.owner",
+                    params![p.id, p.name, p.owner as i64, now_ts()],
+                )?;
+            }
+        }
         let names: Vec<&str> = r.members.iter().map(|m| m.name.as_str()).collect();
         let have: Vec<String> = tx
             .prepare("SELECT name FROM members")?
@@ -567,9 +729,10 @@ impl Db {
         }
         for m in &r.members {
             tx.execute(
-                "INSERT INTO members(name,url,token,own,joined,fp) VALUES(?,?,?,?,?,?) \
-                 ON CONFLICT(name) DO UPDATE SET url=excluded.url, token=excluded.token, own=excluded.own, fp=excluded.fp",
-                params![m.name, m.url, m.token, m.own as i64, now_ts(), m.fp],
+                "INSERT INTO members(name,url,token,own,joined,fp,person_id) VALUES(?,?,?,?,?,?,?) \
+                 ON CONFLICT(name) DO UPDATE SET url=excluded.url, token=excluded.token, own=excluded.own, fp=excluded.fp, \
+                 person_id=COALESCE(excluded.person_id, members.person_id)",
+                params![m.name, m.url, m.token, m.own as i64, now_ts(), m.fp, m.person_id],
             )?;
         }
         let ids: Vec<i64> = r.keys.iter().map(|k| k.id).collect();
@@ -583,10 +746,11 @@ impl Db {
         }
         for k in &r.keys {
             tx.execute(
-                "INSERT INTO keys(id,name,hash,daily_tokens,daily_requests,max_concurrent,keep_local,revoked,created) VALUES(?,?,?,?,?,?,?,?,?) \
+                "INSERT INTO keys(id,name,hash,daily_tokens,daily_requests,max_concurrent,keep_local,revoked,created,person_id,owner) VALUES(?,?,?,?,?,?,?,?,?,?,?) \
                  ON CONFLICT(id) DO UPDATE SET name=excluded.name, hash=excluded.hash, daily_tokens=excluded.daily_tokens, \
-                 daily_requests=excluded.daily_requests, max_concurrent=excluded.max_concurrent, keep_local=excluded.keep_local, revoked=excluded.revoked",
-                params![k.id, k.name, k.hash, k.daily_tokens, k.daily_requests, k.max_concurrent, k.keep_local as i64, k.revoked as i64, k.created],
+                 daily_requests=excluded.daily_requests, max_concurrent=excluded.max_concurrent, keep_local=excluded.keep_local, revoked=excluded.revoked, \
+                 person_id=excluded.person_id, owner=excluded.owner",
+                params![k.id, k.name, k.hash, k.daily_tokens, k.daily_requests, k.max_concurrent, k.keep_local as i64, k.revoked as i64, k.created, k.person_id, k.owner as i64],
             )?;
         }
         for u in &r.usage {
@@ -595,6 +759,7 @@ impl Db {
                 params![u.id, u.ts, u.key_id, u.member, u.model, u.prompt_tokens, u.completion_tokens, u.ms, u.status, u.estimated as i64],
             )?;
         }
+        ensure_people(&tx)?;
         tx.commit()?;
         drop(c);
         if !r.name.is_empty() {
@@ -887,5 +1052,138 @@ mod tests {
         let db = Db::open(&path).unwrap();
         assert!(db.load().is_empty());
         assert_eq!(db.keys_with_usage().len(), 1);
+    }
+
+    /// The tables of the previous release, as a literal: what an old pool file holds.
+    const PREVIOUS_SCHEMA: &str = "
+CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE members(
+  name TEXT PRIMARY KEY, url TEXT NOT NULL, token TEXT NOT NULL, own INTEGER NOT NULL DEFAULT 0,
+  joined REAL NOT NULL, fp TEXT NOT NULL DEFAULT '');
+CREATE TABLE keys(
+  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, hash TEXT UNIQUE NOT NULL,
+  daily_tokens INTEGER NOT NULL DEFAULT 0, daily_requests INTEGER NOT NULL DEFAULT 0,
+  max_concurrent INTEGER NOT NULL DEFAULT 4, keep_local INTEGER NOT NULL DEFAULT 0,
+  revoked INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL);
+CREATE TABLE invites(
+  id INTEGER PRIMARY KEY, hash TEXT UNIQUE NOT NULL, expires REAL NOT NULL,
+  uses_left INTEGER NOT NULL, own INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL);
+CREATE TABLE usage(
+  id INTEGER PRIMARY KEY, ts REAL NOT NULL, key_id INTEGER, member TEXT, model TEXT,
+  prompt_tokens INTEGER, completion_tokens INTEGER, ms INTEGER, status INTEGER,
+  estimated INTEGER NOT NULL DEFAULT 0);
+";
+
+    fn previous_release_file(path: &Path) {
+        let c = Connection::open(path).unwrap();
+        c.execute_batch(PREVIOUS_SCHEMA).unwrap();
+        c.execute_batch(
+            "INSERT INTO members VALUES('mac','http://m','t1',1,10.0,'fp1');
+             INSERT INTO members VALUES('bob-laptop','http://b','t2',0,11.0,'fp2');
+             INSERT INTO members VALUES('cleo','http://c','t3',0,12.0,'fp3');
+             INSERT INTO keys VALUES(1,'app','h1',0,0,4,0,0,20.0);
+             INSERT INTO keys VALUES(2,'friend','h2',100,5,4,0,0,21.0);
+             INSERT INTO keys VALUES(3,'app-old-0','h3',0,0,4,0,1,19.0);
+             INSERT INTO usage VALUES(1,30.0,2,'bob-laptop','m',5,6,7,200,0);",
+        )
+        .unwrap();
+    }
+
+    fn old_columns(c: &Connection) -> Vec<String> {
+        let mut out = vec![];
+        for q in [
+            "SELECT name||url||token||own||joined||fp FROM members ORDER BY name",
+            "SELECT id||name||hash||daily_tokens||daily_requests||max_concurrent||keep_local||revoked||created FROM keys ORDER BY id",
+            "SELECT id||ts||key_id||member||model||prompt_tokens||completion_tokens||ms||status||estimated FROM usage",
+        ] {
+            let mut st = c.prepare(q).unwrap();
+            out.extend(
+                st.query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .flatten(),
+            );
+        }
+        out
+    }
+
+    fn owner_keys(db: &Db) -> Vec<String> {
+        let c = db.c();
+        let mut st = c
+            .prepare("SELECT name FROM keys WHERE owner=1 ORDER BY id")
+            .unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().flatten().collect()
+    }
+
+    #[test]
+    fn migrates_previous_release_file() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("pool.db");
+        previous_release_file(&path);
+        let before = old_columns(&Connection::open(&path).unwrap());
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(old_columns(&db.c()), before, "no existing row changes");
+
+        let people = db.people();
+        let owners: Vec<_> = people.iter().filter(|p| p.owner).collect();
+        assert_eq!(owners.len(), 1, "exactly one owner person");
+        assert_eq!(db.owner_person(), owners[0].id);
+        let mut names: Vec<_> = people
+            .iter()
+            .filter(|p| !p.owner)
+            .map(|p| p.name.as_str())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["bob-laptop", "cleo"], "one person per machine name");
+        assert_eq!(
+            db.person_of_member("mac"),
+            Some(db.owner_person()),
+            "own machine belongs to the owner"
+        );
+        assert_ne!(
+            db.person_of_member("bob-laptop"),
+            db.person_of_member("cleo")
+        );
+        assert!(db.person_of_member("bob-laptop").is_some());
+        assert_eq!(db.person_of_member("nobody"), None);
+        assert_eq!(
+            owner_keys(&db),
+            ["app"],
+            "only the live app key is the owner's"
+        );
+
+        // opening again changes nothing
+        let people_before = db.people();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.people(), people_before);
+        assert_eq!(old_columns(&db.c()), before);
+        assert_eq!(owner_keys(&db), ["app"]);
+    }
+
+    #[test]
+    fn reset_key_app_keeps_owner_flag() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("pool.db");
+        previous_release_file(&path);
+        let db = Db::open(&path).unwrap();
+        db.reset_key("app", NewKey::default()).unwrap();
+        db.create_key("other", NewKey::default()).unwrap();
+        let c = db.c();
+        let live: Vec<(String, bool)> = c
+            .prepare("SELECT name, owner FROM keys WHERE revoked=0 ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(
+            live,
+            [
+                ("friend".into(), false),
+                ("app".into(), true),
+                ("other".into(), false)
+            ]
+        );
     }
 }
