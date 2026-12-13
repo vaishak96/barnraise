@@ -1,6 +1,6 @@
 # pod-08 Simulation harness and golden file (pod)
 
-Size M (2 d) | Depends on: pod-04, pod-05 | Status: todo
+Size M (2 d) | Depends on: pod-04, pod-05 | Status: done
 
 ## Why
 Shows over many seeds that **placement suggestions** reduce waits and obey the throttle rules, without a network, and gives points a shared harness later.
