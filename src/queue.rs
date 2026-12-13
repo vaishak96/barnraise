@@ -21,6 +21,10 @@ pub enum Job {
         keep_local: bool,
         /// Conversation key: prefer the member that served it last.
         affinity: Option<String>,
+        /// How many tokens the answer is expected to have (for placing it on the right machine).
+        out_tokens: u32,
+        /// Prompt plus answer tokens (how much memory the request needs beyond the weights).
+        ctx_tokens: u32,
     },
 }
 
@@ -185,6 +189,8 @@ mod tests {
             model: m.into(),
             keep_local: false,
             affinity: None,
+            out_tokens: 200,
+            ctx_tokens: 200,
         }
     }
 
@@ -264,6 +270,8 @@ mod tests {
             model: "m".into(),
             keep_local: true,
             affinity: None,
+            out_tokens: 200,
+            ctx_tokens: 200,
         };
         assert_eq!((j.model(), j.keep_local(), j.kind()), ("m", true, "chat"));
     }

@@ -560,7 +560,10 @@ async fn two_apps_start_join_and_serve() {
     .await;
     let st = a.state().await;
     assert_eq!(st["pool"]["members"][0]["served"]["requests"], 1);
-    assert_eq!(st["pool"]["stats"][0]["requests"], 1, "the Stats section has the ledger counters");
+    assert_eq!(
+        st["pool"]["stats"][0]["requests"], 1,
+        "the Stats section has the ledger counters"
+    );
     assert_eq!(st["pool"]["stats"][0]["name"], "laptop-b");
     let me = st["pool"]["keys"]
         .as_array()
@@ -869,6 +872,10 @@ async fn ask_streams_an_answer_with_who_and_how_many_tokens() {
         (Some(7), Some(4))
     );
     assert!(m["ms"].as_i64().unwrap() >= 0);
+    assert!(
+        m["why"].as_str().unwrap().contains("only free machine"),
+        "the answer says why this machine: {m}"
+    );
     until(10, "running total", async || {
         a.state().await["ask"]["tokens_today"] == 11
     })
@@ -1251,4 +1258,58 @@ async fn new_endpoints_keep_csrf_and_origin_rules() {
         400,
         "needs a pool"
     );
+}
+
+#[tokio::test]
+async fn my_machine_shows_exactly_what_it_tells_the_pool_and_the_owner_can_say_no() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let a = AppProc::start(free_port()).await;
+    let pp = free_port();
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": pp}),
+    )
+    .await;
+    for (share, name) in [(true, "sharer"), (false, "private")] {
+        let b = AppProc::start(free_port()).await;
+        let code = a.ok("invite", json!({"own": false})).await["code"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        b.ok(
+            "join",
+            json!({"invite": code, "name": name, "backend": fb.url(), "models": ["m1"],
+                   "share_profile": share}),
+        )
+        .await;
+        let ag = b.state().await["agent"].clone();
+        assert_eq!(ag["profile_shared"], share);
+        if share {
+            assert!(ag["profile"]["cpu_cores"].as_i64().unwrap() >= 1, "{ag}");
+        } else {
+            assert!(ag["profile"].is_null());
+        }
+        until(20, "member serving", async || {
+            b.state().await["agent"]["status"] == "SERVING"
+        })
+        .await;
+        until(20, "pool sees it", async || {
+            a.state().await["pool"]["stats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["name"] == name && m["up"] == true)
+        })
+        .await;
+        // the pool only ever knows what was shared
+        let stat = a.state().await["pool"]["stats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap()
+            .clone();
+        assert_eq!(stat["hardware"].is_null(), !share, "{stat}");
+    }
 }

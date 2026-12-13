@@ -83,6 +83,12 @@ pub struct Info {
     /// How long (seconds) this member has been unable to reach the primary pool, if at all.
     #[serde(default)]
     pub primary_down_s: Option<f64>,
+    /// Hardware facts the owner chose to share.
+    #[serde(default)]
+    pub profile: Option<crate::profile::Profile>,
+    /// Size on disk of each shared model, bytes (what loading it takes, roughly).
+    #[serde(default)]
+    pub model_bytes: std::collections::HashMap<String, u64>,
 }
 
 /// In-memory, per-member dynamic state. Membership itself lives in SQLite.
@@ -103,6 +109,10 @@ pub struct MemberState {
     pub last_seen: Option<f64>,
     /// Failed attempts on this member since the pool started.
     pub errors: u64,
+    /// Smoothed generation speed per model, with how many answers it is based on.
+    pub tps_by_model: HashMap<String, (f64, u32)>,
+    /// Smoothed share of recent attempts that failed (0 to 1).
+    pub err_rate: f64,
     pub hist_ttfb: crate::metrics::Hist,
     pub hist_dur: crate::metrics::Hist,
 }
@@ -136,6 +146,8 @@ pub struct Pool {
     activity: Mutex<VecDeque<Activity>>,
     activity_seq: AtomicU64,
     join_codes: Mutex<crate::joincode::Codes>,
+    /// Counts placements, so every EXPLORE_EVERY-th one can try an unmeasured machine.
+    route_seq: AtomicU64,
     start: Instant,
     poll_every: f64,
     pub(crate) read_timeout: Duration,
@@ -158,25 +170,97 @@ pub fn check_quota(key: &Key, tokens_today: i64, requests_today: i64) -> Result<
     Ok(())
 }
 
-/// Ranked eligible members (best first, as indexes into `members`), plus whether any
-/// healthy member lists the model at all.
+/// Why the first-ranked machine was chosen, in plain words (shown under Ask's answer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    Sticky,
+    Only,
+    Fastest,
+    Explore,
+    Tie,
+    BestFit,
+}
+
+impl Why {
+    pub fn text(self) -> &'static str {
+        match self {
+            Why::Sticky => "kept your conversation on the machine that already has it",
+            Why::Only => "the only free machine with this model",
+            Why::Fastest => "fastest free machine for this model",
+            Why::Explore => "trying a machine that has not been timed yet",
+            Why::Tie => "equally fast machines: picked the least busy, on mains power",
+            Why::BestFit => "the smallest machine that can do it within 20% of the fastest time",
+        }
+    }
+}
+
+pub struct Ranked {
+    /// Eligible members, best first, as indexes into `members`.
+    pub order: Vec<usize>,
+    /// Whether any healthy member lists the model at all.
+    pub listed: bool,
+    pub why: Why,
+    /// A clearly faster machine is full but will free up soon: better to wait for it than to use
+    /// a free slow one. `order` is empty in that case.
+    pub hold: bool,
+}
+
+/// Scheduler v2 (spec 13). Each eligible machine gets an expected time to finish this request:
 ///
-/// score = load_ratio * 10 + (0 if model loaded else 3) + (2 if clearly slow else 0);
-/// ties go to the least recently used. "Clearly slow" = latency above 2x the best eligible
-/// member's plus 50 ms, so timing noise never pins all traffic on one machine.
-pub fn rank_members(
+/// ```text
+/// t = ttfb + out_tokens / tps * (1 + CONTENTION * in_flight)      (+ COLD_LOAD_S if the model is not loaded)
+/// t *= 1 + ERR_WEIGHT * err_rate
+/// ```
+///
+/// `tps` is measured per model; an unmeasured machine is assumed to be as fast as the median of the
+/// measured ones. The lowest `t` wins. Among the machines that can run the model (it fits their memory), the
+/// smallest one within BEST_FIT_BAND of the best time goes first; ties go to the idlest, then the
+/// one on mains power, then least recently used. The conversation's own
+/// machine goes first while its `t` is at most STICKY_FACTOR times the best plus STICKY_SLACK. When
+/// `explore` is set, the least-measured machine (under MIN_SAMPLES answers) is tried first so every
+/// machine gets timed.
+#[allow(clippy::too_many_arguments)]
+pub fn rank_detail(
     model: &str,
     keep_local: bool,
     exclude: &HashSet<String>,
     now: f64,
     members: &[(Member, &MemberState)],
     sticky: Option<&str>,
-) -> (Vec<usize>, bool) {
+    out_tokens: f64,
+    ctx_tokens: f64,
+    explore: bool,
+    queue: Option<usize>,
+) -> Ranked {
+    // can it do it: weights plus room for this request's context, with headroom, in the memory
+    // the model would use (graphics memory, else RAM); a model already loaded needs the total only
+    let fits = |s: &MemberState| -> bool {
+        let (Some(bytes), Some(p)) = (s.info.model_bytes.get(model), s.info.profile.as_ref())
+        else {
+            return true; // size or hardware unknown: do not guess
+        };
+        let need = (*bytes as f64 / GIB + ctx_tokens * KV_GIB_PER_TOKEN) * FIT_HEADROOM;
+        let total = p.vram_gb.or(p.ram_gb);
+        let warm = s.info.loaded.iter().any(|x| x == model);
+        let room = if warm { total } else { p.free_gb.or(total) };
+        room.is_none_or(|r| need <= r)
+    };
+    let size_of = |s: &MemberState| {
+        s.info
+            .profile
+            .as_ref()
+            .and_then(|p| p.vram_gb.or(p.ram_gb))
+            .unwrap_or(f64::INFINITY)
+    };
     let mut listed = false;
-    let mut eligible: Vec<(usize, &MemberState, f64)> = vec![];
+    let mut eligible: Vec<(usize, &MemberState, usize)> = vec![];
+    let mut full: Vec<(usize, &MemberState, usize, usize)> = vec![];
     for (i, (m, s)) in members.iter().enumerate() {
         if (keep_local && !m.own) || !s.healthy || !s.info.models.iter().any(|x| x == model) {
             continue;
+        }
+        if !fits(s) {
+            continue; // the model would not fit this machine: never sent there
         }
         listed = true;
         if exclude.contains(&m.name) || now < s.quarantine_until || !s.info.accepting {
@@ -185,61 +269,193 @@ pub fn rank_members(
         let cap = s.info.max_concurrent.max(1);
         let busy = s.in_flight.max(s.info.in_flight);
         if busy >= cap {
+            full.push((i, s, busy, cap));
             continue;
         }
-        eligible.push((i, s, busy as f64 / cap as f64));
+        eligible.push((i, s, busy));
     }
-    let best = eligible
+    // the median speed of the machines that have been timed on this model stands in for the rest
+    let mut known: Vec<f64> = eligible
         .iter()
-        .filter_map(|(_, s, _)| s.est_time())
-        .fold(None, |a: Option<f64>, e| Some(a.map_or(e, |a| a.min(e))));
-    let mut ranked: Vec<(f64, f64, usize)> = eligible
-        .iter()
-        .map(|(i, s, ratio)| {
-            let warm = s.info.loaded.iter().any(|x| x == model);
-            let score =
-                ratio * 10.0 + if warm { 0.0 } else { 3.0 } + speed_penalty(s.est_time(), best);
-            (score, s.last_used, *i)
-        })
+        .filter_map(|(_, s, _)| s.tps_by_model.get(model).map(|t| t.0))
         .collect();
-    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    let mut order: Vec<usize> = ranked.into_iter().map(|r| r.2).collect();
-    // the member that holds this conversation's cache goes first, unless it is getting busy
+    known.sort_by(|a, b| a.total_cmp(b));
+    let assumed = known.get(known.len() / 2).copied().unwrap_or(DEFAULT_TPS);
+    let ttfbs: Vec<f64> = eligible.iter().filter_map(|(_, s, _)| s.ttfb).collect();
+    let assumed_ttfb = if ttfbs.is_empty() {
+        DEFAULT_TTFB
+    } else {
+        ttfbs.iter().sum::<f64>() / ttfbs.len() as f64
+    };
+    let time = |s: &MemberState, busy: usize| {
+        let tps = s.tps_by_model.get(model).map_or(assumed, |t| t.0).max(0.1);
+        let ttfb = s.ttfb.unwrap_or(assumed_ttfb);
+        let warm = s.info.loaded.iter().any(|x| x == model);
+        let t = ttfb
+            + out_tokens / tps * (1.0 + CONTENTION * busy as f64)
+            + if warm { 0.0 } else { COLD_LOAD_S };
+        t * (1.0 + ERR_WEIGHT * s.err_rate)
+    };
+    let mut ranked: Vec<(f64, usize, usize)> = eligible
+        .iter()
+        .map(|(i, s, busy)| (time(s, *busy), *i, *busy))
+        .collect();
+    ranked.sort_by(|a, b| {
+        a.0.total_cmp(&b.0).then(
+            members[a.1]
+                .1
+                .last_used
+                .total_cmp(&members[b.1].1.last_used),
+        )
+    });
+    let mut why = if ranked.len() == 1 {
+        Why::Only
+    } else {
+        Why::Fastest
+    };
+    if let Some(best) = ranked.first().map(|r| r.0) {
+        let fastest = ranked[0].1;
+        let band = ranked
+            .iter()
+            .take_while(|r| r.0 <= best * BEST_FIT_BAND + 0.01)
+            .count();
+        if band > 1 {
+            // the smallest machine within the band, then the idlest, then one on mains power
+            ranked[..band].sort_by(|a, b| {
+                let (sa, sb) = (members[a.1].1, members[b.1].1);
+                let batt =
+                    |s: &MemberState| s.info.profile.as_ref().and_then(|p| p.on_ac) == Some(false);
+                size_of(sa)
+                    .total_cmp(&size_of(sb))
+                    .then(a.2.cmp(&b.2))
+                    .then(batt(sa).cmp(&batt(sb)))
+                    .then(sa.last_used.total_cmp(&sb.last_used))
+            });
+            why = if size_of(members[ranked[0].1].1) < size_of(members[fastest].1) {
+                Why::BestFit
+            } else {
+                Why::Tie
+            };
+        }
+    }
+    let times: Vec<(usize, f64)> = ranked.iter().map(|r| (r.1, r.0)).collect();
+    let mut order: Vec<usize> = ranked.into_iter().map(|r| r.1).collect();
+    if explore && order.len() > 1 {
+        let samples = |i: usize| members[i].1.tps_by_model.get(model).map_or(0, |t| t.1);
+        // untimed machines first; then ones nobody has used for STALE_S, since a machine's speed
+        // can change and a speed that is never re-checked never improves
+        let idle = |i: usize| now - members[i].1.last_used;
+        if let Some(pos) = (0..order.len())
+            .filter(|p| samples(order[*p]) < MIN_SAMPLES || idle(order[*p]) > STALE_S)
+            .min_by_key(|p| {
+                let (n, i) = (samples(order[*p]), order[*p]);
+                (n.min(MIN_SAMPLES), -(idle(i) as i64))
+            })
+        {
+            let i = order.remove(pos);
+            order.insert(0, i);
+            why = Why::Explore;
+        }
+    }
+    // the member that holds this conversation's cache goes first, unless it is much slower
     if let Some(name) = sticky
         && let Some(pos) = order.iter().position(|i| members[*i].0.name == name)
-        && eligible
-            .iter()
-            .any(|(i, _, ratio)| *i == order[pos] && *ratio < STICKY_MAX_LOAD)
     {
-        let i = order.remove(pos);
-        order.insert(0, i);
+        let t_of = |i: usize| times.iter().find(|t| t.0 == i).map_or(f64::MAX, |t| t.1);
+        let best = times.iter().map(|t| t.1).fold(f64::MAX, f64::min);
+        if t_of(order[pos]) <= best * STICKY_FACTOR + STICKY_SLACK {
+            let i = order.remove(pos);
+            order.insert(0, i);
+            why = Why::Sticky;
+        }
     }
-    (order, listed)
+    // Waiting for a full machine can beat a free slow one: its expected time is the wait for a
+    // slot (the work ahead of us, shared over its slots) plus its own time. Only when the queue is
+    // on, nothing has failed yet, and the gain is clear (HOLD_MARGIN); never for a conversation
+    // that has a machine, nor for an exploration turn.
+    let mut hold = false;
+    if let Some(ahead) = queue
+        && !matches!(why, Why::Sticky | Why::Explore)
+        && let Some(first) = order.first()
+    {
+        let t_first = times
+            .iter()
+            .find(|t| t.0 == *first)
+            .map_or(f64::MAX, |t| t.1);
+        let measured = |s: &MemberState| s.tps_by_model.contains_key(model);
+        let t_wait = full
+            .iter()
+            .filter(|(_, s, _, _)| measured(s))
+            .map(|(_, s, busy, cap)| {
+                let svc = time(s, 0);
+                svc * ((busy - cap + 1 + ahead) as f64 / (*cap as f64)) + svc
+            })
+            .fold(f64::MAX, f64::min);
+        if t_wait < t_first * HOLD_MARGIN {
+            hold = true;
+            order.clear();
+        }
+    }
+    Ranked {
+        order,
+        listed,
+        why,
+        hold,
+    }
 }
 
-/// A sticky member is used only while its load stays below this share of its capacity.
-pub const STICKY_MAX_LOAD: f64 = 0.5;
-/// A reference answer length for comparing members' speed.
-const REF_TOKENS: f64 = 100.0;
+/// The ranking without the reason: kept for callers that only need the order.
+pub fn rank_members(
+    model: &str,
+    keep_local: bool,
+    exclude: &HashSet<String>,
+    now: f64,
+    members: &[(Member, &MemberState)],
+    sticky: Option<&str>,
+) -> (Vec<usize>, bool) {
+    let r = rank_detail(
+        model, keep_local, exclude, now, members, sticky, EXPECT_OUT, EXPECT_OUT, false, None,
+    );
+    (r.order, r.listed)
+}
+
+/// A reference answer length when the request does not say how long it will be.
+pub const EXPECT_OUT: f64 = 200.0;
+/// Speed assumed for a model nobody has timed yet, tokens per second.
+const DEFAULT_TPS: f64 = 20.0;
+const DEFAULT_TTFB: f64 = 0.5;
+/// What loading a model that is not in memory costs, seconds.
+const COLD_LOAD_S: f64 = 5.0;
+/// Each request already running on a machine slows a new one by this share.
+const CONTENTION: f64 = 0.5;
+/// A machine whose recent attempts all failed counts as this many times slower.
+const ERR_WEIGHT: f64 = 5.0;
+/// Best fit: among machines that can do it, the smallest one within this factor of the fastest time.
+pub const BEST_FIT_BAND: f64 = 1.20;
+/// A model fits when its weights plus the request's context, times this, are within free memory.
+pub const FIT_HEADROOM: f64 = 1.20;
+/// Rough context memory per token (a mid-size model with grouped-query attention), GiB.
+const KV_GIB_PER_TOKEN: f64 = 0.000_125;
+const GIB: f64 = 1_073_741_824.0;
+/// The conversation's machine keeps it unless its time is above best * STICKY_FACTOR + STICKY_SLACK.
+pub const STICKY_FACTOR: f64 = 1.3;
+const STICKY_SLACK: f64 = 0.25;
+/// A machine with fewer timed answers than this (per model) gets an exploration turn.
+pub const MIN_SAMPLES: u32 = 3;
+/// Every Nth placement goes to the least-timed machine.
+pub const EXPLORE_EVERY: u64 = 5;
+/// Hold a request for a full machine only if it would finish in under this share of the free option's time.
+pub const HOLD_MARGIN: f64 = 0.7;
+/// A machine unused for this long (seconds) is due another look on an exploration turn.
+pub const STALE_S: f64 = 300.0;
 
 impl MemberState {
-    /// Estimated seconds for a typical answer: time to first byte plus a reference answer at
-    /// this member's measured speed. `None` until something was measured.
+    /// Estimated seconds for a typical answer, from what was measured. `None` until measured.
     pub fn est_time(&self) -> Option<f64> {
         if self.ttfb.is_none() && self.tps.is_none() {
             return None;
         }
-        Some(self.ttfb.unwrap_or(0.0) + self.tps.map_or(0.0, |t| REF_TOKENS / t.max(0.1)))
-    }
-}
-
-/// Score added to a member that is clearly slower than the best eligible one, up to 2.5
-/// (a quarter of a full load). Differences under 50 ms are timing noise and cost nothing, and
-/// a member nobody has measured yet costs nothing, so it gets tried.
-pub fn speed_penalty(est: Option<f64>, best: Option<f64>) -> f64 {
-    match (est, best) {
-        (Some(e), Some(b)) if e - b > 0.05 => ((e / b.max(1e-3)) - 1.0).clamp(0.0, 1.0) * 2.5,
-        _ => 0.0,
+        Some(self.ttfb.unwrap_or(0.0) + self.tps.map_or(0.0, |t| EXPECT_OUT / t.max(0.1)))
     }
 }
 
@@ -365,6 +581,7 @@ impl Pool {
             activity: Mutex::new(VecDeque::new()),
             activity_seq: AtomicU64::new(0),
             join_codes: Mutex::new(Default::default()),
+            route_seq: AtomicU64::new(0),
             start: Instant::now(),
             poll_every,
             read_timeout: Duration::from_secs_f64(read_timeout),
@@ -593,7 +810,9 @@ impl Pool {
         keep_local: bool,
         exclude: &HashSet<String>,
         affinity: Option<&str>,
-    ) -> (Vec<Member>, bool) {
+        out_tokens: u32,
+        ctx_tokens: u32,
+    ) -> (Vec<Member>, bool, Why) {
         let sticky = affinity.and_then(|k| {
             lock(&self.affinity)
                 .get(k, Instant::now())
@@ -608,17 +827,26 @@ impl Pool {
             .iter()
             .map(|m| (m.clone(), &inner.state[&m.name]))
             .collect();
-        let (order, listed) = rank_members(
+        let explore =
+            self.route_seq.fetch_add(1, Ordering::Relaxed) % EXPLORE_EVERY == EXPLORE_EVERY - 1;
+        let queue = (self.queue_enabled() && exclude.is_empty())
+            .then(|| self.queue_len.load(Ordering::SeqCst));
+        let r = rank_detail(
             model,
             keep_local,
             exclude,
             self.clock(),
             &pairs,
             sticky.as_deref(),
+            f64::from(out_tokens),
+            f64::from(ctx_tokens),
+            explore,
+            queue,
         );
         (
-            order.into_iter().map(|i| members[i].clone()).collect(),
-            listed,
+            r.order.into_iter().map(|i| members[i].clone()).collect(),
+            r.listed,
+            r.why,
         )
     }
 
@@ -765,12 +993,16 @@ impl Pool {
         });
     }
 
-    /// Generation speed: `tokens` produced in `secs`. Short answers are too noisy to count.
-    pub(crate) fn observe_tps(&self, name: &str, tokens: i64, secs: f64) {
-        if tokens >= 8 && secs > 0.05 {
-            let t = tokens as f64 / secs;
+    /// Generation speed: `tokens` produced in `secs`. Very short answers are too noisy to count.
+    pub(crate) fn observe_tps(&self, name: &str, model: &str, tokens: i64, secs: f64) {
+        // an answer under 50 ms cannot be timed more finely: count it as 50 ms rather than not at all
+        if tokens >= 8 && secs > 0.0 {
+            let t = tokens as f64 / secs.max(0.05);
             self.with_state(name, |s| {
-                s.tps = Some(s.tps.map_or(t, |p| 0.7 * p + 0.3 * t))
+                s.tps = Some(s.tps.map_or(t, |p| 0.7 * p + 0.3 * t));
+                let e = s.tps_by_model.entry(model.to_string()).or_insert((t, 0));
+                e.0 = if e.1 == 0 { t } else { 0.7 * e.0 + 0.3 * t };
+                e.1 += 1;
             });
         }
     }
@@ -787,6 +1019,7 @@ impl Pool {
         self.with_state(name, |s| {
             s.quarantine_until = until;
             s.errors += 1;
+            s.err_rate = 0.8 * s.err_rate + 0.2;
             s.last_error = why.chars().take(120).collect();
         });
     }
@@ -849,8 +1082,11 @@ impl Pool {
         keep_local: bool,
         exclude: &HashSet<String>,
         affinity: Option<&str>,
-    ) -> (Option<Member>, bool) {
-        let (cands, listed) = self.candidates(model, keep_local, exclude, affinity);
+        out_tokens: u32,
+        ctx_tokens: u32,
+    ) -> (Option<Member>, bool, Why) {
+        let (cands, listed, why) =
+            self.candidates(model, keep_local, exclude, affinity, out_tokens, ctx_tokens);
         let found = cands.into_iter().next();
         if let Some(m) = &found {
             let now = self.clock();
@@ -859,7 +1095,7 @@ impl Pool {
                 s.last_used = now;
             });
         }
-        (found, listed)
+        (found, listed, why)
     }
 
     fn release_reservation(&self, name: &str) {
@@ -885,9 +1121,18 @@ impl Pool {
                 model,
                 keep_local,
                 affinity,
+                out_tokens,
+                ctx_tokens,
             } => {
-                self.reserve(model, *keep_local, &none, affinity.as_deref())
-                    .0
+                self.reserve(
+                    model,
+                    *keep_local,
+                    &none,
+                    affinity.as_deref(),
+                    *out_tokens,
+                    *ctx_tokens,
+                )
+                .0
             }
         }) {
             if let Err(m) = w.tx.send(m) {
@@ -956,6 +1201,22 @@ impl Pool {
     }
 
     /// Per-key queue depth and oldest wait, for the dashboard.
+    /// (member, model, tokens per second, answers measured) for every timed pair.
+    pub fn speed_table(&self) -> Vec<(String, String, f64, u32)> {
+        let inner = lock(&self.inner);
+        let mut v: Vec<_> = inner
+            .state
+            .iter()
+            .flat_map(|(n, s)| {
+                s.tps_by_model
+                    .iter()
+                    .map(|(m, (t, c))| (n.clone(), m.clone(), *t, *c))
+            })
+            .collect();
+        v.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        v
+    }
+
     pub fn queue_depth(&self) -> usize {
         self.queue_len.load(Ordering::Relaxed)
     }
@@ -1242,11 +1503,20 @@ async fn leave(State(p): S, req: Request) -> ApiResult {
     }
 }
 
+/// How long the answer is expected to be: the request's own limit if it has one, else a typical answer.
+fn expect_out(req: &Value) -> u32 {
+    let n = req["max_tokens"]
+        .as_u64()
+        .or_else(|| req["max_completion_tokens"].as_u64());
+    n.map_or(EXPECT_OUT as u32, |n| n.clamp(16, 1000) as u32)
+}
+
 async fn chat(State(p): S, req: Request) -> ApiResult {
     p.standby_gate()?;
     let (parts, body) = req.into_parts();
     let key = key_of(&p, &parts.headers)?;
     let raw = read_body(&parts.headers, body, MAX_BODY).await?;
+    let raw_len = raw.len();
     let bad = || ApiError::new(400, "JSON body with a string model is required");
     let mut req: Value = serde_json::from_slice(&raw).map_err(|_| bad())?;
     let model = req
@@ -1301,6 +1571,9 @@ async fn chat(State(p): S, req: Request) -> ApiResult {
         client_wants_usage,
         t0: Instant::now(),
         body,
+        out_tokens: expect_out(&req),
+        ctx_tokens: expect_out(&req) + estimate_tokens(raw_len) as u32,
+        why: Mutex::new(String::new()),
     };
     route(&p, ctx, keep, kslot).await
 }
@@ -1313,6 +1586,12 @@ pub(crate) struct Ctx {
     pub client_wants_usage: bool,
     pub t0: Instant,
     pub body: Bytes,
+    /// Expected answer length in tokens (from max_tokens, else a typical answer).
+    pub out_tokens: u32,
+    /// Prompt plus answer, in tokens: what the model's memory must hold besides its weights.
+    pub ctx_tokens: u32,
+    /// Why the scheduler chose the machine now answering.
+    pub why: Mutex<String>,
 }
 
 /// Where one attempt goes.
@@ -1350,7 +1629,15 @@ async fn route(p: &Arc<Pool>, ctx: Ctx, keep_local: bool, kslot: KeySlot) -> Api
     }
     let mut tried: HashSet<String> = HashSet::new();
     loop {
-        let (found, listed) = p.reserve(&model, keep_local, &tried, ctx.affinity.as_deref());
+        let (found, listed, why) = p.reserve(
+            &model,
+            keep_local,
+            &tried,
+            ctx.affinity.as_deref(),
+            ctx.out_tokens,
+            ctx.ctx_tokens,
+        );
+        *lock(&ctx.why) = why.text().to_string();
         let m = match found {
             Some(m) => m,
             // everyone who could serve this is busy: the job waits for a place instead of failing
@@ -1361,6 +1648,8 @@ async fn route(p: &Arc<Pool>, ctx: Ctx, keep_local: bool, kslot: KeySlot) -> Api
                         model: model.clone(),
                         keep_local,
                         affinity: ctx.affinity.clone(),
+                        out_tokens: ctx.out_tokens,
+                        ctx_tokens: ctx.ctx_tokens,
                     },
                 )
                 .await?
@@ -1432,7 +1721,10 @@ fn ledger(
 ) {
     if status == 200 {
         let secs = ctx.t0.elapsed().as_secs_f64();
-        p.with_state(member, |s| s.hist_dur.observe(secs));
+        p.with_state(member, |s| {
+            s.hist_dur.observe(secs);
+            s.err_rate *= 0.8;
+        });
         p.push_activity(Activity {
             id: 0,
             ts: now_ts(),
@@ -1487,6 +1779,7 @@ async fn attempt(
     let hdr = [
         ("x-barnraise-member", name.clone()),
         ("x-barnraise-attempts", attempt.to_string()),
+        ("x-barnraise-why", lock(&ctx.why).clone()),
     ];
     let sent = match &target {
         Target::Member(m) => {
@@ -1543,6 +1836,7 @@ async fn attempt(
             if matches!(target, Target::Member(_)) {
                 p.observe_tps(
                     &name,
+                    &ctx.model,
                     get("completion_tokens"),
                     t_req.elapsed().as_secs_f64(),
                 );
@@ -1575,6 +1869,9 @@ async fn attempt(
                 client_wants_usage: ctx.client_wants_usage,
                 t0: ctx.t0,
                 body: Bytes::new(),
+                out_tokens: ctx.out_tokens,
+                ctx_tokens: ctx.ctx_tokens,
+                why: Mutex::new(String::new()),
             };
             let (p, kslot) = (p.clone(), kslot.take());
             let relay_name = name.clone();
@@ -1596,6 +1893,7 @@ async fn attempt(
             let h = [
                 hdr[0].clone(),
                 hdr[1].clone(),
+                hdr[2].clone(),
                 ("cache-control", "no-cache".into()),
             ];
             Some(respond(
@@ -1660,7 +1958,7 @@ async fn relay(
         return;
     }
     if is_member {
-        p.observe_tps(name, tokens, t_first.elapsed().as_secs_f64());
+        p.observe_tps(name, &ctx.model, tokens, t_first.elapsed().as_secs_f64());
     }
     ledger(p, &ctx, name, acc.prompt, tokens, 200, !acc.usage);
 }
@@ -1851,35 +2149,6 @@ mod tests {
     }
 
     #[test]
-    fn clearly_slow_members_are_penalised_but_noise_is_not() {
-        let mut slow = st(&["m1"], &["m1"], 2, 0);
-        slow.ttfb = Some(1.0);
-        slow.last_used = 0.0;
-        let mut fast = st(&["m1"], &["m1"], 2, 0);
-        fast.ttfb = Some(0.1);
-        fast.last_used = 9.0;
-        assert_eq!(
-            rank(
-                &[(m("slow", false), slow), (m("fast", false), fast)],
-                false,
-                &[]
-            )
-            .0,
-            ["fast", "slow"]
-        );
-        let mut a = st(&["m1"], &["m1"], 2, 0);
-        a.ttfb = Some(0.030);
-        let mut b = st(&["m1"], &["m1"], 2, 0);
-        b.ttfb = Some(0.010);
-        b.last_used = 9.0;
-        assert_eq!(
-            rank(&[(m("a", false), a), (m("b", false), b)], false, &[]).0,
-            ["a", "b"],
-            "3x but only 20 ms apart is noise"
-        );
-    }
-
-    #[test]
     fn the_conversations_member_goes_first_unless_it_is_getting_busy() {
         let mut a = st(&["m1"], &["m1"], 4, 0);
         a.last_used = 9.0; // least preferred by the plain rule
@@ -1891,7 +2160,7 @@ mod tests {
             ["a", "b"],
             "same conversation, same machine"
         );
-        // at half its capacity the sticky member stops being preferred
+        // with half its capacity taken it would answer twice as slowly: the conversation moves
         let mut busy = st(&["m1"], &["m1"], 4, 2);
         busy.last_used = 9.0;
         let ms = [
@@ -1908,32 +2177,357 @@ mod tests {
         assert_eq!(rank_sticky(&ms, false, &[], Some("gone")).0.len(), 2);
     }
 
-    #[test]
-    fn a_faster_member_wins_when_loads_are_equal() {
-        let mut slow = st(&["m1"], &["m1"], 2, 0);
-        (slow.ttfb, slow.tps) = (Some(0.2), Some(8.0));
-        slow.last_used = 0.0; // would win the tie on its own
-        let mut fast = st(&["m1"], &["m1"], 2, 0);
-        (fast.ttfb, fast.tps) = (Some(0.2), Some(60.0));
-        fast.last_used = 9.0;
-        let ms = [(m("slow", false), slow), (m("fast", false), fast)];
-        assert_eq!(rank(&ms, false, &[]).0, ["fast", "slow"]);
-        // load still comes first: a busy fast member loses to an idle slow one
-        let mut busy_fast = st(&["m1"], &["m1"], 2, 1);
-        (busy_fast.ttfb, busy_fast.tps) = (Some(0.2), Some(60.0));
-        let mut idle_slow = st(&["m1"], &["m1"], 2, 0);
-        (idle_slow.ttfb, idle_slow.tps) = (Some(0.2), Some(8.0));
-        let ms = [(m("fast", false), busy_fast), (m("slow", false), idle_slow)];
-        assert_eq!(rank(&ms, false, &[]).0, ["slow", "fast"]);
+    /// A state that was timed on m1: `tps` tokens per second, `n` answers behind it.
+    fn timed(mut s: MemberState, tps: f64, n: u32) -> MemberState {
+        s.ttfb = Some(0.2);
+        s.tps_by_model.insert("m1".into(), (tps, n));
+        s
+    }
+
+    fn detail(
+        members: &[(Member, MemberState)],
+        sticky: Option<&str>,
+        explore: bool,
+    ) -> (Vec<String>, Why) {
+        let refs: Vec<(Member, &MemberState)> =
+            members.iter().map(|(m, s)| (m.clone(), s)).collect();
+        let r = rank_detail(
+            "m1",
+            false,
+            &HashSet::new(),
+            100.0,
+            &refs,
+            sticky,
+            200.0,
+            200.0,
+            explore,
+            None,
+        );
+        (
+            r.order
+                .into_iter()
+                .map(|i| members[i].0.name.clone())
+                .collect(),
+            r.why,
+        )
     }
 
     #[test]
-    fn speed_penalty_ignores_noise_and_unmeasured_members() {
-        assert_eq!(speed_penalty(None, Some(1.0)), 0.0);
-        assert_eq!(speed_penalty(Some(1.0), None), 0.0);
-        assert_eq!(speed_penalty(Some(0.04), Some(0.01)), 0.0);
-        assert_eq!(speed_penalty(Some(10.0), Some(1.0)), 2.5, "capped");
-        assert!((speed_penalty(Some(1.5), Some(1.0)) - 1.25).abs() < 1e-9);
+    fn the_machine_that_finishes_first_wins_even_if_it_was_used_more_recently() {
+        let mut slow = timed(st(&["m1"], &["m1"], 2, 0), 8.0, 9);
+        slow.last_used = 0.0; // would win a plain tie
+        let mut fast = timed(st(&["m1"], &["m1"], 2, 0), 60.0, 9);
+        fast.last_used = 9.0;
+        let ms = [(m("slow", false), slow), (m("fast", false), fast)];
+        assert_eq!(
+            detail(&ms, None, false),
+            (vec!["fast".into(), "slow".into()], Why::Fastest)
+        );
+        // one request already running on the fast machine slows a new one by half, which still
+        // beats an idle machine that is more than seven times slower
+        let busy_fast = timed(st(&["m1"], &["m1"], 4, 1), 60.0, 9);
+        let idle_slow = timed(st(&["m1"], &["m1"], 4, 0), 8.0, 9);
+        let ms = [(m("fast", false), busy_fast), (m("slow", false), idle_slow)];
+        assert_eq!(detail(&ms, None, false).0, ["fast", "slow"]);
+        // but three running on it (a 2.5x slowdown) hand the request to a 3x slower idle one
+        let jammed = timed(st(&["m1"], &["m1"], 4, 3), 60.0, 9);
+        let idle_mid = timed(st(&["m1"], &["m1"], 4, 0), 30.0, 9);
+        let ms = [(m("fast", false), jammed), (m("mid", false), idle_mid)];
+        assert_eq!(detail(&ms, None, false).0, ["mid", "fast"]);
+    }
+
+    #[test]
+    fn differences_under_ten_percent_are_a_tie_and_go_to_the_least_recent() {
+        let mut a = timed(st(&["m1"], &["m1"], 2, 0), 50.0, 9);
+        a.last_used = 9.0;
+        let mut b = timed(st(&["m1"], &["m1"], 2, 0), 48.0, 9); // 4% slower
+        b.last_used = 0.0;
+        let ms = [(m("a", false), a), (m("b", false), b)];
+        assert_eq!(
+            detail(&ms, None, false),
+            (vec!["b".into(), "a".into()], Why::Tie)
+        );
+    }
+
+    #[test]
+    fn mains_power_beats_battery_and_idle_beats_busy_on_a_tie() {
+        let on_battery = |mut s: MemberState| {
+            s.info.profile = Some(crate::profile::Profile {
+                on_ac: Some(false),
+                ..Default::default()
+            });
+            s
+        };
+        let mut lap = on_battery(timed(st(&["m1"], &["m1"], 2, 0), 50.0, 9));
+        lap.last_used = 0.0; // least recent, would win the tie
+        let mut mac = timed(st(&["m1"], &["m1"], 2, 0), 50.0, 9);
+        mac.info.profile = Some(crate::profile::Profile {
+            on_ac: Some(true),
+            ..Default::default()
+        });
+        mac.last_used = 9.0;
+        let unknown = timed(st(&["m1"], &["m1"], 2, 0), 50.0, 9); // no profile: neutral
+        let ms = [
+            (m("lap", false), lap),
+            (m("mac", false), mac),
+            (m("unk", false), unknown),
+        ];
+        let order = detail(&ms, None, false).0;
+        assert_eq!(
+            order.last().unwrap(),
+            "lap",
+            "battery goes last among equals: {order:?}"
+        );
+        // among equals the idle machine goes before one that is already working
+        let working = timed(st(&["m1"], &["m1"], 8, 1), 80.0, 9); // 1.5x slower from contention: 53 effective
+        let idle = timed(st(&["m1"], &["m1"], 8, 0), 55.0, 9);
+        let ms = [(m("working", false), working), (m("idle", false), idle)];
+        assert_eq!(detail(&ms, None, false).0[0], "idle");
+    }
+
+    #[test]
+    fn the_conversations_machine_stays_unless_it_is_much_slower() {
+        let mut mine = timed(st(&["m1"], &["m1"], 4, 0), 34.0, 9); // 1.2x slower than the best
+        mine.last_used = 9.0;
+        let best = timed(st(&["m1"], &["m1"], 4, 0), 42.0, 9);
+        let ms = [(m("mine", false), mine), (m("best", false), best)];
+        assert_eq!(
+            detail(&ms, Some("mine"), false),
+            (vec!["mine".into(), "best".into()], Why::Sticky)
+        );
+        let slow = timed(st(&["m1"], &["m1"], 4, 0), 15.0, 9); // 3x slower: the cache is not worth it
+        let best = timed(st(&["m1"], &["m1"], 4, 0), 45.0, 9);
+        let ms = [(m("mine", false), slow), (m("best", false), best)];
+        assert_eq!(detail(&ms, Some("mine"), false).0, ["best", "mine"]);
+    }
+
+    /// A machine of `total` GB (all of it free) that holds a model file of `model_gb`.
+    fn sized(mut s: MemberState, total: f64, free: f64, model_gb: f64) -> MemberState {
+        s.info.profile = Some(crate::profile::Profile {
+            ram_gb: Some(total),
+            free_gb: Some(free),
+            ..Default::default()
+        });
+        s.info
+            .model_bytes
+            .insert("m1".into(), (model_gb * GIB) as u64);
+        s
+    }
+
+    #[test]
+    fn best_fit_takes_the_small_machine_when_it_is_within_twenty_percent() {
+        // 5 GB model; big is 64 GB and fastest, small is 16 GB and 15 % slower
+        let big = sized(timed(st(&["m1"], &["m1"], 2, 0), 40.0, 9), 64.0, 50.0, 5.0);
+        let small = sized(timed(st(&["m1"], &["m1"], 2, 0), 35.0, 9), 16.0, 10.0, 5.0);
+        let ms = [(m("big", false), big), (m("small", false), small)];
+        assert_eq!(
+            detail(&ms, None, false),
+            (vec!["small".into(), "big".into()], Why::BestFit)
+        );
+    }
+
+    #[test]
+    fn best_fit_takes_the_big_machine_when_the_small_one_is_over_twenty_percent_slower() {
+        let big = sized(timed(st(&["m1"], &["m1"], 2, 0), 40.0, 9), 64.0, 50.0, 5.0);
+        let small = sized(timed(st(&["m1"], &["m1"], 2, 0), 30.0, 9), 16.0, 10.0, 5.0);
+        let ms = [(m("big", false), big), (m("small", false), small)];
+        assert_eq!(
+            detail(&ms, None, false),
+            (vec!["big".into(), "small".into()], Why::Fastest)
+        );
+    }
+
+    #[test]
+    fn a_model_that_does_not_fit_is_never_sent_to_a_too_small_machine() {
+        // 14 GB model: 16 GB total with 6 GB free cannot hold it (14 x 1.2 = 16.8 GB), however fast
+        let tiny = sized(timed(st(&["m1"], &[], 2, 0), 400.0, 9), 16.0, 6.0, 14.0);
+        let big = sized(timed(st(&["m1"], &[], 2, 0), 20.0, 9), 64.0, 50.0, 14.0);
+        let ms = [(m("tiny", false), tiny), (m("big", false), big)];
+        assert_eq!(detail(&ms, None, false).0, ["big"]);
+        // and when nobody can hold it, the pool says no machine shares it
+        let tiny = sized(timed(st(&["m1"], &[], 2, 0), 400.0, 9), 16.0, 6.0, 14.0);
+        let r = rank_detail(
+            "m1",
+            false,
+            &HashSet::new(),
+            100.0,
+            &[(m("tiny", false), &tiny)],
+            None,
+            200.0,
+            200.0,
+            false,
+            None,
+        );
+        assert!(r.order.is_empty() && !r.listed);
+        // a long prompt tips a model that fits a short one
+        let edge = sized(timed(st(&["m1"], &[], 2, 0), 40.0, 9), 16.0, 12.0, 9.0);
+        let at = |ctx: f64| {
+            rank_detail(
+                "m1",
+                false,
+                &HashSet::new(),
+                100.0,
+                &[(m("edge", false), &edge)],
+                None,
+                200.0,
+                ctx,
+                false,
+                None,
+            )
+            .order
+            .len()
+        };
+        assert_eq!((at(1_000.0), at(100_000.0)), (1, 0));
+    }
+
+    #[test]
+    fn equal_sized_machines_in_the_band_go_to_the_idle_one_then_the_one_on_mains() {
+        let mk = |busy: usize, ac: Option<bool>| {
+            let mut s = sized(
+                timed(st(&["m1"], &["m1"], 4, busy), 40.0, 9),
+                16.0,
+                10.0,
+                5.0,
+            );
+            s.info.profile.as_mut().unwrap().on_ac = ac;
+            s
+        };
+        let ms = [
+            (m("busy", false), mk(1, Some(true))),
+            (m("battery", false), mk(0, Some(false))),
+            (m("mains", false), mk(0, Some(true))),
+        ];
+        assert_eq!(detail(&ms, None, false).0[..2], ["mains", "battery"]);
+    }
+
+    #[test]
+    fn unmeasured_machines_get_an_exploration_turn_and_are_not_penalised() {
+        let known = timed(st(&["m1"], &["m1"], 2, 0), 40.0, 20);
+        let fresh = st(&["m1"], &["m1"], 2, 0); // never timed
+        let ms = [(m("known", false), known), (m("fresh", false), fresh)];
+        // normally the timed machine's number stands in for the fresh one: it is a tie, so the
+        // least recently used goes first and nobody is shut out
+        let (o, _) = detail(&ms, None, false);
+        assert!(o.contains(&"fresh".to_string()));
+        // on an exploration turn the fresh machine goes first, whatever its (unknown) speed
+        assert_eq!(
+            detail(&ms, None, true),
+            (vec!["fresh".into(), "known".into()], Why::Explore)
+        );
+        // once it has MIN_SAMPLES answers, exploration leaves it alone
+        let timed_now = timed(st(&["m1"], &["m1"], 2, 0), 40.0, MIN_SAMPLES);
+        let known = timed(st(&["m1"], &["m1"], 2, 0), 40.0, 20);
+        let ms = [(m("a", false), known), (m("b", false), timed_now)];
+        assert_ne!(detail(&ms, None, true).1, Why::Explore);
+        // a speed measured on another model does not count for this one
+        let mut other = st(&["m1", "m2"], &["m1"], 2, 0);
+        other.tps_by_model.insert("m2".into(), (90.0, 30));
+        let ms = [
+            (m("other", false), other),
+            (
+                m("known", false),
+                timed(st(&["m1"], &["m1"], 2, 0), 40.0, 20),
+            ),
+        ];
+        assert_eq!(detail(&ms, None, true).0[0], "other");
+    }
+
+    #[test]
+    fn a_machine_nobody_used_for_a_while_is_looked_at_again() {
+        let mut quiet = timed(st(&["m1"], &["m1"], 2, 0), 5.0, 50);
+        quiet.last_used = 100.0 - STALE_S - 1.0;
+        let mut busy = timed(st(&["m1"], &["m1"], 2, 0), 60.0, 50);
+        busy.last_used = 99.0;
+        let ms = [(m("busy", false), busy), (m("quiet", false), quiet)];
+        assert_eq!(detail(&ms, None, false).0[0], "busy");
+        assert_eq!(
+            detail(&ms, None, true),
+            (vec!["quiet".into(), "busy".into()], Why::Explore)
+        );
+    }
+
+    #[test]
+    fn a_request_waits_for_a_much_faster_machine_that_is_about_to_free_up() {
+        let refs = |ms: &[(Member, MemberState)]| -> Ranked {
+            let v: Vec<(Member, &MemberState)> = ms.iter().map(|(m, s)| (m.clone(), s)).collect();
+            rank_detail(
+                "m1",
+                false,
+                &HashSet::new(),
+                100.0,
+                &v,
+                None,
+                200.0,
+                200.0,
+                false,
+                Some(0),
+            )
+        };
+        let fast_full = timed(st(&["m1"], &["m1"], 2, 2), 300.0, 9);
+        let slow_free = timed(st(&["m1"], &["m1"], 2, 0), 30.0, 9);
+        let ms = [(m("fast", false), fast_full), (m("slow", false), slow_free)];
+        let r = refs(&ms);
+        assert!(r.hold && r.order.is_empty(), "wait for fast: {:?}", r.order);
+        // a slightly slower free machine is used at once
+        let fast_full = timed(st(&["m1"], &["m1"], 2, 2), 60.0, 9);
+        let ok_free = timed(st(&["m1"], &["m1"], 2, 0), 50.0, 9);
+        let ms = [(m("fast", false), fast_full), (m("ok", false), ok_free)];
+        let r = refs(&ms);
+        assert!(!r.hold && r.order == [1]);
+        // with a long line already waiting for the fast one, the free slow machine is fine
+        let fast_full = timed(st(&["m1"], &["m1"], 2, 2), 300.0, 9);
+        let slow_free = timed(st(&["m1"], &["m1"], 2, 0), 30.0, 9);
+        let ms = [(m("fast", false), fast_full), (m("slow", false), slow_free)];
+        let v: Vec<(Member, &MemberState)> = ms.iter().map(|(m, s)| (m.clone(), s)).collect();
+        let r = rank_detail(
+            "m1",
+            false,
+            &HashSet::new(),
+            100.0,
+            &v,
+            None,
+            200.0,
+            200.0,
+            false,
+            Some(30),
+        );
+        assert!(!r.hold);
+        // no queue, no waiting: the request must be answered or refused now
+        let r = rank_detail(
+            "m1",
+            false,
+            &HashSet::new(),
+            100.0,
+            &v,
+            None,
+            200.0,
+            200.0,
+            false,
+            None,
+        );
+        assert!(!r.hold && r.order == [1]);
+    }
+
+    #[test]
+    fn a_machine_that_keeps_failing_costs_more() {
+        let mut flaky = timed(st(&["m1"], &["m1"], 2, 0), 80.0, 9);
+        flaky.err_rate = 0.5; // 3.5x the time
+        flaky.last_used = 0.0;
+        let steady = timed(st(&["m1"], &["m1"], 2, 0), 40.0, 9);
+        let ms = [(m("flaky", false), flaky), (m("steady", false), steady)];
+        assert_eq!(detail(&ms, None, false).0, ["steady", "flaky"]);
+        let mut once = timed(st(&["m1"], &["m1"], 2, 0), 80.0, 9);
+        once.err_rate = 0.04; // one old failure fading away: still the faster machine
+        let steady = timed(st(&["m1"], &["m1"], 2, 0), 40.0, 9);
+        let ms = [(m("once", false), once), (m("steady", false), steady)];
+        assert_eq!(detail(&ms, None, false).0[0], "once");
+    }
+
+    #[test]
+    fn a_lone_machine_is_the_only_reason_and_a_short_answer_changes_nothing_about_order() {
+        let ms = [(m("a", false), timed(st(&["m1"], &["m1"], 2, 0), 40.0, 9))];
+        assert_eq!(detail(&ms, None, false), (vec!["a".into()], Why::Only));
+        assert!(Why::Fastest.text().contains("fastest"));
     }
 
     fn key(dt: i64, dr: i64) -> Key {

@@ -19,6 +19,7 @@ pub mod joincode;
 pub mod link;
 pub mod metrics;
 pub mod pool;
+pub mod profile;
 pub mod queue;
 pub mod serve;
 pub mod shard;

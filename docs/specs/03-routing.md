@@ -42,3 +42,5 @@ closes the stream; the member is quarantined. (v0.2 idea: replay on another memb
 The pool relays upstream bytes as they arrive (line by line), with no buffering beyond one line. It asks the member for
 `stream_options.include_usage` so the ledger has real token counts, and removes that extra chunk if the client did not ask.
 `GET /v1/models` returns the union of models of eligible members.
+
+> Superseded for placement by [13 scheduler v2](13-scheduler-v2.md): machines are now ranked by expected time to finish rather than the score above.

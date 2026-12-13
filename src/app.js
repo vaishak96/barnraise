@@ -36,6 +36,14 @@ const checkbox = (label, checked) => {
   const c = h('input', { type: 'checkbox', checked: !!checked });
   return { box: c, el: h('label', {}, c, label) };
 };
+function profileLines(p) {
+  const l = [];
+  if (p.cpu_cores != null) l.push(`${p.cpu_cores} processor cores`);
+  if (p.ram_gb != null) l.push(`${p.ram_gb} GB of memory${p.free_gb != null ? ', about ' + p.free_gb + ' GB free now' : ''}`);
+  if (p.gpu) l.push(`graphics: ${p.gpu}${p.vram_gb != null ? ', ' + p.vram_gb + ' GB' : ''}${p.unified_memory ? ' (shares the main memory)' : ''}`);
+  if (p.on_ac != null) l.push(p.on_ac ? 'on mains power' : `on battery${p.battery_pct != null ? ' (' + p.battery_pct + '%)' : ''}`);
+  return l.length ? l : ['nothing could be read'];
+}
 function bar(n, d) {
   const i = h('i'); i.style.width = (d ? Math.min(100, 100 * n / d) : 0) + '%';
   return h('span', { class: 'bar' }, i);
@@ -207,9 +215,9 @@ function poolView(v) {
     statBox.textContent = '';
     const st = p.stats || [];
     const ago = x => x == null ? 'never' : x < 5 ? 'just now' : x < 90 ? `${x} s ago` : `${Math.round(x / 60)} min ago`;
-    statBox.append(st.length ? table(['machine', 'answers given', 'tokens read', 'tokens written', 'speed', 'first word after', 'average answer', 'failed tries', 'last heard from'],
+    statBox.append(st.length ? table(['machine', 'answers given', 'tokens read', 'tokens written', 'speed', 'first word after', 'average answer', 'failed tries', 'last heard from', 'hardware'],
       st.map(m => [m.name, m.requests, m.tokens_in, m.tokens_out, m.tokens_per_s == null ? 'not measured yet' : m.tokens_per_s + ' tokens per second',
-        m.first_word_ms == null ? '-' : m.first_word_ms + ' ms', m.avg_answer_s == null ? '-' : m.avg_answer_s + ' s', m.errors, ago(m.last_seen_s)]))
+        m.first_word_ms == null ? '-' : m.first_word_ms + ' ms', m.avg_answer_s == null ? '-' : m.avg_answer_s + ' s', m.errors, ago(m.last_seen_s), m.hardware || 'not shared']))
       : h('div', { class: 'dim' }, 'Numbers appear here once a machine has joined and answered a question.'),
       h('div', { class: 'dim' }, 'For graphs, a monitoring tool can read the same numbers from /metrics (see the README).'));
     const by = {};
@@ -345,6 +353,7 @@ function machineView(v) {
       ['models shared', a.models.includes('*') ? 'all installed models' : a.models.join(', ')],
       ['pool', `${a.pool_name || '?'} (${a.mode === 'tunnel' ? 'this machine dials out, no open port' : 'pool dials this machine'})`],
       ['pool certificate', h('details', {}, h('summary', {}, 'Details'), h('span', { class: 'fp' }, fpFmt(a.pool_fp)))],
+      ['told the pool', a.profile_shared ? (a.profile ? [h('div', {}, 'These facts about this machine (nothing else): '), ...profileLines(a.profile).map(t => h('div', {}, t))] : 'nothing could be read') : 'nothing. You chose not to share hardware facts.'],
       ['when it serves', [a.idle_only_s ? `only after ${Math.round(a.idle_only_s / 60)} idle min; ` : '', a.schedule ? `window ${a.schedule}; ` : '', a.allow_shard ? `may hold part of a large model${a.shard_mem ? ' up to ' + a.shard_mem + ' MB' : ''}` : 'always whole models']],
       ['what you give and get', S.pool ? 'You also own a pool: see the Pool tab for what each key used.' : 'Your work is counted above. Use the Ask tab to ask the pool a question.'],
     ]));
@@ -360,6 +369,7 @@ function joinView(v) {
   const name = h('input', { type: 'text', value: S.hostname, maxlength: '40' });
   const burl = h('input', { type: 'text', value: 'http://127.0.0.1:11434' });
   const modelBox = h('div'), allM = checkbox('Share every installed model', false);
+  const prof = checkbox('Tell the pool about this machine (processor cores, memory, graphics, mains or battery) so it can send work to the right machine', true);
   const conc = h('input', { type: 'number', value: '1', min: '1', max: '256' });
   const idleC = checkbox('Only serve when I am not using this computer', false);
   const idleM = h('input', { type: 'number', value: '5', min: '1' });
@@ -416,7 +426,7 @@ function joinView(v) {
     const warn = h('div', { class: 'note' });
     const more = h('details', {}, h('summary', {}, 'More options'),
       field('Name of this machine', name), field('Model program on this machine', burl), btn('Detect', () => go(async () => { touched = true; await scan(); warn.textContent = missing() || ''; })),
-      allM.el, field('Most requests at once', conc),
+      allM.el, prof.el, field('Most requests at once', conc),
       idleC.el, field('Idle minutes before serving', idleM),
       schC.el, h('div', { class: 'grid2' }, field('From (HH:MM)', s1), field('Until (HH:MM)', s2)),
       shC.el, field('Memory cap for a shard (MB, 0 = no cap)', shM),
@@ -430,7 +440,7 @@ function joinView(v) {
           const models = [...modelBox.querySelectorAll('input[data-model]')].filter(i => i.checked).map(i => i.dataset.model);
           if (!models.length && !allM.box.checked) throw new Error('Tick at least one model to share, then press Join pool again.');
           await call('join', {
-            invite: info.from_code ? '' : paste.value, name: name.value, backend: burl.value, models, all_models: allM.box.checked,
+            invite: info.from_code ? '' : paste.value, share_profile: prof.box.checked, name: name.value, backend: burl.value, models, all_models: allM.box.checked,
             max_concurrent: +conc.value, idle_minutes: idleC.box.checked ? +idleM.value : 0,
             schedule: schC.box.checked ? s1.value + '-' + s2.value : '', allow_shard: shC.box.checked,
             shard_mem: shC.box.checked ? +shM.value : 0, connection: conn.value, port: conn.value === 'lan' ? +port.value : 0,
@@ -547,7 +557,7 @@ function askView(v) {
       chat.messages.push({ role: 'assistant', content: got });
       const p = meta && meta.prompt_tokens, c = meta && meta.completion_tokens;
       ans.append(h('div', { class: 'meta' }, meta
-        ? `answered by ${meta.member || 'a machine'} \u00b7 ` + (p != null && c != null ? `${p} in + ${c} out = ${p + c} tokens` : 'token count not reported') + ` \u00b7 ${(meta.ms / 1000).toFixed(1)} s`
+        ? `answered by ${meta.member || 'a machine'} \u00b7 ` + (p != null && c != null ? `${p} in + ${c} out = ${p + c} tokens` : 'token count not reported') + ` \u00b7 ${(meta.ms / 1000).toFixed(1)} s` + (meta.why ? ` \u00b7 ${meta.why}` : '')
         : 'answer cut short'));
     } catch (e) {
       out.textContent = e.name === 'AbortError' ? (got || '(stopped)') : 'Could not get an answer: ' + e.message;

@@ -75,6 +75,9 @@ pub struct MemberStat {
     pub tokens_per_s: Option<f64>,
     pub ttfb_s: Option<f64>,
     pub last_seen_s: Option<f64>,
+    pub error_rate: f64,
+    pub on_ac: Option<bool>,
+    pub profile: Option<crate::profile::Profile>,
     pub ttfb: Hist,
     pub duration: Hist,
 }
@@ -99,6 +102,9 @@ pub fn collect(p: &Pool) -> Vec<MemberStat> {
                 },
                 tokens_per_s: s.tps,
                 ttfb_s: s.ttfb,
+                error_rate: s.err_rate,
+                on_ac: s.info.profile.as_ref().and_then(|pr| pr.on_ac),
+                profile: s.info.profile.clone(),
                 last_seen_s: s.last_seen.map(|x| (now - x).max(0.0)),
                 ttfb: s.hist_ttfb.clone(),
                 duration: s.hist_dur.clone(),
@@ -293,9 +299,34 @@ pub fn view(p: &Pool) -> serde_json::Value {
                 "tokens_per_s": s.tokens_per_s.map(|t| (t * 10.0).round() / 10.0),
                 "first_word_ms": s.ttfb_s.map(|t| (t * 1000.0).round() as i64),
                 "avg_answer_s": avg.map(|a| (a * 10.0).round() / 10.0),
+                "error_rate": (s.error_rate * 100.0).round() / 100.0,
+                "on_ac": s.on_ac, "hardware": s.profile.as_ref().map(hardware_text),
                 "last_seen_s": s.last_seen_s.map(|x| x.round() as i64),
             })
         })
         .collect();
     serde_json::Value::Array(rows)
+}
+
+/// One plain-words line for the Stats table, from what the machine chose to share.
+pub fn hardware_text(p: &crate::profile::Profile) -> String {
+    let mut bits = vec![];
+    if let Some(c) = p.cpu_cores {
+        bits.push(format!("{c} cores"));
+    }
+    if let Some(r) = p.ram_gb {
+        bits.push(format!("{r} GB memory"));
+    }
+    match (&p.gpu, p.vram_gb) {
+        (Some(g), Some(v)) => bits.push(format!("{g}, {v} GB")),
+        (Some(g), None) => bits.push(g.clone()),
+        _ => {}
+    }
+    match (p.on_ac, p.battery_pct) {
+        (Some(true), _) => bits.push("on mains power".into()),
+        (Some(false), Some(b)) => bits.push(format!("on battery ({b}%)")),
+        (Some(false), None) => bits.push("on battery".into()),
+        _ => {}
+    }
+    bits.join(", ")
 }

@@ -465,6 +465,14 @@ async fn ask(State(a): S, req: Request) -> Response {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let why = up
+        .headers()
+        .get("x-barnraise-why")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .take(120)
+        .collect::<String>();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
     let app = a.clone();
     tokio::spawn(async move {
@@ -492,7 +500,7 @@ async fn ask(State(a): S, req: Request) -> Response {
             }
             g.1 += prompt.unwrap_or(0) + completion.unwrap_or(0);
         }
-        let summary = json!({"member": member, "prompt_tokens": prompt, "completion_tokens": completion,
+        let summary = json!({"member": member, "why": why, "prompt_tokens": prompt, "completion_tokens": completion,
                              "ms": t0.elapsed().as_millis() as i64});
         let _ = tx
             .send(Ok(bytes::Bytes::from(format!(
@@ -595,6 +603,7 @@ async fn agent_view(r: &AgentRun) -> Value {
            "idle_only_s": cfg.idle_only, "schedule": cfg.schedule, "allow_shard": cfg.allow_shard,
            "shard_mem": cfg.shard_mem, "served_requests": req, "served_tokens": tok,
            "activity": a.recent_requests(),
+           "profile": crate::agent::shared_profile(&cfg), "profile_shared": cfg.share_profile,
            "on_backup": a.on_backup.load(SeqCst)})
 }
 
@@ -927,6 +936,7 @@ async fn join(rt: &mut Rt, v: &Value) -> Result<Value, String> {
         port: port_of(v, "port", 0)?,
         advertise: None,
         force: true,
+        share_profile: v["share_profile"].as_bool().unwrap_or(true),
     };
     let (cfg, _) = cli::do_join(args)?;
     let host = cfg.host.clone().unwrap_or_else(|| "127.0.0.1".into());

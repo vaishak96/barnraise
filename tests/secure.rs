@@ -166,6 +166,7 @@ fn agent_cfg(
         backup_urls: vec![],
         backup_fp: String::new(),
         failover_after: 15,
+        share_profile: true,
     }
 }
 

@@ -93,6 +93,9 @@ pub struct Fb {
     pub delay: f64,
     pub mode: String,
     pub ollama: bool,
+    pub pad: usize,
+    pub serial: bool,
+    pub gate: tokio::sync::Mutex<()>,
     pub requests: AtomicUsize,
 }
 
@@ -103,6 +106,10 @@ pub struct BackendOpts {
     pub delay: f64,
     pub mode: &'static str,
     pub ollama: bool,
+    /// Extra words in every answer (so it has enough tokens for speed to be measured).
+    pub pad: usize,
+    /// Answer one request at a time, like a single GPU: the others queue inside the backend.
+    pub serial: bool,
 }
 
 impl Default for BackendOpts {
@@ -113,6 +120,8 @@ impl Default for BackendOpts {
             delay: 0.0,
             mode: "ok",
             ollama: true,
+            pad: 0,
+            serial: false,
         }
     }
 }
@@ -151,14 +160,22 @@ async fn fb_handler(State(fb): State<Arc<Fb>>, req: Request) -> Response {
         .unwrap();
     let r: Value = serde_json::from_slice(&body).unwrap();
     fb.fb_count();
-    tokio::time::sleep(Duration::from_secs_f64(fb.delay)).await;
+    {
+        let _one_at_a_time = if fb.serial {
+            Some(fb.gate.lock().await)
+        } else {
+            None
+        };
+        tokio::time::sleep(Duration::from_secs_f64(fb.delay)).await;
+    }
     if fb.mode == "500" {
         return json_resp(500, &json!({"error": "boom"}));
     }
-    let words: Vec<String> = format!("{} says hello world", fb.label)
+    let mut words: Vec<String> = format!("{} says hello world", fb.label)
         .split(' ')
         .map(String::from)
         .collect();
+    words.extend((0..fb.pad).map(|i| format!("w{i}")));
     if !r["stream"].as_bool().unwrap_or(false) {
         return json_resp(
             200,
@@ -208,6 +225,9 @@ impl FakeBackend {
             delay: o.delay,
             mode: o.mode.into(),
             ollama: o.ollama,
+            pad: o.pad,
+            serial: o.serial,
+            gate: tokio::sync::Mutex::new(()),
             requests: AtomicUsize::new(0),
         });
         let (l, port) = bind_free().await;
@@ -385,6 +405,7 @@ impl Cluster {
             backup_urls: vec![],
             backup_fp: String::new(),
             failover_after: 15,
+            share_profile: true,
         };
         let (idle, now) = (o.idle.clone(), o.now.clone());
         let agent = Agent::new(

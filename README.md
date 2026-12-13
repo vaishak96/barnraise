@@ -151,6 +151,29 @@ On macOS the agent reads `HIDIdleTime` from `ioreg`: with `--idle-only 300` the 
 without keyboard or mouse input. On other systems idle time is unknown, so idle-only refuses (it fails closed); use
 `--schedule` there. A request already running when you return to the machine is finished, not killed.
 
+## Scheduler
+
+Each request goes to the machine expected to finish it first: measured tokens per second per model, load, whether the
+model is already loaded, and recent failures. A machine only gets a model it has memory for (the model file plus the
+prompt, with 20% headroom). Among the machines that can do it, the smallest one within 20% of the fastest time gets
+the request, so big machines stay free for big models; ties go to the idlest, then to one on mains power. Machines that
+have not been timed yet get a turn every few requests; a conversation stays on its machine unless that machine is much slower. A
+machine can share its cores, memory, graphics and power state to help (`join --no-profile` keeps it private; My machine
+shows exactly what is sent). Every answer says why it was placed where it was. See
+[spec 13](docs/specs/13-scheduler-v2.md).
+
+Mixed-speed benchmark (three fake machines, 50 / 150 / 500 ms an answer, one answer at a time each, 240 requests,
+2 / 4 / 8 parallel clients), v1 (load ratio plus a speed nudge) against v2:
+
+| clients | p50 v1 / v2 | p95 v1 / v2 | requests per second v1 / v2 |
+|---|---|---|---|
+| 2 | 56 / 58 ms | 505 / 156 ms | 20.4 / 21.1 |
+| 4 | 104 / 105 ms | 505 / 305 ms | 26.4 / 25.5 |
+| 8 (all machines saturated) | 205 / 204 ms | 1050 / 1051 ms | 26.5 / 26.5 |
+
+The gain is in the tail at light and medium load, where v1 still gave the slowest machine a third of the work; at
+saturation every machine has to work and the two behave the same.
+
 ## Dashboard
 
 `http://127.0.0.1:8741/` (loopback only; foreign `Host`/`Origin` rejected, JSON-only POST, CSP, no `innerHTML`):

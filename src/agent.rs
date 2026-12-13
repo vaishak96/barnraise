@@ -44,6 +44,9 @@ fn auto() -> String {
 fn one() -> usize {
     1
 }
+fn yes() -> bool {
+    true
+}
 fn default_failover() -> u64 {
     15
 }
@@ -115,6 +118,14 @@ pub struct AgentCfg {
     /// Seconds the primary pool must stay unreachable before this machine moves to the standby.
     #[serde(default = "default_failover")]
     pub failover_after: u64,
+    /// Tell the pool this machine's cores, memory, graphics and power state (best effort).
+    #[serde(default = "yes")]
+    pub share_profile: bool,
+}
+
+/// Exactly what this machine tells the pool about its hardware (`None` when the owner said no).
+pub fn shared_profile(cfg: &AgentCfg) -> Option<crate::profile::Profile> {
+    cfg.share_profile.then(crate::profile::current)
 }
 
 type IdleFn = Box<dyn Fn() -> Option<f64> + Send + Sync>;
@@ -299,17 +310,25 @@ impl Agent {
 
     pub async fn info(&self) -> Value {
         let (mut ok, mut reason) = self.evaluate();
-        let (models, loaded) = match self.backend.models().await {
+        let (models, loaded, sizes) = match self.backend.listing().await {
             Some(i) => {
-                let names = self.allow(i);
+                let sizes: std::collections::HashMap<String, u64> = i
+                    .iter()
+                    .filter_map(|(n, s)| Some((n.clone(), (*s)?)))
+                    .collect();
+                let names = self.allow(i.into_iter().map(|m| m.0).collect());
                 let loaded = self.backend.loaded(&names).await;
-                (names, loaded)
+                let sizes: std::collections::HashMap<String, u64> = names
+                    .iter()
+                    .filter_map(|n| Some((n.clone(), *sizes.get(n)?)))
+                    .collect();
+                (names, loaded, sizes)
             }
             None => {
                 if ok {
                     (ok, reason) = (false, "backend unreachable".into());
                 }
-                (vec![], vec![])
+                (vec![], vec![], Default::default())
             }
         };
         if !ok {
@@ -317,8 +336,8 @@ impl Agent {
         }
         let c = lock(&self.cfg);
         json!({"name": c.name, "version": VERSION, "backend": self.backend.kind(), "models": models,
-               "loaded": loaded, "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent,
-               "accepting": ok, "reason": reason,
+               "loaded": loaded, "model_bytes": sizes, "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent,
+               "accepting": ok, "reason": reason, "profile": shared_profile(&c),
                "primary_down_s": lock(&self.primary_down).map(|t| t.elapsed().as_secs_f64()),
                "shard": {"allowed": c.allow_shard, "mem_mb": c.shard_mem, "active": self.shard.active()}})
     }

@@ -129,6 +129,9 @@ enum Cmd {
         /// listen mode: the pool dials this machine (default is an outbound tunnel, no open port)
         #[arg(long)]
         listen: bool,
+        /// do not tell the pool this machine's cores, memory, graphics or power state
+        #[arg(long)]
+        no_profile: bool,
         /// take part in sharded models (llama.cpp RPC); off unless you say so
         #[arg(long)]
         allow_shard: bool,
@@ -721,6 +724,7 @@ pub fn do_join(a: JoinArgs) -> Result<(AgentCfg, String), String> {
             .map(|b| b.fp.clone())
             .unwrap_or_default(),
         failover_after: 15,
+        share_profile: a.share_profile,
     };
     write_json_file(&path, &cfg).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok((cfg, id.fp))
@@ -770,6 +774,7 @@ pub struct JoinArgs {
     pub port: u16,
     pub advertise: Option<String>,
     pub force: bool,
+    pub share_profile: bool,
 }
 
 fn cmd_rotate(pool_side: bool, agent_side: bool, invite: Option<String>) {
@@ -1134,7 +1139,9 @@ pub async fn main() {
             port,
             advertise,
             force,
+            no_profile,
         } => cmd_join(JoinArgs {
+            share_profile: !no_profile,
             listen,
             allow_shard,
             shard_mem,

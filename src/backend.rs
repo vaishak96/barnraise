@@ -76,6 +76,12 @@ impl Backend {
 
     /// Installed model names, or `None` when the backend is unreachable.
     pub async fn models(&self) -> Option<Vec<String>> {
+        Some(self.listing().await?.into_iter().map(|m| m.0).collect())
+    }
+
+    /// Installed models with their file size in bytes where the backend says (Ollama `/api/tags`
+    /// `size`, llama-server `/v1/models` `meta.size`).
+    pub async fn listing(&self) -> Option<Vec<(String, Option<u64>)>> {
         let (path, key) = if self.detect().await == "ollama" {
             ("/api/tags", ("models", "name"))
         } else {
@@ -87,7 +93,10 @@ impl Backend {
                 .as_array()
                 .map(|a| {
                     a.iter()
-                        .filter_map(|m| m[key.1].as_str().map(String::from))
+                        .filter_map(|m| {
+                            let size = m["size"].as_u64().or_else(|| m["meta"]["size"].as_u64());
+                            m[key.1].as_str().map(|n| (n.to_string(), size))
+                        })
                         .collect()
                 })
                 .unwrap_or_default(),
