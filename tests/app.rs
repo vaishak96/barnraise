@@ -1234,7 +1234,7 @@ async fn wrong_codes_lock_the_pool_out_and_burn_the_real_code() {
 async fn new_endpoints_keep_csrf_and_origin_rules() {
     let _g = serial();
     let a = AppProc::start(free_port()).await;
-    for act in ["join-code-create", "join-lookup"] {
+    for act in ["join-code-create", "join-lookup", "sharing"] {
         let r =
             a.c.post(a.url(&format!("/api/do/{act}")))
                 .header("origin", format!("http://127.0.0.1:{}", a.port))
@@ -1428,5 +1428,62 @@ async fn pod_actions_keep_csrf_and_origin_rules_and_a_stale_card_gets_a_plain_me
     assert!(
         v["error"].as_str().unwrap().contains("left the pool"),
         "{v}"
+    );
+}
+
+#[tokio::test]
+async fn my_machine_switches_flip_and_are_kept_in_the_config() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let a = AppProc::start(free_port()).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": free_port()}),
+    )
+    .await;
+    let b = AppProc::start(free_port()).await;
+    let code = a.ok("invite", json!({"own": false})).await["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // a machine that joined with downloads off and everything shared
+    b.ok(
+        "join",
+        json!({"invite": code, "name": "flip", "backend": fb.url(), "models": ["m1"],
+               "allow_pull": false}),
+    )
+    .await;
+    assert_eq!(b.state().await["agent"]["allow_pull"], false);
+    // it can opt in later, and switch single facts off
+    b.ok(
+        "sharing",
+        json!({"allow_pull": true, "share": {"chip": false, "power": false}}),
+    )
+    .await;
+    let ag = b.state().await["agent"].clone();
+    assert_eq!(ag["allow_pull"], true);
+    assert_eq!(
+        ag["share"],
+        json!({"cores": true, "chip": false, "memory": true, "free_memory": true,
+               "gpu": true, "power": false, "disk": true})
+    );
+    assert!(ag["profile"]["chip"].is_null() && ag["profile"]["cpu_cores"].as_i64().unwrap() >= 1);
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(b._home.path().join("agent.json")).unwrap()).unwrap();
+    assert_eq!(
+        (saved["allow_pull"].clone(), saved["share"]["chip"].clone()),
+        (json!(true), json!(false))
+    );
+    // the master switch hides everything and brings it back
+    b.ok("sharing", json!({"share_profile": false})).await;
+    let ag = b.state().await["agent"].clone();
+    assert!(ag["profile"].is_null() && ag["profile_shared"] == false);
+    b.ok("sharing", json!({"share_profile": true})).await;
+    assert_eq!(b.state().await["agent"]["profile_shared"], true);
+    // nothing to change without a pool
+    let lone = AppProc::start(free_port()).await;
+    assert_eq!(
+        lone.act("sharing", json!({"allow_pull": true})).await.0,
+        400
     );
 }

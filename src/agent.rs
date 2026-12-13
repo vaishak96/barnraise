@@ -798,6 +798,13 @@ impl Agent {
         notify_pool_leave(&self.cfg()).await;
     }
 
+    /// Change the config and keep it: used for the sharing switches on My machine. The next
+    /// `info` report already reflects it.
+    pub fn update_cfg(&self, f: impl FnOnce(&mut AgentCfg)) {
+        f(&mut lock(&self.cfg));
+        self.persist();
+    }
+
     /// Pause or resume serving (persisted). Pausing also leaves any shard group.
     pub fn set_paused(&self, paused: bool) {
         lock(&self.cfg).paused = paused;

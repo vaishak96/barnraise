@@ -758,6 +758,33 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
             r.agent.set_paused(name == "pause");
             Ok(json!({"ok": true}))
         }
+        "sharing" => {
+            let r = rt
+                .agent
+                .as_ref()
+                .ok_or("this machine has not joined a pool")?;
+            r.agent.update_cfg(|c| {
+                if let Some(b) = v["share_profile"].as_bool() {
+                    c.share_profile = b;
+                }
+                if let Some(b) = v["allow_pull"].as_bool() {
+                    c.allow_pull = b;
+                }
+                // only the switches that were sent change
+                let mut share = serde_json::to_value(c.share).unwrap_or_default();
+                if let (Some(now), Some(sent)) = (share.as_object_mut(), v["share"].as_object()) {
+                    for (k, b) in sent {
+                        if now.contains_key(k)
+                            && let Some(b) = b.as_bool()
+                        {
+                            now.insert(k.clone(), b.into());
+                        }
+                    }
+                }
+                c.share = serde_json::from_value(share).unwrap_or(c.share);
+            });
+            Ok(json!({"ok": true}))
+        }
         "leave" => {
             if !flag(v, "confirm") {
                 return Err("leaving needs confirmation".into());

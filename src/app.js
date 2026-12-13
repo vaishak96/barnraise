@@ -46,6 +46,12 @@ function profileLines(p) {
   if (p.free_disk_gb != null) l.push(`about ${p.free_disk_gb} GB of free disk space for models`);
   return l.length ? l : ['nothing could be read'];
 }
+// A switch on My machine: changing it is saved at once and takes effect on the next report to the pool.
+function toggle(label, on, body) {
+  const c = checkbox(label, on);
+  c.box.addEventListener('change', () => go(() => call('sharing', body(c.box.checked))));
+  return c.el;
+}
 const SHARE_SWITCHES = [['cores', 'processor cores'], ['chip', 'processor name'], ['memory', 'memory'], ['free_memory', 'free memory right now'],
   ['gpu', 'graphics'], ['power', 'mains or battery'], ['disk', 'free disk space']];
 function bar(n, d) {
@@ -382,8 +388,9 @@ function machineView(v) {
       ['models shared', a.models.includes('*') ? 'all installed models' : a.models.join(', ')],
       ['pool', `${a.pool_name || '?'} (${a.mode === 'tunnel' ? 'this machine dials out, no open port' : 'pool dials this machine'})`],
       ['pool certificate', h('details', {}, h('summary', {}, 'Details'), h('span', { class: 'fp' }, fpFmt(a.pool_fp)))],
-      ['you share', a.profile_shared ? SHARE_SWITCHES.map(([k, t]) => h('div', {}, `${t}: ${a.share[k] ? 'yes' : 'no'}`)) : 'nothing. All hardware facts are off.'],
-      ['downloads', a.allow_pull ? 'The pool may download models here.' : 'The pool may not download models here.'],
+      ['you share', [toggle('Tell the pool about this machine at all', a.profile_shared, on => ({ share_profile: on })),
+        ...SHARE_SWITCHES.map(([k, t]) => toggle(t, a.share[k], on => ({ share: { [k]: on } })))]],
+      ['downloads', toggle('Allow the pool to download models here', a.allow_pull, on => ({ allow_pull: on }))],
       ['told the pool', a.profile_shared ? (a.profile ? [h('div', {}, 'These facts about this machine (nothing else): '), ...profileLines(a.profile).map(t => h('div', {}, t))] : 'nothing could be read') : 'nothing. You chose not to share hardware facts.'],
       ['when it serves', [a.idle_only_s ? `only after ${Math.round(a.idle_only_s / 60)} idle min; ` : '', a.schedule ? `window ${a.schedule}; ` : '', a.allow_shard ? `may hold part of a large model${a.shard_mem ? ' up to ' + a.shard_mem + ' MB' : ''}` : 'always whole models']],
       ['what you give and get', S.pool ? 'You also own a pool: see the Pool tab for what each key used.' : 'Your work is counted above. Use the Ask tab to ask the pool a question.'],
@@ -400,6 +407,7 @@ function joinView(v) {
   const name = h('input', { type: 'text', value: S.hostname, maxlength: '40' });
   const burl = h('input', { type: 'text', value: 'http://127.0.0.1:11434' });
   const modelBox = h('div'), allM = checkbox('Share every installed model', false);
+  const shareAll = checkbox('Tell the pool about this machine, so it can send work to the right machine (untick to share nothing)', true);
   const prof = SHARE_SWITCHES.map(([k, t]) => [k, checkbox('Tell the pool this machine\'s ' + t, true)]);
   const pull = checkbox('Allow the pool to download models here', true);
   const conc = h('input', { type: 'number', value: '1', min: '1', max: '256' });
@@ -458,7 +466,7 @@ function joinView(v) {
     const warn = h('div', { class: 'note' });
     const more = h('details', {}, h('summary', {}, 'More options'),
       field('Name of this machine', name), field('Model program on this machine', burl), btn('Detect', () => go(async () => { touched = true; await scan(); warn.textContent = missing() || ''; })),
-      allM.el, ...prof.map(([, c]) => c.el), pull.el, field('Most requests at once', conc),
+      allM.el, shareAll.el, ...prof.map(([, c]) => c.el), pull.el, field('Most requests at once', conc),
       idleC.el, field('Idle minutes before serving', idleM),
       schC.el, h('div', { class: 'grid2' }, field('From (HH:MM)', s1), field('Until (HH:MM)', s2)),
       shC.el, field('Memory cap for a shard (MB, 0 = no cap)', shM),
@@ -472,7 +480,7 @@ function joinView(v) {
           const models = [...modelBox.querySelectorAll('input[data-model]')].filter(i => i.checked).map(i => i.dataset.model);
           if (!models.length && !allM.box.checked) throw new Error('Tick at least one model to share, then press Join pool again.');
           await call('join', {
-            invite: info.from_code ? '' : paste.value, allow_pull: pull.box.checked, share_profile: true, share: Object.fromEntries(prof.map(([k, c]) => [k, c.box.checked])), name: name.value, backend: burl.value, models, all_models: allM.box.checked,
+            invite: info.from_code ? '' : paste.value, allow_pull: pull.box.checked, share_profile: shareAll.box.checked, share: Object.fromEntries(prof.map(([k, c]) => [k, c.box.checked])), name: name.value, backend: burl.value, models, all_models: allM.box.checked,
             max_concurrent: +conc.value, idle_minutes: idleC.box.checked ? +idleM.value : 0,
             schedule: schC.box.checked ? s1.value + '-' + s2.value : '', allow_shard: shC.box.checked,
             shard_mem: shC.box.checked ? +shM.value : 0, connection: conn.value, port: conn.value === 'lan' ? +port.value : 0,
