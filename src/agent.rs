@@ -415,13 +415,13 @@ impl Agent {
             Some(i) => {
                 let sizes: std::collections::HashMap<String, u64> = i
                     .iter()
-                    .filter_map(|(n, s, _)| Some((n.clone(), (*s)?)))
+                    .filter_map(|m| Some((m.name.clone(), m.size?)))
                     .collect();
                 let digests: std::collections::HashMap<String, String> = i
                     .iter()
-                    .filter_map(|(n, _, d)| Some((n.clone(), d.clone()?)))
+                    .filter_map(|m| Some((m.name.clone(), m.digest.clone()?)))
                     .collect();
-                let names = self.allow(i.into_iter().map(|m| m.0).collect());
+                let names = self.allow(i.into_iter().map(|m| m.name).collect());
                 let mut shapes = std::collections::HashMap::new();
                 if self.backend.kind() == "ollama" {
                     for n in &names {

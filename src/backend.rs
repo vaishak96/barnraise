@@ -7,6 +7,14 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
+/// One installed model as the backend lists it.
+pub struct Listed {
+    pub name: String,
+    /// File size in bytes, where the backend says.
+    pub size: Option<u64>,
+    pub digest: Option<String>,
+}
+
 pub struct Backend {
     pub url: String,
     kind: Mutex<String>,
@@ -81,12 +89,12 @@ impl Backend {
 
     /// Installed model names, or `None` when the backend is unreachable.
     pub async fn models(&self) -> Option<Vec<String>> {
-        Some(self.listing().await?.into_iter().map(|m| m.0).collect())
+        Some(self.listing().await?.into_iter().map(|m| m.name).collect())
     }
 
     /// Installed models with their file size in bytes where the backend says (Ollama `/api/tags`
     /// `size`, llama-server `/v1/models` `meta.size`).
-    pub async fn listing(&self) -> Option<Vec<(String, Option<u64>, Option<String>)>> {
+    pub async fn listing(&self) -> Option<Vec<Listed>> {
         let (path, key) = if self.detect().await == "ollama" {
             ("/api/tags", ("models", "name"))
         } else {
@@ -101,7 +109,11 @@ impl Backend {
                         .filter_map(|m| {
                             let size = m["size"].as_u64().or_else(|| m["meta"]["size"].as_u64());
                             let digest = m["digest"].as_str().map(String::from);
-                            m[key.1].as_str().map(|n| (n.to_string(), size, digest))
+                            m[key.1].as_str().map(|n| Listed {
+                                name: n.to_string(),
+                                size,
+                                digest,
+                            })
                         })
                         .collect()
                 })
@@ -125,9 +137,7 @@ impl Backend {
             installed.to_vec()
         }
     }
-}
 
-impl Backend {
     /// Cache shape of an Ollama model from `/api/show`, asked once per digest.
     pub async fn shape(&self, model: &str, digest: &str) -> Option<KvShape> {
         if let Some(s) = self
@@ -155,23 +165,7 @@ impl Backend {
             .insert(digest.to_string(), shape);
         shape
     }
-}
 
-/// `model_info` keys are prefixed by the architecture, for example `llama.block_count`.
-fn parse_shape(show: &Value) -> Option<KvShape> {
-    let info = &show["model_info"];
-    let arch = info["general.architecture"].as_str()?;
-    let get = |k: &str| info[format!("{arch}.{k}")].as_u64().map(|n| n as u32);
-    let heads = get("attention.head_count")?;
-    Some(KvShape {
-        layers: get("block_count")?,
-        kv_heads: get("attention.head_count_kv").unwrap_or(heads),
-        head_dim: get("attention.key_length")
-            .or_else(|| get("embedding_length")?.checked_div(heads))?,
-    })
-}
-
-impl Backend {
     /// Ollama `POST /api/pull`: `on_progress(completed, total)` is called as layers download,
     /// both summed over every digest seen so far. Dropping this future closes the connection.
     pub async fn pull(
@@ -214,4 +208,18 @@ impl Backend {
         }
         Err("the backend ended the download early".into())
     }
+}
+
+/// `model_info` keys are prefixed by the architecture, for example `llama.block_count`.
+fn parse_shape(show: &Value) -> Option<KvShape> {
+    let info = &show["model_info"];
+    let arch = info["general.architecture"].as_str()?;
+    let get = |k: &str| info[format!("{arch}.{k}")].as_u64().map(|n| n as u32);
+    let heads = get("attention.head_count")?;
+    Some(KvShape {
+        layers: get("block_count")?,
+        kv_heads: get("attention.head_count_kv").unwrap_or(heads),
+        head_dim: get("attention.key_length")
+            .or_else(|| get("embedding_length")?.checked_div(heads))?,
+    })
 }

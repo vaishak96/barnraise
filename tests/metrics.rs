@@ -233,6 +233,7 @@ async fn the_member_overview_has_the_pod_card_but_no_suggestion_and_shows_none()
     };
     c.add_with("b", o).await;
     c.refresh().await;
+    c.pool.set_address("https://pool.example:8740");
     c.pool.pod().record_wait(Wait {
         model: "m1".into(),
         waited_s: 30.0,
@@ -240,6 +241,7 @@ async fn the_member_overview_has_the_pod_card_but_no_suggestion_and_shows_none()
         kind: WaitKind::Queued,
     });
     let pod = c.pool.overview_for("a")["pod"].clone();
+    assert_eq!(pod["address"], "https://pool.example:8740");
     assert_eq!(pod["machines"], 2, "{pod}");
     assert!(pod.get("suggestions").is_none(), "{pod}");
     assert_eq!(

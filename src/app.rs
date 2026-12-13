@@ -50,6 +50,17 @@ struct PoolRun {
     app_key: String,
 }
 
+impl PoolRun {
+    /// The pool as the owner's screens show it: the snapshot, its address and mode, the Pod.
+    fn owner_view(&self) -> Value {
+        let mut s = self.pool.snapshot();
+        s["url"] = json!(self.base_url);
+        s["mode"] = json!(self.mode);
+        s["pod"] = self.pool.pod_view().to_json(&self.base_url, true);
+        s
+    }
+}
+
 #[derive(Default)]
 struct Rt {
     pool: Option<PoolRun>,
@@ -192,11 +203,7 @@ async fn poolview(State(a): S, h: HeaderMap) -> Response {
     }
     let rt = a.rt.lock().await;
     if let Some(p) = &rt.pool {
-        let mut s = p.pool.snapshot();
-        s["url"] = json!(p.base_url);
-        s["mode"] = json!(p.mode);
-        s["pod"] = p.pool.pod_view().to_json(&p.base_url, true);
-        return js(200, &json!({"role": "owner", "pool": s}));
+        return js(200, &json!({"role": "owner", "pool": p.owner_view()}));
     }
     let Some(r) = &rt.agent else {
         return js(200, &json!({"role": "none"}));
@@ -545,11 +552,8 @@ fn ask_info(rt: &Rt, tally: (f64, i64)) -> Value {
 async fn view(rt: &Rt, tally: (f64, i64)) -> Value {
     let saved_pool: Option<Value> = read_json_file(&home().join("pool.json"));
     let pool = rt.pool.as_ref().map(|p| {
-        let mut s = p.pool.snapshot();
-        s["url"] = json!(p.base_url);
-        s["mode"] = json!(p.mode);
+        let mut s = p.owner_view();
         s["port"] = json!(p.port);
-        s["pod"] = p.pool.pod_view().to_json(&p.base_url, true);
         s
     });
     let agent = match &rt.agent {
@@ -868,6 +872,7 @@ async fn start_pool(rt: &mut Rt) -> Result<(), String> {
         .map_err(|e| format!("cannot bind {host}:{port}: {e}"))?;
     let p = Pool::new(db, id, 600.0, pool::POLL_EVERY, Limits::default());
     p.set_queue(64, Duration::from_secs(60));
+    p.set_address(&base_url);
     *p.metrics_token.lock().unwrap_or_else(|e| e.into_inner()) = cli::metrics_token();
     p.start();
     if mode == "lan" {

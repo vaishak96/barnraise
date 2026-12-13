@@ -415,7 +415,7 @@ impl Sim {
 
     fn tick(&mut self) {
         self.last_tick_ms = self.now_ms;
-        let v = self.pod.view(&self.facts(), self.queue.len());
+        let v = self.pod.view(&self.facts(), self.queue.len(), &[]);
         let ids: HashSet<String> = v.suggestions.iter().map(|s| s.id.clone()).collect();
         for s in &v.suggestions {
             if self.visible.insert(s.id.clone()) {
@@ -478,18 +478,18 @@ impl Sim {
                     // the suggestion's machine and model, for the log
                     let s = self
                         .pod
-                        .view(&facts, 0)
+                        .view(&facts, 0, &[])
                         .suggestions
                         .into_iter()
                         .find(|s| s.id == id);
-                    if self.pod.hide(&id, &facts).is_ok() {
+                    if self.pod.hide(&id, &facts, &[]).is_ok() {
                         let s = s.expect("hide succeeded, so the suggestion was visible");
                         self.hides += 1;
                         self.hidden.push((self.now_ms, s.machine, s.model));
                     }
                 } else if self
                     .pod
-                    .load(&id, &facts, &self.puller)
+                    .load(&id, &facts, &[], &self.puller)
                     .now_or_never()
                     .unwrap()
                     .is_ok()

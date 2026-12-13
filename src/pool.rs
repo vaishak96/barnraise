@@ -255,10 +255,13 @@ pub fn rank_detail(
         let warm = s.info.loaded.iter().any(|x| x == model);
         let room = if warm { total } else { p.free_gb.or(total) };
         let free = room.map(|r| (r * GIB) as u64);
-        !matches!(
-            crate::fit::fits(*bytes, None, ctx_tokens as u32, free),
-            crate::fit::Fit::No { .. }
+        crate::fit::fits(
+            *bytes,
+            s.info.model_shapes.get(model).copied(),
+            ctx_tokens as u32,
+            free,
         )
+        .may_fit()
     };
     let size_of = |s: &MemberState| {
         s.info
@@ -609,6 +612,16 @@ impl Pool {
     /// The virtual pod: waits, suggestions and what the owner settled.
     pub fn pod(&self) -> &crate::pod_service::PodService {
         &self.pod
+    }
+
+    /// (shown, loaded, hidden) suggestions since the pool started, for `/metrics`.
+    pub fn pod_counts(&self) -> (u64, u64, u64) {
+        self.pod.counts()
+    }
+
+    /// The address members reach the pool at; the Pod card shows it.
+    pub fn set_address(&self, url: &str) {
+        self.pod.set_address(url);
     }
 
     pub fn clock(&self) -> f64 {
@@ -1251,6 +1264,20 @@ impl Pool {
 
     pub fn queue_depth(&self) -> usize {
         self.queue_len.load(Ordering::Relaxed)
+    }
+
+    /// The jobs still queued, as waits the pod can already count.
+    pub(crate) fn queued_waits(&self) -> Vec<crate::pod::Wait> {
+        let now = now_ts();
+        lock(&self.queue)
+            .waiting()
+            .map(|w| crate::pod::Wait {
+                model: w.job.model().to_string(),
+                waited_s: w.since.elapsed().as_secs_f64(),
+                at: now,
+                kind: crate::pod::WaitKind::Queued,
+            })
+            .collect()
     }
 
     fn queue_view(&self) -> (Vec<crate::queue::KeyDepth>, usize) {
@@ -2442,6 +2469,88 @@ mod tests {
             .len()
         };
         assert_eq!((at(12.4), at(12.5), at(12.55)), (0, 0, 1));
+    }
+
+    #[test]
+    fn the_scheduler_and_the_pod_agree_on_what_fits_once_the_models_shape_is_known() {
+        use crate::fit::KvShape;
+        use crate::pod::{Cfg, Input, MachineFacts, ModelFact, Wait, WaitKind};
+        // 4 GiB of weights on a machine with 5.5 GiB free, 1000 tokens of context: the 0.125 MiB
+        // a token guess (131 MB) fits; this model's real cache (80 x 64 x 128 x 4 B x 1000 = 2.6 GB) does not
+        let shape = KvShape {
+            layers: 80,
+            kv_heads: 64,
+            head_dim: 128,
+        };
+        let bytes = (4.0 * GIB) as u64;
+        let scheduler = |known: Option<KvShape>| {
+            let mut s = sized(timed(st(&["m1"], &[], 2, 0), 40.0, 9), 64.0, 5.5, 4.0);
+            s.info
+                .model_shapes
+                .extend(known.map(|k| ("m1".to_string(), k)));
+            rank_detail(
+                "m1",
+                false,
+                &HashSet::new(),
+                100.0,
+                &[(m("x", false), &s)],
+                None,
+                200.0,
+                1000.0,
+                false,
+                None,
+            )
+            .order
+            .len()
+        };
+        let pod = |known: Option<KvShape>| {
+            let machine = |name: &str, models: Vec<ModelFact>| MachineFacts {
+                name: name.into(),
+                backend: crate::pod::BackendKind::Ollama,
+                healthy: true,
+                accepting: true,
+                in_flight: 0,
+                models,
+                loaded: vec![],
+                free_mem: Some((5.5 * GIB) as u64),
+                total_mem: Some((64.0 * GIB) as u64),
+                free_disk: Some(500 * 1_073_741_824),
+                can_pull: true,
+                pulling: None,
+            };
+            let holder = machine(
+                "holder",
+                vec![ModelFact {
+                    name: "m1".into(),
+                    bytes,
+                    kv: known,
+                }],
+            );
+            let waits = [Wait {
+                model: "m1".into(),
+                waited_s: 30.0,
+                at: 100.0,
+                kind: WaitKind::Queued,
+            }];
+            let machines = [holder, machine("x", vec![])];
+            let cfg = Cfg {
+                suggest_ctx: 1000,
+                ..Cfg::default()
+            };
+            crate::pod::advise(
+                &Input {
+                    machines: &machines,
+                    waits: &waits,
+                    memory: &[],
+                    cfg: &cfg,
+                },
+                100.0,
+            )
+            .len()
+        };
+        // the same verdict from both, with and without the shape
+        assert_eq!((scheduler(None), pod(None)), (1, 1));
+        assert_eq!((scheduler(Some(shape)), pod(Some(shape))), (0, 0));
     }
 
     #[test]

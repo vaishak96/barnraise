@@ -19,6 +19,13 @@ pub enum Fit {
 /// Context memory per token when the model's shape is unknown: 0.125 MiB.
 pub const KV_BYTES_PER_TOKEN: u64 = 131_072;
 
+impl Fit {
+    /// False only when the model is known not to fit; unknown memory never rules a machine out.
+    pub fn may_fit(self) -> bool {
+        !matches!(self, Fit::No { .. })
+    }
+}
+
 pub fn fits(weights: u64, kv: Option<KvShape>, ctx_tokens: u32, free: Option<u64>) -> Fit {
     let Some(free) = free else {
         return Fit::Unknown;
@@ -119,5 +126,12 @@ mod tests {
                 free: u64::MAX
             }
         );
+    }
+
+    #[test]
+    fn only_a_no_rules_a_machine_out() {
+        assert!(Fit::Yes.may_fit());
+        assert!(Fit::Unknown.may_fit(), "never guess a machine out");
+        assert!(!Fit::No { need: 2, free: 1 }.may_fit());
     }
 }

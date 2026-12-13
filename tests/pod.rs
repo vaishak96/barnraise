@@ -115,6 +115,39 @@ async fn suggestion_appears_for_waiting_model() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_is_still_waiting_already_gets_a_suggestion() {
+    let mut c = cluster(1.5, &[]).await;
+    let tasks: Vec<_> = (0..2)
+        .map(|_| {
+            let (http, port, key) = (c.http.clone(), c.port, c.key.clone());
+            tokio::spawn(async move {
+                http.post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+                    .bearer_auth(key)
+                    .json(&chat())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            })
+        })
+        .collect();
+    until(
+        5,
+        "a suggestion while the second request waits",
+        async || c.pool.pod_view().suggestions.len() == 1,
+    )
+    .await;
+    assert!(
+        tasks.iter().any(|t| !t.is_finished()),
+        "the request is still queued when the suggestion appears"
+    );
+    for t in tasks {
+        assert_eq!(t.await.unwrap(), 200);
+    }
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn load_it_pulls_and_machine_lists_model() {
     let mut c = cluster(0.2, &[]).await;
     wait(&c, "m1");

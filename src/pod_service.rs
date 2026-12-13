@@ -148,6 +148,8 @@ pub struct PodService {
     seen: Mutex<Vec<Seen>>,
     /// machine -> (model, bytes, since): loads that were accepted and have not shown up yet.
     loading: Mutex<Vec<(String, String, u64, f64)>>,
+    /// The address members use to reach the pool; shown on the Pod card.
+    address: Mutex<String>,
     shown: AtomicU64,
     loaded: AtomicU64,
     hidden: AtomicU64,
@@ -163,6 +165,7 @@ impl PodService {
             waits: Mutex::default(),
             seen: Mutex::new(seen),
             loading: Mutex::default(),
+            address: Mutex::default(),
             shown: AtomicU64::new(0),
             loaded: AtomicU64::new(0),
             hidden: AtomicU64::new(0),
@@ -185,6 +188,10 @@ impl PodService {
         let mut q = lock(&self.waits);
         q.retain(|w| w.at >= now - window);
         q.iter().cloned().collect()
+    }
+
+    pub fn set_address(&self, url: &str) {
+        *lock(&self.address) = url.to_string();
     }
 
     pub fn set_cfg(&self, cfg: Cfg) {
@@ -222,12 +229,13 @@ impl PodService {
         facts
     }
 
-    fn suggest(&self, facts: &[MachineFacts], now: f64) -> Vec<Suggestion> {
-        let (waits, seen, cfg) = (
+    fn suggest(&self, facts: &[MachineFacts], queued: &[Wait], now: f64) -> Vec<Suggestion> {
+        let (mut waits, seen, cfg) = (
             self.waits(),
             lock(&self.seen).clone(),
             lock(&self.cfg).clone(),
         );
+        waits.extend_from_slice(queued);
         advise(
             &Input {
                 machines: facts,
@@ -241,10 +249,10 @@ impl PodService {
 
     /// The Pod card and the suggestions to show. A suggestion seen for the first time is
     /// marked shown and remembered.
-    pub fn view(&self, facts: &[MachineFacts], queue_depth: usize) -> PodView {
+    pub fn view(&self, facts: &[MachineFacts], queue_depth: usize, queued: &[Wait]) -> PodView {
         let now = self.clock.now();
         let facts = self.with_loading(facts, now);
-        let suggestions = self.suggest(&facts, now);
+        let suggestions = self.suggest(&facts, queued, now);
         {
             let mut seen = lock(&self.seen);
             for s in &suggestions {
@@ -252,7 +260,10 @@ impl PodService {
                     .iter_mut()
                     .find(|e| e.machine == s.machine && e.model == s.model)
                 {
-                    Some(e) => e.last_shown = now,
+                    Some(e) => {
+                        e.last_shown = now;
+                        self.store.save(e);
+                    }
                     None => {
                         let e = shown(s, now);
                         self.store.save(&e);
@@ -285,9 +296,15 @@ impl PodService {
         }
     }
 
-    fn find(&self, id: &str, facts: &[MachineFacts], now: f64) -> Result<Suggestion, LoadError> {
+    fn find(
+        &self,
+        id: &str,
+        facts: &[MachineFacts],
+        queued: &[Wait],
+        now: f64,
+    ) -> Result<Suggestion, LoadError> {
         let facts = self.with_loading(facts, now);
-        self.suggest(&facts, now)
+        self.suggest(&facts, queued, now)
             .into_iter()
             .find(|s| s.id == id)
             .ok_or(LoadError::UnknownSuggestion)
@@ -306,10 +323,11 @@ impl PodService {
         &self,
         id: &str,
         facts: &[MachineFacts],
+        queued: &[Wait],
         puller: &impl Puller,
     ) -> Result<(), LoadError> {
         let now = self.clock.now();
-        let s = self.find(id, facts, now)?;
+        let s = self.find(id, facts, queued, now)?;
         puller.pull(&s.machine, &s.model, s.bytes).await?;
         let prior = lock(&self.seen)
             .iter()
@@ -325,9 +343,9 @@ impl PodService {
     }
 
     /// "Not now": hide the suggestion for seven days.
-    pub fn hide(&self, id: &str, facts: &[MachineFacts]) -> Result<(), LoadError> {
+    pub fn hide(&self, id: &str, facts: &[MachineFacts], queued: &[Wait]) -> Result<(), LoadError> {
         let now = self.clock.now();
-        let s = self.find(id, facts, now)?;
+        let s = self.find(id, facts, queued, now)?;
         let cfg = lock(&self.cfg).clone();
         self.remember(dismissed(&s, now, &cfg));
         self.hidden.fetch_add(1, Ordering::SeqCst);
@@ -425,7 +443,8 @@ impl Puller for PoolPuller<'_> {
 
 impl Pool {
     pub fn pod_view(&self) -> PodView {
-        self.pod.view(&facts(self), self.queue_depth())
+        self.pod
+            .view(&facts(self), self.queue_depth(), &self.queued_waits())
     }
 
     /// The Pod card for member screens: no suggestions, and nothing is marked shown.
@@ -437,15 +456,17 @@ impl Pool {
             loading: vec![],
             cannot_load: vec![],
         }
-        .to_json("", false)
+        .to_json(&lock(&self.pod.address).clone(), false)
     }
 
     pub async fn pod_load(&self, id: &str) -> Result<(), LoadError> {
-        self.pod.load(id, &facts(self), &PoolPuller(self)).await
+        self.pod
+            .load(id, &facts(self), &self.queued_waits(), &PoolPuller(self))
+            .await
     }
 
     pub fn pod_hide(&self, id: &str) -> Result<(), LoadError> {
-        self.pod.hide(id, &facts(self))
+        self.pod.hide(id, &facts(self), &self.queued_waits())
     }
 
     /// "Stop" on a download: the agent closes the connection to its backend.
@@ -580,7 +601,7 @@ mod tests {
     fn the_view_makes_a_suggestion_marks_it_shown_and_remembers_that() {
         let (s, clock, store) = svc();
         slow(&s, &clock);
-        let v = s.view(&pair(), 3);
+        let v = s.view(&pair(), 3, &[]);
         assert_eq!(v.card.queue_depth, 3);
         assert_eq!(
             v.suggestions
@@ -590,7 +611,11 @@ mod tests {
             [("small", "q:4b")]
         );
         assert_eq!(store.load().len(), 1, "persisted");
-        assert_eq!(s.view(&pair(), 0).suggestions.len(), 1, "still visible");
+        assert_eq!(
+            s.view(&pair(), 0, &[]).suggestions.len(),
+            1,
+            "still visible"
+        );
         assert_eq!(s.counts(), (1, 0, 0), "counted once");
     }
 
@@ -598,16 +623,16 @@ mod tests {
     fn not_now_survives_a_restart_and_ends_after_seven_days() {
         let (s, clock, store) = svc();
         slow(&s, &clock);
-        let id = s.view(&pair(), 0).suggestions[0].id.clone();
-        s.hide(&id, &pair()).unwrap();
-        assert!(s.view(&pair(), 0).suggestions.is_empty());
+        let id = s.view(&pair(), 0, &[]).suggestions[0].id.clone();
+        s.hide(&id, &pair(), &[]).unwrap();
+        assert!(s.view(&pair(), 0, &[]).suggestions.is_empty());
         // a new service over the same store (the pool restarted)
         let again = PodService::new(store.clone(), clock.clone());
         slow(&again, &clock);
-        assert!(again.view(&pair(), 0).suggestions.is_empty());
+        assert!(again.view(&pair(), 0, &[]).suggestions.is_empty());
         clock.advance(604_801.0);
         slow(&again, &clock);
-        assert_eq!(again.view(&pair(), 0).suggestions.len(), 1);
+        assert_eq!(again.view(&pair(), 0, &[]).suggestions.len(), 1);
         assert_eq!(s.counts(), (1, 0, 1));
     }
 
@@ -617,23 +642,23 @@ mod tests {
         slow(&s, &clock);
         let ok = FakePuller::answering(Ok(()));
         assert_eq!(
-            s.load("nope", &pair(), &ok).await,
+            s.load("nope", &pair(), &[], &ok).await,
             Err(LoadError::UnknownSuggestion)
         );
         assert!(ok.1.lock().unwrap().is_empty());
-        let id = s.view(&pair(), 0).suggestions[0].id.clone();
+        let id = s.view(&pair(), 0, &[]).suggestions[0].id.clone();
         for answer in [
             LoadError::Refused("not allowed".into()),
             LoadError::Unreachable,
             LoadError::MachineGone,
         ] {
             let p = FakePuller::answering(Err(answer.clone()));
-            assert_eq!(s.load(&id, &pair(), &p).await, Err(answer));
+            assert_eq!(s.load(&id, &pair(), &[], &p).await, Err(answer));
         }
         // a hidden suggestion is stale too
-        s.hide(&id, &pair()).unwrap();
+        s.hide(&id, &pair(), &[]).unwrap();
         assert_eq!(
-            s.load(&id, &pair(), &ok).await,
+            s.load(&id, &pair(), &[], &ok).await,
             Err(LoadError::UnknownSuggestion)
         );
     }
@@ -642,15 +667,15 @@ mod tests {
     async fn a_successful_load_shows_the_machine_pulling_until_the_model_is_listed() {
         let (s, clock, store) = svc();
         slow(&s, &clock);
-        let id = s.view(&pair(), 0).suggestions[0].id.clone();
+        let id = s.view(&pair(), 0, &[]).suggestions[0].id.clone();
         let p = FakePuller::answering(Ok(()));
-        s.load(&id, &pair(), &p).await.unwrap();
+        s.load(&id, &pair(), &[], &p).await.unwrap();
         assert_eq!(
             p.1.lock().unwrap().clone(),
             [("small".to_string(), "q:4b".to_string(), FOUR_GB)]
         );
         assert!(store.load()[0].loaded_at.is_some());
-        let v = s.view(&pair(), 0);
+        let v = s.view(&pair(), 0, &[]);
         assert!(
             v.suggestions.is_empty(),
             "no second suggestion for a machine that is pulling"
@@ -671,10 +696,10 @@ mod tests {
             completed: 1_000_000_000,
             total: FOUR_GB,
         });
-        assert_eq!(s.view(&ms, 0).loading[0].completed, 1_000_000_000);
+        assert_eq!(s.view(&ms, 0, &[]).loading[0].completed, 1_000_000_000);
         // done: the machine lists the model
         let done = vec![machine("big", &["q:4b"]), machine("small", &["q:4b"])];
-        assert!(s.view(&done, 0).loading.is_empty());
+        assert!(s.view(&done, 0, &[]).loading.is_empty());
         assert_eq!(s.counts(), (1, 1, 0));
     }
 
@@ -683,7 +708,7 @@ mod tests {
         let (s, _, _) = svc();
         let mut ms = pair();
         ms[1].can_pull = false;
-        assert_eq!(s.view(&ms, 0).cannot_load, ["small"]);
+        assert_eq!(s.view(&ms, 0, &[]).cannot_load, ["small"]);
     }
 
     #[test]
@@ -707,7 +732,7 @@ mod tests {
             hides("small", true),
             hides("shy", false),
         ];
-        let v = s.view(&ms, 2);
+        let v = s.view(&ms, 2, &[]);
         let j = v.to_json("https://pool:8740", true);
         assert_eq!(j["address"], "https://pool:8740");
         assert_eq!(
@@ -733,5 +758,44 @@ mod tests {
         let member = v.to_json("https://pool:8740", false);
         assert!(member.get("suggestions").is_none() && member.get("loading").is_none());
         assert_eq!(member["machines"], 3);
+    }
+
+    #[test]
+    fn a_request_still_waiting_already_counts_as_a_wait() {
+        let (s, clock, _) = svc();
+        let still_waiting = [Wait {
+            model: "q:4b".into(),
+            waited_s: 30.0,
+            at: clock.now(),
+            kind: WaitKind::Queued,
+        }];
+        assert_eq!(s.view(&pair(), 1, &still_waiting).suggestions.len(), 1);
+        assert!(
+            s.view(&pair(), 0, &[]).suggestions.is_empty(),
+            "nothing finished, nothing waiting"
+        );
+    }
+
+    #[test]
+    fn the_hourly_gap_is_still_measured_from_the_last_showing_after_a_restart() {
+        let (s, clock, store) = svc();
+        slow(&s, &clock);
+        assert_eq!(s.view(&pair(), 0, &[]).suggestions.len(), 1); // shown to "small" at T0
+        clock.advance(3000.0);
+        slow(&s, &clock);
+        assert_eq!(s.view(&pair(), 0, &[]).suggestions.len(), 1); // still showing at T0 + 3000
+        clock.advance(700.0); // an hour after the first showing, 700 s after the last
+        let again = PodService::new(store.clone(), clock.clone());
+        let ms = vec![machine("big", &["q:4b", "r:4b"]), machine("small", &[])];
+        again.record_wait(Wait {
+            model: "r:4b".into(),
+            waited_s: 30.0,
+            at: clock.now() - 5.0,
+            kind: WaitKind::Queued,
+        });
+        assert!(
+            again.view(&ms, 0, &[]).suggestions.is_empty(),
+            "small was shown a suggestion 700 s ago"
+        );
     }
 }

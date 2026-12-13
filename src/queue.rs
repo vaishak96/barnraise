@@ -166,6 +166,11 @@ impl<G> Queue<G> {
         None
     }
 
+    /// Every waiting job, for the pod's view of how long people wait.
+    pub fn waiting(&self) -> impl Iterator<Item = &Waiter<G>> {
+        self.per_key.values().flatten()
+    }
+
     pub fn snapshot(&self, now: Instant) -> Vec<KeyDepth> {
         self.per_key
             .iter()

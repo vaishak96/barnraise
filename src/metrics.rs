@@ -254,7 +254,7 @@ pub fn render(p: &Pool) -> String {
         "counter",
         "Placement suggestions by outcome since the pool started.",
     );
-    let (shown, loaded, hidden) = p.pod().counts();
+    let (shown, loaded, hidden) = p.pod_counts();
     for (outcome, n) in [("shown", shown), ("loaded", loaded), ("hidden", hidden)] {
         let _ = writeln!(
             o,

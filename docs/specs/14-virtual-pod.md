@@ -178,3 +178,7 @@ Sharded or split inference (spec 09 is unchanged); an "auto" model; automatic lo
 - `MachineFacts` has no `own`; `pulling` is `Option<Pulling>` (model, completed, total). `Suggestion` carries `longest_s`; `Reason` is `Waited | NoMachine`. `PodCard` sums memory only over machines that share both total and free memory and reports `hiding_memory`.
 - Timestamps in `pod_suggestions` are `REAL` seconds. `GET /barnraise/pull` answers state `idle` when no download ran or after a stop. A pull's disk check reads the local disk even when the machine hides that fact.
 - The app's `pod` JSON also has `memory_note` ("N machines hide memory"), `cannot_load` (machines whose member has not allowed downloads) and a `text` sentence per suggestion.
+- A request that finds no machine at all (the 404 path) records a `NoMachine` wait only when its key may use the whole pool. A key that keeps its requests on the owner's own machines (`keep_local`) records none, because a download on a member's machine would not help it.
+- The hourly gap counts from the last time the owner's Pool screen showed a suggestion for that machine (each view refreshes it), so a card the owner leaves open keeps the machine inside its gap until the card is answered. That time is kept in the database, so a restart does not reset it.
+- The card says "Needs about X GB of free memory" (the model file plus a typical prompt at the 80% rule) instead of a figure for the file alone.
+- Requests still waiting in the queue count as waits above the trigger, so a card can appear while the person is still waiting.
