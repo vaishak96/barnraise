@@ -17,6 +17,7 @@ pub mod guard;
 pub mod idle;
 pub mod joincode;
 pub mod link;
+pub mod metrics;
 pub mod pool;
 pub mod queue;
 pub mod serve;

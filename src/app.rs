@@ -807,6 +807,7 @@ async fn start_pool(rt: &mut Rt) -> Result<(), String> {
         .map_err(|e| format!("cannot bind {host}:{port}: {e}"))?;
     let p = Pool::new(db, id, 600.0, pool::POLL_EVERY, Limits::default());
     p.set_queue(64, Duration::from_secs(60));
+    *p.metrics_token.lock().unwrap_or_else(|e| e.into_inner()) = cli::metrics_token();
     p.start();
     if mode == "lan" {
         pool::announce_pool(&p, &host, port);

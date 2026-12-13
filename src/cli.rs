@@ -31,6 +31,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// print the read-only token for scraping the pool's /metrics
+    MetricsToken,
     /// create a pool on this machine
     Init {
         #[arg(long)]
@@ -364,19 +366,24 @@ fn fmt_member(m: &Value) -> String {
 }
 
 // ---- commands ------------------------------------------------------------
-fn admin_token_path() -> std::path::PathBuf {
-    home().join("admin-token")
+/// The operator's shard-control token (created on first use, mode 600).
+pub fn admin_token() -> String {
+    token_file("admin-token", "bra_admin_")
 }
 
-/// The operator's shard-control token (created on first use, mode 600).
-fn admin_token() -> String {
-    let p = admin_token_path();
+/// A read-only token that can fetch `/metrics` and nothing else (created on first use, mode 600).
+pub fn metrics_token() -> String {
+    token_file("metrics-token", "bra_metrics_")
+}
+
+fn token_file(file: &str, prefix: &str) -> String {
+    let p = home().join(file);
     if let Ok(t) = std::fs::read_to_string(&p)
         && !t.trim().is_empty()
     {
         return t.trim().to_string();
     }
-    let t = new_secret("bra_admin_");
+    let t = new_secret(prefix);
     std::fs::write(&p, &t).unwrap_or_else(|e| die(format!("cannot write {}: {e}", p.display())));
     set_mode(&p, 0o600);
     t
@@ -582,6 +589,7 @@ async fn cmd_serve(a: ServeArgs) {
     };
     let p = pool::Pool::new(db.clone(), id.clone(), timeout, pool::POLL_EVERY, limits);
     *p.admin_token.lock().unwrap_or_else(|e| e.into_inner()) = admin_token();
+    *p.metrics_token.lock().unwrap_or_else(|e| e.into_inner()) = metrics_token();
     p.set_queue(queue.0, queue.1);
     if let Some((url, fp, every, takeover)) = &standby {
         p.start_standby(url, fp, *every, *takeover);
@@ -1183,6 +1191,7 @@ pub async fn main() {
         Cmd::App { port, no_open } => crate::app::run(port, !no_open)
             .await
             .unwrap_or_else(|e| die(e)),
+        Cmd::MetricsToken => println!("{}", metrics_token()),
         Cmd::Discover { seconds } => cmd_discover(seconds).await,
     }
 }

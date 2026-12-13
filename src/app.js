@@ -161,14 +161,14 @@ function poolView(v) {
   const kreq = h('input', { type: 'number', value: '0', min: '0' });
   const kconc = h('input', { type: 'number', value: '4', min: '1' });
   const klocal = checkbox('Only my own machines may answer for this key', false);
-  const stepBox = h('div'), conf = h('div'), mem = h('div'), models = h('div'), keys = h('div'), extra = h('div'), live = h('div'), today = h('div', { class: 'stats' });
+  const stepBox = h('div'), conf = h('div'), statBox = h('div'), mem = h('div'), models = h('div'), keys = h('div'), extra = h('div'), live = h('div'), today = h('div', { class: 'stats' });
   const sure = (msg, yes, fn) => {
     conf.textContent = '';
     conf.append(h('div', { class: 'err' }, msg, ' ', btn(yes, () => { conf.textContent = ''; go(fn); }), ' ', btn('Cancel', () => { conf.textContent = ''; })));
     conf.scrollIntoView({ block: 'nearest' });
   };
   v.append(head, conf, stepBox,
-    h('h2', {}, 'Live activity'), today, live, h('h2', {}, 'Machines'), mem, keys,
+    h('h2', {}, 'Live activity'), today, live, h('h2', {}, 'Machines'), mem, h('h2', {}, 'Stats per machine'), statBox, keys,
     h('details', { class: 'card' }, h('summary', {}, 'Make a key for an app'),
       h('div', { class: 'hint' }, 'A key lets a program (or a friend on the Ask tab) use this pool. It is shown once.'),
       h('div', { class: 'grid2' }, field('Key name', kname), field('Most requests at once', kconc),
@@ -204,6 +204,14 @@ function poolView(v) {
         m.latency_ms == null ? '-' : m.latency_ms + ' ms', `${m.served.requests} ${m.served.requests === 1 ? 'request' : 'requests'}, ${m.served.tokens} tokens`,
         m.models.join(', '), btn('Remove', () => sure(`Remove the machine "${m.name}" from the pool? It stops serving at once and needs a new join code to come back. Its past usage stays in the totals.`, 'Yes, remove it', () => call('member-remove', { name: m.name })))]))
       : h('div', { class: 'dim' }, 'No machines yet. Go to Invite and send the code to a friend.'));
+    statBox.textContent = '';
+    const st = p.stats || [];
+    const ago = x => x == null ? 'never' : x < 5 ? 'just now' : x < 90 ? `${x} s ago` : `${Math.round(x / 60)} min ago`;
+    statBox.append(st.length ? table(['machine', 'answers given', 'tokens read', 'tokens written', 'speed', 'first word after', 'average answer', 'failed tries', 'last heard from'],
+      st.map(m => [m.name, m.requests, m.tokens_in, m.tokens_out, m.tokens_per_s == null ? 'not measured yet' : m.tokens_per_s + ' tokens per second',
+        m.first_word_ms == null ? '-' : m.first_word_ms + ' ms', m.avg_answer_s == null ? '-' : m.avg_answer_s + ' s', m.errors, ago(m.last_seen_s)]))
+      : h('div', { class: 'dim' }, 'Numbers appear here once a machine has joined and answered a question.'),
+      h('div', { class: 'dim' }, 'For graphs, a monitoring tool can read the same numbers from /metrics (see the README).'));
     const by = {};
     p.members.forEach(m => m.models.forEach(x => { by[x] = by[x] || { n: 0, w: 0 }; if (m.accepting) by[x].n++; if (m.accepting && m.loaded.includes(x)) by[x].w++; }));
     models.textContent = '';

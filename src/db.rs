@@ -70,6 +70,15 @@ pub struct KeyUsage {
     pub tokens_total: i64,
 }
 
+/// Monotonic ledger counters.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Totals {
+    pub requests: i64,
+    pub errors: i64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct NewKey {
     pub daily_tokens: i64,
@@ -641,6 +650,59 @@ impl Db {
                 Served {
                     requests: r.get(1)?,
                     tokens: r.get(2)?,
+                },
+            ))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// All-time counters per member from the ledger (they only ever grow): successful requests,
+    /// failed ones, and tokens in and out.
+    pub fn totals_by_member(&self) -> HashMap<String, Totals> {
+        let c = self.c();
+        let Ok(mut st) = c.prepare(
+            "SELECT member, COALESCE(SUM(status=200),0), COALESCE(SUM(status<>200),0), \
+             COALESCE(SUM(CASE WHEN status=200 THEN prompt_tokens END),0), \
+             COALESCE(SUM(CASE WHEN status=200 THEN completion_tokens END),0) \
+             FROM usage GROUP BY member",
+        ) else {
+            return HashMap::new();
+        };
+        st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0).unwrap_or_default(),
+                Totals {
+                    requests: r.get(1)?,
+                    errors: r.get(2)?,
+                    tokens_in: r.get(3)?,
+                    tokens_out: r.get(4)?,
+                },
+            ))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// All-time counters per key name (the name, never the secret).
+    pub fn totals_by_key(&self) -> Vec<(String, Totals)> {
+        let c = self.c();
+        let Ok(mut st) = c.prepare(
+            "SELECT k.name, COALESCE(SUM(u.status=200),0), COALESCE(SUM(u.status<>200),0), \
+             COALESCE(SUM(CASE WHEN u.status=200 THEN u.prompt_tokens END),0), \
+             COALESCE(SUM(CASE WHEN u.status=200 THEN u.completion_tokens END),0) \
+             FROM keys k LEFT JOIN usage u ON u.key_id=k.id WHERE k.revoked=0 GROUP BY k.id ORDER BY k.id",
+        ) else {
+            return vec![];
+        };
+        st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                Totals {
+                    requests: r.get(1)?,
+                    errors: r.get(2)?,
+                    tokens_in: r.get(3)?,
+                    tokens_out: r.get(4)?,
                 },
             ))
         })

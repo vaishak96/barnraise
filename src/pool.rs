@@ -99,6 +99,12 @@ pub struct MemberState {
     pub tps: Option<f64>,
     pub last_used: f64,
     pub last_error: String,
+    /// Pool clock of the last good health check.
+    pub last_seen: Option<f64>,
+    /// Failed attempts on this member since the pool started.
+    pub errors: u64,
+    pub hist_ttfb: crate::metrics::Hist,
+    pub hist_dur: crate::metrics::Hist,
 }
 
 #[derive(Default)]
@@ -125,6 +131,8 @@ pub struct Pool {
     /// (per-key cap, longest wait). A zero wait turns queueing off.
     queue_cfg: Mutex<(usize, Duration)>,
     pub admin_token: Mutex<String>,
+    /// A second, read-only token that can fetch `/metrics` and nothing else.
+    pub metrics_token: Mutex<String>,
     activity: Mutex<VecDeque<Activity>>,
     activity_seq: AtomicU64,
     join_codes: Mutex<crate::joincode::Codes>,
@@ -353,6 +361,7 @@ impl Pool {
             queue_len: AtomicUsize::new(0),
             queue_cfg: Mutex::new((64, Duration::from_secs(60))),
             admin_token: Mutex::new(String::new()),
+            metrics_token: Mutex::new(String::new()),
             activity: Mutex::new(VecDeque::new()),
             activity_seq: AtomicU64::new(0),
             join_codes: Mutex::new(Default::default()),
@@ -519,8 +528,12 @@ impl Pool {
             serde_json::from_slice::<Info>(&b).map_err(|e| e.to_string())
         }
         .await;
+        let now = self.clock();
         self.with_state(&m.name, |s| match res {
-            Ok(info) => (s.info, s.healthy, s.last_error) = (info, true, String::new()),
+            Ok(info) => {
+                (s.info, s.healthy, s.last_error) = (info, true, String::new());
+                s.last_seen = Some(now);
+            }
             Err(e) => (s.healthy, s.last_error) = (false, e.chars().take(120).collect()),
         });
     }
@@ -734,7 +747,7 @@ impl Pool {
         json!({"pool": self.db.get_meta("name").unwrap_or_else(|| "pool".into()), "members": rows,
                "keys": keys, "time": now_ts(), "fingerprint": self.identity.fp,
                "shard": self.shard_status(), "standby": self.standby_view(),
-               "activity": self.recent_activity(),
+               "activity": self.recent_activity(), "stats": crate::metrics::view(self),
                "queue": {"depth": total, "cap_per_key": cap, "max_wait_s": wait.as_secs(),
                          "today": self.db.queue_counts_today()}})
     }
@@ -747,7 +760,8 @@ impl Pool {
     pub(crate) fn observe_ttfb(&self, name: &str, t_req: Instant) {
         let dt = t_req.elapsed().as_secs_f64();
         self.with_state(name, |s| {
-            s.ttfb = Some(s.ttfb.map_or(dt, |l| 0.7 * l + 0.3 * dt))
+            s.ttfb = Some(s.ttfb.map_or(dt, |l| 0.7 * l + 0.3 * dt));
+            s.hist_ttfb.observe(dt);
         });
     }
 
@@ -772,6 +786,7 @@ impl Pool {
         let until = self.clock() + QUARANTINE;
         self.with_state(name, |s| {
             s.quarantine_until = until;
+            s.errors += 1;
             s.last_error = why.chars().take(120).collect();
         });
     }
@@ -941,6 +956,10 @@ impl Pool {
     }
 
     /// Per-key queue depth and oldest wait, for the dashboard.
+    pub fn queue_depth(&self) -> usize {
+        self.queue_len.load(Ordering::Relaxed)
+    }
+
     fn queue_view(&self) -> (Vec<crate::queue::KeyDepth>, usize) {
         let q = lock(&self.queue);
         (q.snapshot(Instant::now()), q.len())
@@ -1018,6 +1037,7 @@ pub fn router(pool: Arc<Pool>) -> Router {
         .route("/pool/replicate", get(replicate))
         .route("/pool/overview", get(overview))
         .route("/pool/join-code", post(join_code))
+        .route("/metrics", get(metrics))
         .route(CHAT, post(chat))
         .fallback(|| async { ApiError::new(404, "not found") })
         .layer(axum::middleware::from_fn_with_state(pool.clone(), guard_mw))
@@ -1150,6 +1170,24 @@ async fn replicate(
 
 /// Short-code join: the member proves it knows an open code (bound to this pool's certificate)
 /// and gets the long invite back with a tag only the code's holder can make.
+/// Prometheus text for the operator. Needs the admin token or the read-only metrics token.
+async fn metrics(State(p): S, h: HeaderMap) -> ApiResult {
+    let b = bearer(&h);
+    let ok = |t: &Mutex<String>| {
+        let t = lock(t);
+        !t.is_empty() && same(&t, &b)
+    };
+    if b.is_empty() || !(ok(&p.admin_token) || ok(&p.metrics_token)) {
+        return Err(unauthorized());
+    }
+    Ok(Response::builder()
+        .status(200)
+        .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
+        .header("cache-control", "no-store")
+        .body(Body::from(crate::metrics::render(&p)))
+        .unwrap_or_default())
+}
+
 async fn join_code(State(p): S, req: Request) -> ApiResult {
     let (parts, body) = req.into_parts();
     let d = read_json(&parts.headers, body, 1024).await?;
@@ -1393,6 +1431,8 @@ fn ledger(
     estimated: bool,
 ) {
     if status == 200 {
+        let secs = ctx.t0.elapsed().as_secs_f64();
+        p.with_state(member, |s| s.hist_dur.observe(secs));
         p.push_activity(Activity {
             id: 0,
             ts: now_ts(),

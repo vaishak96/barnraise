@@ -157,6 +157,32 @@ without keyboard or mouse input. On other systems idle time is unknown, so idle-
 members, status, load, models, usage per key, queue depth, machines seen on the LAN that have not joined.
 VT323 font embedded.
 
+## Metrics (Prometheus)
+
+`GET /metrics` on the pool's API port gives Prometheus text: per machine (`member` label) up, serving, in flight,
+max concurrent, requests, tokens in and out, failed attempts, measured tokens per second, time-to-first-byte and
+request-duration histograms, seconds since last seen; pool-wide queue depth; per key (`key` label, name only) requests
+and tokens. No prompt text, key secrets or addresses are ever in a label or value.
+
+It is never anonymous. Use the read-only metrics token (it can read `/metrics` and nothing else, not even chat):
+
+```
+barnraise metrics-token        # prints it; stored in <home>/metrics-token, mode 600
+```
+
+```yaml
+scrape_configs:
+  - job_name: barnraise
+    scheme: https
+    metrics_path: /metrics
+    authorization: { type: Bearer, credentials: "bra_metrics_..." }
+    tls_config: { insecure_skip_verify: true }   # self-signed; pin by fingerprint with a proxy if you need to
+    static_configs: [{ targets: ["pool.example.com:8740"] }]
+```
+
+The admin token (`<home>/admin-token`) also works. Counters come from the ledger the pool already keeps, so they
+survive restarts; histograms restart at zero. The app's Pool tab shows the same numbers under "Stats per machine".
+
 ## Limits
 
 - A model must fit on one member, unless you opt in to sharding (untested against real llama.cpp).

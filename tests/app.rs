@@ -560,6 +560,8 @@ async fn two_apps_start_join_and_serve() {
     .await;
     let st = a.state().await;
     assert_eq!(st["pool"]["members"][0]["served"]["requests"], 1);
+    assert_eq!(st["pool"]["stats"][0]["requests"], 1, "the Stats section has the ledger counters");
+    assert_eq!(st["pool"]["stats"][0]["name"], "laptop-b");
     let me = st["pool"]["keys"]
         .as_array()
         .unwrap()
