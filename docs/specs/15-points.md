@@ -10,7 +10,8 @@ Proposed glossary additions: **Guest key** (a key not linked to a member; earns 
 
 ## Founder decisions this spec implements
 
-- Earned per token served to OTHER people, weighted by model size, counted by the pool. One member = one key = one balance. No points for serving your own key, or the owner of your own machines (see Conflicts). A daily cap on points earned from any one key.
+- Earned per token served to OTHER people, weighted by model size, counted by the pool. One member = one key = one balance. No points when the requester and the serving machine belong to the same person (Q29, final): the owner's machines earn nothing, and members DO earn from the owner's requests. A daily cap on points earned from any one key.
+- The owner key always has weight 4, free: no points are spent (Q31, final).
 - Prioritised requests burn a small amount; non-priority requests are free. Priority = weighted round-robin by key, weight capped at 4x a normal key; the existing 60 s queue wait still bounds every wait. Points also buy a higher daily limit.
 - No cash value, non-transferable, per pool, 90-day expiry. Owner can grant points or turn points off; the owner's own use is never limited.
 - Keys are linked to members in one click, usage carried over; unlinked keys are guest keys that earn nothing.
@@ -132,10 +133,10 @@ Migration, run in `Db::open` like the existing `fp` column: (1) create tables; (
 ## Conflicts and open points (decide before the build)
 
 1. **Glossary "Queue priority" says "a place nearer the front"**; the founder's rule is a weighted share. The tag scheme gives the earlier place at equal arrival, so the text holds loosely; propose rewording to "a larger share of turns".
-2. **"No points for serving your own key or your own machines' owner"** is read here as: the requester and the serving machine belong to the same person, and machines of the pool owner earn nothing. Confirm; the stricter reading (no points for serving the owner's key) would stop members earning from the owner's own use.
+2. Decided (Q29, final): no points when the requester and the serving machine belong to the same person; the owner's machines earn nothing; members DO earn from the owner's requests.
 3. **Naming.** The `members` table holds machines and the glossary's **member** is a person. This spec adds `people` and leaves the table name; renaming it to `machines` is a separate ticket.
 4. **Guest key** is a new term. The default amounts (burn 2, cap 2000 a day per requester key, 500 tokens per point, boost at most 2x) are my proposals and are tuned in the simulation.
-5. The owner key gets weight 4 free. The founder said the owner's use is never limited, not that it jumps the queue; confirm.
+5. Decided (Q31, final): the owner key always has weight 4, free (no points spent).
 
 ## Out of scope
 

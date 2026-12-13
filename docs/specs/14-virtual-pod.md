@@ -11,6 +11,8 @@ Terms used: pool, owner, member, machine, own machine, model, queue, placement, 
 ## Founder decisions this spec implements
 
 - Trigger: a queue wait over 10 s, or no machine can serve the requested model. Owner clicks "Load it" (a pull on that one machine, download only, no warm-up) or "Not now" (hidden 7 days).
+- Per-machine `allow_pull` ("Allow the pool to download models here"): on for new joins, off for machines whose config predates it (Q30).
+- Hidden memory is treated like hidden disk: the suggestion is still made and says "needs about X GB" (Q32).
 - At most 1 suggestion per machine per hour. Only models already present somewhere in the pool (so the size is known). Free disk is checked before suggesting; disk is a shared hardware fact with its own switch; when hidden, the suggestion says "needs about X GB free". Every shared hardware fact has its own switch.
 - Tests: E2E on this Mac plus 4 simulated machines; simulation of 20 machines and 500 requests with fixed seeds.
 
@@ -67,7 +69,7 @@ pub struct Cfg { wait_trigger_ms: 10_000, window_ms: 600_000, per_machine_gap_ms
 
 Rules, in order, all in `advise`:
 1. **Demand.** Per model, `demand = sum(waited_ms)` over `waits` in the window where `waited_ms > wait_trigger_ms`, or `kind == NoMachine` (no machine that has the model can fit it, so today's answer is 404 or a long wait). A model with no machine listing it has no size and is skipped (founder: only models present in the pool).
-2. **Candidates.** A machine is a candidate for model M when it is healthy, accepting, `backend == Ollama`, `can_pull`, not already pulling, does not list M, and `fits(M.bytes, M.kv, suggest_ctx, free_mem)` is not `No`. Free disk below `1.1 x bytes + 1 GiB` removes it; unknown disk keeps it and sets `needs_disk` (shown as "needs about X GB free"). Unknown memory keeps it with `needs_mem` likewise (a pull only downloads).
+2. **Candidates.** A machine is a candidate for model M when it is healthy, accepting, `backend == Ollama`, `can_pull`, not already pulling, does not list M, and `fits(M.bytes, M.kv, suggest_ctx, free_mem)` is not `No`. Free disk below `1.1 x bytes + 1 GiB` removes it; unknown disk keeps it and sets `needs_disk` (shown as "needs about X GB free"). Unknown or hidden memory keeps it with `needs_mem` likewise (a pull only downloads), shown as "needs about X GB" (founder decision Q32, final).
 3. **Ranking** (least covered first, R§3 Petals): models by `demand` descending, ties by fewer machines already listing them; for a model, machines by most free memory, then fewest in flight, then name.
 4. **Throttle.** A machine gets a new suggestion only if no suggestion for it was `shown` within `per_machine_gap_ms` (a visible one keeps showing until acted on or no longer needed); a (machine, model) pair in `memory` with `hidden_until > now` is dropped. At most one suggestion per machine, `max_shown` overall.
 Invariants: output is a pure function of `(input, now)`; ordering is total (no hash-map iteration order leaks); a machine is never suggested a model it already lists; no suggestion for a model of unknown size.
@@ -105,7 +107,7 @@ Holds a ring of `Wait` (10 min), reads `MemberState` through `facts(&Pool) -> Ve
 The agent opens `POST /api/pull` on its own backend, streams NDJSON, and sums `completed/total` per `digest` (R§1). Refusals: `allow_pull` false (403), another pull running (409), free disk under `1.1 x size + 1 GiB` using `bytes` from the request (507), model name not matching `[A-Za-z0-9._:/-]{1,128}` (422), backend not Ollama (422). One pull at a time per machine. Authenticated like `/barnraise/info`.
 `/barnraise/info` gains: `backend`, `allow_pull`, `pull` (status above), `model_shapes` (model to `KvShape`, read from `/api/show` once per model digest, cached), and `profile.free_disk_gb`, `profile.chip`.
 
-**Shared hardware facts, one switch each.** `AgentCfg.share` becomes `{cores, chip, memory, free_memory, gpu, power, disk}`, each defaulting to on; the existing `share_profile = false` (`--no-profile`) still turns all off. `shared_profile(cfg)` is the single place that masks a fact (to `None`); My machine lists exactly what is sent. The pool cannot tell "hidden" from "unreadable" and does not try. `allow_pull` is a separate setting, not a hardware fact: default on for machines that join after this release, off for configs written earlier (serde default), shown on My machine as "Let the pool owner download models here". See Conflicts.
+**Shared hardware facts, one switch each.** `AgentCfg.share` becomes `{cores, chip, memory, free_memory, gpu, power, disk}`, each defaulting to on; the existing `share_profile = false` (`--no-profile`) still turns all off. `shared_profile(cfg)` is the single place that masks a fact (to `None`); My machine lists exactly what is sent. The pool cannot tell "hidden" from "unreadable" and does not try. `allow_pull` is a separate per-machine setting, not a hardware fact (founder decision Q30, final): on by default for machines that join after this release, off for configs written earlier (a serde default function that returns false when the field is absent, while the join path writes `true`), shown on My machine as "Allow the pool to download models here".
 
 ## Data (SQLite, additive migration)
 
@@ -122,7 +124,7 @@ Rows older than 30 days are deleted on open. No change to existing tables; `CREA
 - Owner app (spec 12 internal API): `GET /api/state` gains `pod: {address, machines, total_mem_gb, free_mem_gb, models:[{name, machines, loaded}], queue_depth, suggestions:[...], loading:[{machine, model, pct}]}` (memory fields sum only machines that share them, with a "N machines hide memory" note). New actions `pod-load {id}` and `pod-hide {id}` in `POST /api/do/{action}`, with the same CSRF, Origin and JSON rules.
 - Pool: `GET /pool/overview` (member view) gets the card without suggestions.
 - UI: the **Pod card** is the first block of the Pool tab: address, "N machines, X GB free of Y GB", models with machine counts, queue depth. Below it the **suggestion card**: "Load qwen3.5:4b on mac-mini? Requests for it waited 38 s in the last 10 minutes. Download 2.6 GB. Needs about 4 GB free." with `Load it` and `Not now`; while pulling it shows progress and a Stop button. Suggestions never appear on member screens.
-- My machine: the single "share hardware facts" checkbox becomes a list of seven switches plus the download switch.
+- My machine: the single "share hardware facts" checkbox becomes a list of seven switches plus "Allow the pool to download models here".
 - Metrics: `barnraise_pod_suggestions_total{outcome="shown|loaded|hidden"}`.
 
 ## How tests drive it
@@ -150,10 +152,10 @@ Sharded or split inference (spec 09 is unchanged); an "auto" model; automatic lo
 
 ## Conflicts and open points
 
-1. `allow_pull` is not in the founder decisions. A download uses a member's disk and bandwidth (ADR 0001), so I made it a per-machine setting, off for configs written before this release and on for new joins. Confirm, or make it follow the `own` flag only.
+1. Decided (Q30, final): `allow_pull` is a per-machine setting, "Allow the pool to download models here"; on by default for new joins, off for machines whose config predates the change.
 2. Spec 13's fit rule changes (`x1.2` to `/0.8`); no founder conflict, but placement of borderline models changes.
 3. "No machine has the requested model" is read as: no machine that lists it can fit it. A model that nobody lists has no known size and gets no suggestion, as decided.
-4. Hidden memory is treated like hidden disk (suggest, with "needs about X GB"); the founder only said this for disk.
+4. Decided (Q32, final): hidden memory is treated like hidden disk; the suggestion is still made and says "needs about X GB".
 5. The glossary has no **Pod card**, and **Placement** says the pool picks a machine per request while the pod suggestion is a different act; no change, noted to avoid mixing them.
 
 ## Ticket outline (ordered, each independently shippable)
