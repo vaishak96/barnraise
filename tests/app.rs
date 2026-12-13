@@ -1551,6 +1551,43 @@ async fn the_owner_links_a_guest_key_to_a_member_and_the_keys_table_says_so() {
 }
 
 #[tokio::test]
+async fn the_owner_creates_a_key_for_a_person_and_sees_the_secret_once() {
+    let _g = serial();
+    let a = AppProc::start(free_port()).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": free_port()}),
+    )
+    .await;
+    a.ok("invite", json!({"person": "cleo"})).await;
+    let made = a.ok("key-create-for", json!({"person": "cleo"})).await;
+    let secret = made["key"].as_str().unwrap().to_string();
+    assert!(secret.starts_with("br-"), "{made}");
+    let st = a.state().await;
+    let k = st["pool"]["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["linked_to"] == "cleo")
+        .unwrap()
+        .clone();
+    assert!(
+        k.to_string().contains("\"points\":{"),
+        "the new key is a member's key"
+    );
+    assert!(!st.to_string().contains(&secret), "only the hash is kept");
+    assert_eq!(
+        a.act("key-create-for", json!({"person": "cleo"})).await.0,
+        400,
+        "a person has one key"
+    );
+    assert_eq!(
+        a.act("key-create-for", json!({"person": "nobody"})).await.0,
+        400
+    );
+}
+
+#[tokio::test]
 async fn the_owner_grants_points_and_turns_them_off_and_the_keys_table_shows_them() {
     let _g = serial();
     let a = AppProc::start(free_port()).await;

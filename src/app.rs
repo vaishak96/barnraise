@@ -751,6 +751,25 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
                 .map_err(|e| e.to_string())?;
             Ok(json!({"ok": true}))
         }
+        "key-create-for" => {
+            let p = need_pool(rt)?;
+            let db = &p.pool.db;
+            let who = text(v, "person");
+            let person = person_named(db, who)?;
+            let name = format!("{who}-key");
+            let key = db
+                .create_key(&name, NewKey::default())
+                .map_err(|e| format!("cannot create key: {e}"))?;
+            if let Err(e) = db
+                .key_by_secret(&key)
+                .ok_or("key lost".to_string())
+                .and_then(|k| db.link_key(k.id, person).map_err(|e| e.to_string()))
+            {
+                db.revoke_key(&name);
+                return Err(e);
+            }
+            Ok(json!({"key": key, "name": name, "url": format!("{}/v1", p.base_url)}))
+        }
         "key-unlink" => {
             need_pool(rt)?
                 .pool

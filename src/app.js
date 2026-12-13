@@ -291,6 +291,12 @@ function poolView(v) {
     rev.addEventListener('toggle', () => { ui.revOpen = rev.open; });
     keys.append(h('h2', {}, 'Keys for apps'), h('div', { class: 'hint' }, 'A token is a small piece of a word. The AI reads and writes in tokens, so tokens measure how much work was done.'), live7.length ? table(head7, live7.map(row))
       : h('div', { class: 'dim' }, 'No keys yet. Make one under Keys for apps so a program can use this pool.'),
+      free.length ? h('div', { class: 'row' }, h('span', { class: 'dim' }, 'Members with no key: '), free.map(x => btn(`Create key for ${x.name}`, () => go(async () => {
+        const r = await call('key-create-for', { person: x.name });
+        keyOut.textContent = '';
+        keyOut.append(h('div', { class: 'ok' }, `Key for ${x.name} (shown once, only its hash is stored). Send it to them yourself. Base URL: ${r.url}`),
+          h('div', { class: 'code' }, r.key), btn('Copy key', e => copy(r.key, e.target)));
+      })))) : h('span'),
       dead.length ? rev : h('span'),
       h('div', { class: 'dim' }, `Waiting line: ${p.queue.depth} requests waiting now; each key can have ${p.queue.cap_per_key} waiting, each for up to ${p.queue.max_wait_s} s.`));
     extra.textContent = '';
