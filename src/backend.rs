@@ -170,3 +170,48 @@ fn parse_shape(show: &Value) -> Option<KvShape> {
             .or_else(|| get("embedding_length")?.checked_div(heads))?,
     })
 }
+
+impl Backend {
+    /// Ollama `POST /api/pull`: `on_progress(completed, total)` is called as layers download,
+    /// both summed over every digest seen so far. Dropping this future closes the connection.
+    pub async fn pull(
+        &self,
+        model: &str,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> Result<(), String> {
+        let mut r = self
+            .request(reqwest::Method::POST, "/api/pull")
+            .json(&serde_json::json!({"model": model, "stream": true}))
+            .send()
+            .await
+            .map_err(|e| format!("backend unreachable: {e}"))?;
+        if !r.status().is_success() {
+            return Err(format!("backend answered {}", r.status()));
+        }
+        let mut layers: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut buf = Vec::new();
+        while let Some(chunk) = r.chunk().await.map_err(|e| e.to_string())? {
+            buf.extend_from_slice(&chunk);
+            while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=i).collect();
+                let Ok(v) = serde_json::from_slice::<Value>(&line) else {
+                    continue;
+                };
+                if let Some(e) = v["error"].as_str() {
+                    return Err(e.to_string());
+                }
+                if v["status"] == "success" {
+                    return Ok(());
+                }
+                if let (Some(d), Some(t)) = (v["digest"].as_str(), v["total"].as_u64()) {
+                    layers.insert(d.to_string(), (v["completed"].as_u64().unwrap_or(0), t));
+                    on_progress(
+                        layers.values().map(|l| l.0).sum(),
+                        layers.values().map(|l| l.1).sum(),
+                    );
+                }
+            }
+        }
+        Err("the backend ended the download early".into())
+    }
+}

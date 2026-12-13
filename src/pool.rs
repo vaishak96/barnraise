@@ -95,6 +95,11 @@ pub struct Info {
     /// Cache shape of each shared model, where the backend says (Ollama `/api/show`).
     #[serde(default)]
     pub model_shapes: std::collections::HashMap<String, crate::fit::KvShape>,
+    /// The owner allows the pool to download models on this machine.
+    #[serde(default)]
+    pub allow_pull: bool,
+    #[serde(default)]
+    pub pull: crate::agent::PullStatus,
 }
 
 /// In-memory, per-member dynamic state. Membership itself lives in SQLite.

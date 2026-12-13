@@ -603,7 +603,7 @@ async fn agent_view(r: &AgentRun) -> Value {
            "idle_only_s": cfg.idle_only, "schedule": cfg.schedule, "allow_shard": cfg.allow_shard,
            "shard_mem": cfg.shard_mem, "served_requests": req, "served_tokens": tok,
            "activity": a.recent_requests(),
-           "profile": crate::agent::shared_profile(&cfg), "profile_shared": cfg.share_profile, "share": cfg.share,
+           "profile": crate::agent::shared_profile(&cfg), "profile_shared": cfg.share_profile, "share": cfg.share, "allow_pull": cfg.allow_pull,
            "on_backup": a.on_backup.load(SeqCst)})
 }
 
@@ -938,6 +938,7 @@ async fn join(rt: &mut Rt, v: &Value) -> Result<Value, String> {
         force: true,
         share_profile: v["share_profile"].as_bool().unwrap_or(true),
         share: serde_json::from_value(v["share"].clone()).unwrap_or_default(),
+        allow_pull: v["allow_pull"].as_bool().unwrap_or(true),
     };
     let (cfg, _) = cli::do_join(args)?;
     let host = cfg.host.clone().unwrap_or_else(|| "127.0.0.1".into());

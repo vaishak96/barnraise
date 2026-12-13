@@ -168,6 +168,7 @@ fn agent_cfg(
         failover_after: 15,
         share_profile: true,
         share: Default::default(),
+        allow_pull: true,
     }
 }
 

@@ -358,6 +358,7 @@ function machineView(v) {
       ['pool', `${a.pool_name || '?'} (${a.mode === 'tunnel' ? 'this machine dials out, no open port' : 'pool dials this machine'})`],
       ['pool certificate', h('details', {}, h('summary', {}, 'Details'), h('span', { class: 'fp' }, fpFmt(a.pool_fp)))],
       ['you share', a.profile_shared ? SHARE_SWITCHES.map(([k, t]) => h('div', {}, `${t}: ${a.share[k] ? 'yes' : 'no'}`)) : 'nothing. All hardware facts are off.'],
+      ['downloads', a.allow_pull ? 'The pool may download models here.' : 'The pool may not download models here.'],
       ['told the pool', a.profile_shared ? (a.profile ? [h('div', {}, 'These facts about this machine (nothing else): '), ...profileLines(a.profile).map(t => h('div', {}, t))] : 'nothing could be read') : 'nothing. You chose not to share hardware facts.'],
       ['when it serves', [a.idle_only_s ? `only after ${Math.round(a.idle_only_s / 60)} idle min; ` : '', a.schedule ? `window ${a.schedule}; ` : '', a.allow_shard ? `may hold part of a large model${a.shard_mem ? ' up to ' + a.shard_mem + ' MB' : ''}` : 'always whole models']],
       ['what you give and get', S.pool ? 'You also own a pool: see the Pool tab for what each key used.' : 'Your work is counted above. Use the Ask tab to ask the pool a question.'],
@@ -375,6 +376,7 @@ function joinView(v) {
   const burl = h('input', { type: 'text', value: 'http://127.0.0.1:11434' });
   const modelBox = h('div'), allM = checkbox('Share every installed model', false);
   const prof = SHARE_SWITCHES.map(([k, t]) => [k, checkbox('Tell the pool this machine\'s ' + t, true)]);
+  const pull = checkbox('Allow the pool to download models here', true);
   const conc = h('input', { type: 'number', value: '1', min: '1', max: '256' });
   const idleC = checkbox('Only serve when I am not using this computer', false);
   const idleM = h('input', { type: 'number', value: '5', min: '1' });
@@ -431,7 +433,7 @@ function joinView(v) {
     const warn = h('div', { class: 'note' });
     const more = h('details', {}, h('summary', {}, 'More options'),
       field('Name of this machine', name), field('Model program on this machine', burl), btn('Detect', () => go(async () => { touched = true; await scan(); warn.textContent = missing() || ''; })),
-      allM.el, ...prof.map(([, c]) => c.el), field('Most requests at once', conc),
+      allM.el, ...prof.map(([, c]) => c.el), pull.el, field('Most requests at once', conc),
       idleC.el, field('Idle minutes before serving', idleM),
       schC.el, h('div', { class: 'grid2' }, field('From (HH:MM)', s1), field('Until (HH:MM)', s2)),
       shC.el, field('Memory cap for a shard (MB, 0 = no cap)', shM),
@@ -445,7 +447,7 @@ function joinView(v) {
           const models = [...modelBox.querySelectorAll('input[data-model]')].filter(i => i.checked).map(i => i.dataset.model);
           if (!models.length && !allM.box.checked) throw new Error('Tick at least one model to share, then press Join pool again.');
           await call('join', {
-            invite: info.from_code ? '' : paste.value, share_profile: true, share: Object.fromEntries(prof.map(([k, c]) => [k, c.box.checked])), name: name.value, backend: burl.value, models, all_models: allM.box.checked,
+            invite: info.from_code ? '' : paste.value, allow_pull: pull.box.checked, share_profile: true, share: Object.fromEntries(prof.map(([k, c]) => [k, c.box.checked])), name: name.value, backend: burl.value, models, all_models: allM.box.checked,
             max_concurrent: +conc.value, idle_minutes: idleC.box.checked ? +idleM.value : 0,
             schedule: schC.box.checked ? s1.value + '-' + s2.value : '', allow_shard: shC.box.checked,
             shard_mem: shC.box.checked ? +shM.value : 0, connection: conn.value, port: conn.value === 'lan' ? +port.value : 0,

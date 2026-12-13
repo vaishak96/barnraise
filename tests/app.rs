@@ -1261,6 +1261,29 @@ async fn new_endpoints_keep_csrf_and_origin_rules() {
 }
 
 #[tokio::test]
+async fn a_join_that_says_nothing_about_downloads_allows_them() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let a = AppProc::start(free_port()).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": free_port()}),
+    )
+    .await;
+    let b = AppProc::start(free_port()).await;
+    let code = a.ok("invite", json!({"own": false})).await["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    b.ok(
+        "join",
+        json!({"invite": code, "name": "plain", "backend": fb.url(), "models": ["m1"]}),
+    )
+    .await;
+    assert_eq!(b.state().await["agent"]["allow_pull"], true);
+}
+
+#[tokio::test]
 async fn my_machine_shows_exactly_what_it_tells_the_pool_and_the_owner_can_say_no() {
     let _g = serial();
     let fb = FakeBackend::new("m", BackendOpts::default()).await;
@@ -1280,11 +1303,16 @@ async fn my_machine_shows_exactly_what_it_tells_the_pool_and_the_owner_can_say_n
         b.ok(
             "join",
             json!({"invite": code, "name": name, "backend": fb.url(), "models": ["m1"],
-                   "share_profile": share, "share": {"chip": false, "disk": false}}),
+                   "share_profile": share, "share": {"chip": false, "disk": false},
+                   "allow_pull": share}),
         )
         .await;
         let ag = b.state().await["agent"].clone();
         assert_eq!(ag["profile_shared"], share);
+        assert_eq!(
+            ag["allow_pull"], share,
+            "the join switch is what My machine shows"
+        );
         // the seven switches are listed, and the two turned off stay off
         assert_eq!(
             ag["share"],

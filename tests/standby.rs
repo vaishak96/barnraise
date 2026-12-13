@@ -144,6 +144,7 @@ async fn member(p: &Node, s: &Node, name: &str) -> (Arc<Agent>, FakeBackend) {
         failover_after: 2,
         share_profile: true,
         share: Default::default(),
+        allow_pull: true,
     };
     let agent = Agent::new(
         cfg,

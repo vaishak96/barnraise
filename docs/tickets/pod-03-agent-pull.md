@@ -1,6 +1,6 @@
 # pod-03 Agent pull endpoint and allow_pull
 
-Size M (2 d) | Depends on: pod-02 | Status: todo
+Size M (2 d) | Depends on: pod-02 | Status: done
 
 ## Why
 "Load it" must download a **model** onto one **machine**, and only if that **member** allows it (ADR 0001: members share spare capacity, they do not hand over control).

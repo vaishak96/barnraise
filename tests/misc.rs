@@ -354,14 +354,19 @@ fn an_old_agents_info_still_parses_and_a_new_one_carries_the_new_facts() {
     )
     .unwrap();
     assert_eq!(old.backend, "");
+    assert!(!old.allow_pull);
+    assert_eq!(old.pull.state, "idle");
     assert!(old.model_shapes.is_empty());
     assert_eq!(old.profile.unwrap().chip, None);
     let new: Info = serde_json::from_value(json!({
-        "backend": "ollama",
+        "backend": "ollama", "allow_pull": true,
+        "pull": {"model": "q:4b", "state": "pulling", "completed": 1, "total": 2, "error": null},
         "model_shapes": {"m1": {"layers": 32, "kv_heads": 8, "head_dim": 128}},
         "profile": {"chip": "Apple M2", "free_disk_gb": 100.0}}))
     .unwrap();
     assert_eq!(new.backend, "ollama");
+    assert!(new.allow_pull);
+    assert_eq!((new.pull.model.as_str(), new.pull.completed), ("q:4b", 1));
     assert_eq!(
         new.model_shapes["m1"],
         KvShape {
