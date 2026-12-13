@@ -190,7 +190,28 @@ never suggested a download. Details: [spec 14](docs/specs/14-virtual-pod.md).
 
 ## Changes
 
+- Points are on by default. A standby on an older version does not know about points, so after a failover to it
+  points are not available (nothing is earned or spent) until the primary is back.
 - A machine now needs the model file plus the prompt to stay within 80% of its free memory. Borderline models that the old 120% rule placed are no longer placed.
+
+## Points
+
+A member whose machines serve answers to other people earns **points**, counted by the pool and kept on the member's
+one key (link a key with `barnraise keys link ID MEMBER`; a key that is not linked is a guest key and earns nothing).
+
+- **Earn**: per answer, `ceil(tokens x size / 1000)` where size is the model's size in GiB, between 1 and 64. Nothing
+  for answers to yourself or your own person, for the owner's machines, for guest keys, for estimated token counts or for
+  failed answers. One requester key can earn a member at most 2000 points a day.
+- **Priority**: send `X-Barnraise-Priority: 1` (or tick Priority in the app) and a request that has to queue spends 2
+  points and gets four turns for each turn of a normal key. It is refunded if the request leaves the queue unserved. The
+  maximum queue wait is the same for everyone. The owner's key always has this priority, free.
+- **Daily limit**: spend points to raise today's token limit (500 tokens per point, at most twice the key's daily limit).
+- **Expiry**: points expire 90 days after the day they were earned, oldest spent first.
+- **Owner controls**: `barnraise points list|grant KEY N|on|off`, or the Pool tab. The owner can grant or take back
+  points and turn points off.
+
+Points have no cash value, cannot be transferred between people or pools, and belong to one pool. Details:
+[spec 15](docs/specs/15-points.md).
 
 ## Dashboard
 

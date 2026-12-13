@@ -25,8 +25,8 @@ once and has run out of members is an immediate 503: waiting would not help it.
   `Retry-After: 5`. `--queue-wait 0` turns queueing off (the old immediate 503).
 - **Fair share.** Weighted fair queuing with start tags. Each waiting job carries a tag,
   `tag = max(v, end of the key's previous job)`, where `v` is the tag of the job served last,
-  and a job ends `12 / weight` after its tag; `weight` is the key's weight, 1 to 4 (every key
-  has weight 1 until points exist, see [15](15-points.md)). The job with the smallest tag that
+  and a job ends `12 / weight` after its tag; `weight` is the key's weight, 1 to 4 (a key has weight 1, or 4 when it spent
+  points on priority or is the owner's key, see [15](15-points.md)). The job with the smallest tag that
   can be placed goes first, ties by arrival. With equal weights this is round-robin by key: a key with 100 waiting jobs cannot
   starve a key with 1. A key of weight 4 gets four turns for each turn of a key of weight 1,
   and a weight-1 key still gets 1 / (sum of weights) of the turns. Within a key, jobs go in
@@ -55,4 +55,5 @@ day.
 ## Not in v1
 
 The queue is not persisted: a pool restart drops waiting jobs (their clients see a closed
-connection). Weights per key (a paying key getting two turns) are an obvious extension.
+connection). Weights are 1 or 4 only; the maximum wait (`--queue-wait`, 60 s by default) is the same for every key, so priority
+changes who goes first, never how long anyone may wait.

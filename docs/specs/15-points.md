@@ -1,12 +1,12 @@
 # 15 Points: earning, priority, daily limit, key-member linking
 
-Status: design, built after the virtual pod ([14](14-virtual-pod.md)). Decisions: [ADR 0002](../adr/0002-points-per-key-no-cash-value.md); sources: [research-virtual-pod.md](../research-virtual-pod.md) (R§n). Terms are those of [GLOSSARY.md](../../GLOSSARY.md). Fair use today: [05](05-fair-use.md); queue today: [10](10-queue.md).
+Status: built (after the virtual pod, [14](14-virtual-pod.md)). Decisions: [ADR 0002](../adr/0002-points-per-key-no-cash-value.md); sources: [research-virtual-pod.md](../research-virtual-pod.md) (R§n). Terms are those of [GLOSSARY.md](../../GLOSSARY.md). Fair use today: [05](05-fair-use.md); queue today: [10](10-queue.md).
 
 ## Purpose
 
 A **member** whose **machines** serve **tokens** to other people earns **points**, counted by the pool and kept on the member's one **key**. Points buy **queue priority** and a higher **daily limit**. They have no cash value, cannot be transferred, belong to one **pool**, and expire after 90 days unused. The **owner** can grant points or turn points off, and is never limited.
 
-Proposed glossary additions: **Guest key** (a key not linked to a member; earns nothing, has no points); **Person** is not added (see Conflicts).
+**Guest key** (a key not linked to a member; earns nothing, has no points) is in the glossary. **Person** is not a glossary term (see Conflicts).
 
 ## Founder decisions this spec implements
 
@@ -130,12 +130,12 @@ Migration, run in `Db::open` like the existing `fp` column: (1) create tables; (
 - Existing keys keep working unchanged as guest keys; no member is penalised for lacking a key.
 - Weights change spec 10's "Fair share" rule; spec 10's text is amended by the weighting ticket.
 
-## Conflicts and open points (decide before the build)
+## Conflicts and decisions
 
-1. **Glossary "Queue priority" says "a place nearer the front"**; the founder's rule is a weighted share. The tag scheme gives the earlier place at equal arrival, so the text holds loosely; propose rewording to "a larger share of turns".
+1. Fixed: the glossary now says **Queue priority** is "a larger share of turns", which is the weighted share the founder asked for.
 2. Decided (Q29, final): no points when the requester and the serving machine belong to the same person; the owner's machines earn nothing; members DO earn from the owner's requests.
 3. **Naming.** The `members` table holds machines and the glossary's **member** is a person. This spec adds `people` and leaves the table name; renaming it to `machines` is a separate ticket.
-4. **Guest key** is a new term. The default amounts (burn 2, cap 2000 a day per requester key, 500 tokens per point, boost at most 2x) are my proposals and are tuned in the simulation.
+4. **Guest key** is defined in the glossary. The amounts (burn 2, cap 2000 a day per requester key, 500 tokens per point, boost at most 2x) are constants in `src/points.rs`; the fixed-seed simulation (`tests/sim_points.rs`) checks them and was not a reason to change any.
 5. Decided (Q31, final): the owner key always has weight 4, free (no points spent).
 
 ## Out of scope
