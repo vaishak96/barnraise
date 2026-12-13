@@ -562,6 +562,8 @@ function askView(v) {
   const send = btn('Send', () => sendIt()), stop = btn('Stop', () => chat.abort && chat.abort.abort());
   const fresh = btn('New conversation', () => { chat.messages = []; box.textContent = ''; });
   const think = checkbox('Let the model think first (slower, more tokens)', false);
+  const prio = checkbox('Priority: a larger share of turns when everyone is busy (costs 2 points, only if your question has to wait)', false);
+  const prioWhy = h('div', { class: 'dim' });
   stop.style.display = 'none';
   let loaded = '';
   async function loadModels() {
@@ -594,7 +596,7 @@ function askView(v) {
     try {
       const r = await fetch('/api/ask', { method: 'POST', signal: chat.abort.signal,
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
-        body: JSON.stringify({ model: model.value, messages: chat.messages, think: think.box.checked }) });
+        body: JSON.stringify({ model: model.value, messages: chat.messages, think: think.box.checked, priority: prio.box.checked && !prio.box.disabled }) });
       if (!r.ok) throw new Error((await r.json()).error || 'request failed');
       const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
       for (;;) {
@@ -618,7 +620,7 @@ function askView(v) {
       chat.messages.push({ role: 'assistant', content: got });
       const p = meta && meta.prompt_tokens, c = meta && meta.completion_tokens;
       ans.append(h('div', { class: 'meta' }, meta
-        ? `answered by ${meta.member || 'a machine'} \u00b7 ` + (p != null && c != null ? `${p} in + ${c} out = ${p + c} tokens` : 'token count not reported') + ` \u00b7 ${(meta.ms / 1000).toFixed(1)} s` + (meta.why ? ` \u00b7 ${meta.why}` : '')
+        ? `answered by ${meta.member || 'a machine'} \u00b7 ` + (p != null && c != null ? `${p} in + ${c} out = ${p + c} tokens` : 'token count not reported') + ` \u00b7 ${(meta.ms / 1000).toFixed(1)} s` + (meta.why ? ` \u00b7 ${meta.why}` : '') + ({ used: ' \u00b7 priority used', unavailable: ' \u00b7 priority not available (you need 2 points)', off: ' \u00b7 points are off, so no priority' }[meta.priority] || '')
         : 'answer cut short'));
     } catch (e) {
       out.textContent = e.name === 'AbortError' ? (got || '(stopped)') : 'Could not get an answer: ' + e.message;
@@ -631,7 +633,7 @@ function askView(v) {
   }
   input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendIt(); } });
   v.append(h('h2', {}, 'Ask'), total, keyBox,
-    h('div', { class: 'card' }, h('div', { class: 'row' }, h('label', {}, 'Model'), model, fresh), think.el, box, input,
+    h('div', { class: 'card' }, h('div', { class: 'row' }, h('label', {}, 'Model'), model, fresh), think.el, prio.el, prioWhy, box, input,
       h('div', { class: 'row' }, send, stop), noModels, status));
   loadModels();
   return () => {
@@ -645,6 +647,9 @@ function askView(v) {
       keyBox.append(h('div', { class: 'card' }, h('div', {}, 'The pool owner gives you a key (it starts with br-). Paste it once. It stays in this app\'s memory only and is gone when you close the app.'),
         field('Key', key), btn('Use this key', () => go(async () => { await call('ask-key', { key: key.value }); key.value = ''; await loadModels(); }))));
     }
+    const why = k.role === 'none' ? 'Asking needs a pool.' : k.role === 'owner' ? 'Your key always has priority, at no cost.' : k.needs_key ? 'Paste your key above first: points belong to your key.' : '';
+    prio.box.disabled = !!why; if (why) prio.box.checked = false;
+    prioWhy.textContent = why;
     if (!model.options.length && !chat.busy) loadModels();
     noModels.textContent = !model.options.length && k.role !== 'none' && !k.needs_key
       ? (k.role === 'owner' ? 'No machine is ready to answer yet. Go to Invite and send the code to a friend.' : 'No machine in the pool is ready to answer yet. Wait a minute or ask the pool owner.') : '';

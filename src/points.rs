@@ -383,8 +383,9 @@ fn decide(book: &Book, enabled: bool, cmd: Cmd, now: Ts) -> Result<(Outcome, Vec
     match cmd {
         Cmd::Earn(s) => Ok(earn(book, s, enabled, now)),
         Cmd::Priority { .. } => Ok(match book.kind {
-            _ if !enabled => (Outcome::Tier(Tier::Normal), vec![]),
+            // the owner's key always has weight 4 and pays nothing, even with points off (Q31)
             KeyKind::Owner => (Outcome::Tier(Tier::Priority), vec![]),
+            _ if !enabled => (Outcome::Tier(Tier::Normal), vec![]),
             KeyKind::Member if balance(book) >= PRIORITY_BURN => (
                 Outcome::Tier(Tier::Priority),
                 take(book, PRIORITY_BURN, DebitKind::Burn),
@@ -1051,16 +1052,18 @@ mod tests {
     }
 
     #[test]
-    fn with_points_off_nobody_gets_priority() {
+    fn with_points_off_only_the_owner_key_keeps_priority() {
         let p = pool();
         give(&p, ANN, 10, T0);
         p.apply(Cmd::SetEnabled(false), T0).unwrap();
-        for k in [ANN, OWNER] {
-            assert_eq!(
-                p.apply(Cmd::Priority { key: k }, T0).unwrap(),
-                Outcome::Tier(Tier::Normal)
-            );
-        }
+        assert_eq!(
+            p.apply(Cmd::Priority { key: ANN }, T0).unwrap(),
+            Outcome::Tier(Tier::Normal)
+        );
+        assert_eq!(
+            p.apply(Cmd::Priority { key: OWNER }, T0).unwrap(),
+            Outcome::Tier(Tier::Priority)
+        );
         assert_eq!(p.view(ANN, T0).balance, 10);
     }
 

@@ -434,9 +434,13 @@ async fn ask(State(a): S, req: Request) -> Response {
         Err(e) => return fail(502, &e),
     };
     let t0 = std::time::Instant::now();
-    let up = client
+    let mut req = client
         .post(format!("{}/v1/chat/completions", target.url))
-        .bearer_auth(&target.key)
+        .bearer_auth(&target.key);
+    if v["priority"] == true {
+        req = req.header("x-barnraise-priority", "1");
+    }
+    let up = req
         .json(&{
             let mut body = json!({"model": model, "messages": v["messages"], "stream": true,
                                       "stream_options": {"include_usage": true}});
@@ -470,6 +474,12 @@ async fn ask(State(a): S, req: Request) -> Response {
     let member = up
         .headers()
         .get("x-barnraise-member")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let priority = up
+        .headers()
+        .get("x-barnraise-priority")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
@@ -509,7 +519,7 @@ async fn ask(State(a): S, req: Request) -> Response {
             g.1 += prompt.unwrap_or(0) + completion.unwrap_or(0);
         }
         let summary = json!({"member": member, "why": why, "prompt_tokens": prompt, "completion_tokens": completion,
-                             "ms": t0.elapsed().as_millis() as i64});
+                             "ms": t0.elapsed().as_millis() as i64, "priority": priority});
         let _ = tx
             .send(Ok(bytes::Bytes::from(format!(
                 "event: barnraise\ndata: {summary}\n\n"

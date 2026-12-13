@@ -7,7 +7,9 @@ use crate::db::{Db, Key, Member, Usage};
 use crate::discover;
 use crate::guard::{Guard, Limits, Verdict};
 use crate::link::{self, ReqBody, Send2};
-use crate::points::{Cmd, KeyPoints, Outcome, Points, PointsStore, Refusal, Served, Skip, Who};
+use crate::points::{
+    Cmd, KeyPoints, Outcome, Points, PointsStore, Refusal, Served, Skip, Tier, Who,
+};
 use crate::queue::{Job, Queue};
 use crate::serve::{self, Gate};
 use crate::shard::ShardState;
@@ -188,7 +190,8 @@ pub fn points_line(v: &KeyPoints) -> String {
             .map(|d| d.format("%Y-%m-%d").to_string())
             .unwrap_or_default()
     };
-    let later = "Priority and a higher daily limit arrive in a later release.";
+    let later =
+        "Points buy priority when you ask; a higher daily limit arrives in a later release.";
     let mut s = String::new();
     if !v.enabled {
         s.push_str("Points are off, nothing is being earned. ");
@@ -1219,11 +1222,16 @@ struct Waiting {
     since: Instant,
     rx: Option<oneshot::Receiver<Member>>,
     done: bool,
+    /// Points burned for this wait; given back if the job leaves the queue unserved.
+    burned: bool,
 }
 
 impl Waiting {
     fn finish(&mut self, outcome: &str) {
         self.done = true;
+        if outcome != "served" {
+            self.pool.refund(self.key, self.burned);
+        }
         if outcome != "cancelled" {
             self.pool.pod.record_wait(crate::pod::Wait {
                 model: self.model.clone(),
@@ -1258,6 +1266,40 @@ impl Drop for Waiting {
 }
 
 impl Pool {
+    /// The queue weight for a request that has to wait, and whether it cost points. The owner's
+    /// key always has weight 4, free; any other key gets it only by asking with the
+    /// `X-Barnraise-Priority: 1` header and spending points. What became of the request's wish
+    /// is told to the client in `x-barnraise-priority`.
+    fn queue_tier(&self, ctx: &Ctx) -> (u32, bool) {
+        let owner = self.db.key_party(ctx.key.id).is_some_and(|(_, o)| o);
+        if !ctx.want_priority && !owner {
+            return (Tier::Normal.weight(), false);
+        }
+        let tier = match self
+            .points
+            .apply(Cmd::Priority { key: ctx.key.id }, now_ts())
+        {
+            Ok(Outcome::Tier(t)) => t,
+            _ => Tier::Normal,
+        };
+        if ctx.want_priority {
+            *lock(&ctx.priority) = Some(match tier {
+                Tier::Priority => "used",
+                Tier::Normal if !self.points_on() => "off",
+                Tier::Normal => "unavailable",
+            });
+        }
+        (tier.weight(), tier == Tier::Priority && !owner)
+    }
+
+    /// Give back the points a wait cost. Never blocks for long and never panics: it runs when a
+    /// client goes away.
+    fn refund(&self, key: i64, burned: bool) {
+        if burned {
+            let _ = self.points.apply(Cmd::Refund { key }, now_ts());
+        }
+    }
+
     /// `cap` jobs may wait per key, each for at most `wait`. A zero `wait` turns queueing off.
     pub fn set_queue(&self, cap: usize, wait: Duration) {
         *lock(&self.queue_cfg) = (cap, wait);
@@ -1335,21 +1377,28 @@ impl Pool {
     }
 
     /// Wait for a member to take `job`: up to the configured wait, then give up with a 503.
-    async fn wait_in_queue(self: &Arc<Self>, key: &Key, job: Job) -> Result<Member, ApiError> {
+    async fn wait_in_queue(self: &Arc<Self>, ctx: &Ctx, job: Job) -> Result<Member, ApiError> {
+        let key = &ctx.key;
         let (cap, wait) = *lock(&self.queue_cfg);
         let (kind, model) = (job.kind(), job.model().to_string());
         let since = Instant::now();
+        let (weight, burned) = self.queue_tier(ctx);
         let (id, rx) = {
             let mut q = lock(&self.queue);
-            let r = q.push(key.id, job, 1, since, cap);
+            let r = q.push(key.id, job, weight, since, cap);
             self.queue_len.store(q.len(), Ordering::SeqCst);
-            r.map_err(|_| {
-                ApiError::new(
-                    429,
-                    format!("too many queued requests for key {:?}", key.name),
-                )
-                .retry_after(5)
-            })?
+            match r {
+                Ok(x) => x,
+                Err(_) => {
+                    drop(q);
+                    self.refund(key.id, burned);
+                    return Err(ApiError::new(
+                        429,
+                        format!("too many queued requests for key {:?}", key.name),
+                    )
+                    .retry_after(5));
+                }
+            }
         };
         let mut w = Waiting {
             pool: self.clone(),
@@ -1360,6 +1409,7 @@ impl Pool {
             since,
             rx: Some(rx),
             done: false,
+            burned,
         };
         self.dispatch(); // a place may have freed up while we were queueing
         let Some(rx) = w.rx.as_mut() else {
@@ -1807,6 +1857,8 @@ async fn chat(State(p): S, req: Request) -> ApiResult {
         out_tokens: expect_out(&req),
         ctx_tokens: expect_out(&req) + estimate_tokens(raw_len) as u32,
         why: Mutex::new(String::new()),
+        want_priority: header(&parts.headers, "x-barnraise-priority") == "1",
+        priority: Mutex::new(None),
     };
     route(&p, ctx, keep, kslot).await
 }
@@ -1825,6 +1877,10 @@ pub(crate) struct Ctx {
     pub ctx_tokens: u32,
     /// Why the scheduler chose the machine now answering.
     pub why: Mutex<String>,
+    /// The client sent `X-Barnraise-Priority: 1`.
+    pub want_priority: bool,
+    /// What became of that wish once the request had to queue: used, unavailable or off.
+    pub priority: Mutex<Option<&'static str>>,
 }
 
 /// Where one attempt goes.
@@ -1876,7 +1932,7 @@ async fn route(p: &Arc<Pool>, ctx: Ctx, keep_local: bool, kslot: KeySlot) -> Api
             // everyone who could serve this is busy: the job waits for a place instead of failing
             None if tried.is_empty() && listed && p.queue_enabled() => {
                 p.wait_in_queue(
-                    &ctx.key,
+                    &ctx,
                     Job::Chat {
                         model: model.clone(),
                         keep_local,
@@ -2058,11 +2114,14 @@ async fn attempt(
         }
         None
     };
-    let hdr = [
+    let mut hdr = vec![
         ("x-barnraise-member", name.clone()),
         ("x-barnraise-attempts", attempt.to_string()),
         ("x-barnraise-why", lock(&ctx.why).clone()),
     ];
+    if let Some(v) = *lock(&ctx.priority) {
+        hdr.push(("x-barnraise-priority", v.to_string()));
+    }
     let sent = match &target {
         Target::Member(m) => {
             p.call(m, hyper::Method::POST, CHAT, link::full(ctx.body.clone()))
@@ -2154,6 +2213,8 @@ async fn attempt(
                 out_tokens: ctx.out_tokens,
                 ctx_tokens: ctx.ctx_tokens,
                 why: Mutex::new(String::new()),
+                want_priority: false,
+                priority: Mutex::new(None),
             };
             let (p, kslot) = (p.clone(), kslot.take());
             let relay_name = name.clone();
@@ -2172,12 +2233,8 @@ async fn attempt(
                 )
                 .await;
             });
-            let h = [
-                hdr[0].clone(),
-                hdr[1].clone(),
-                hdr[2].clone(),
-                ("cache-control", "no-cache".into()),
-            ];
+            let mut h = hdr.clone();
+            h.push(("cache-control", "no-cache".into()));
             Some(respond(
                 200,
                 "text/event-stream",
@@ -3139,18 +3196,18 @@ mod tests {
         assert_eq!(
             points_line(&pts(0, 0, 0, 0, true)),
             "You have no points yet. Your machines earn them when they answer other people. \
-             Priority and a higher daily limit arrive in a later release."
+             Points buy priority when you ask; a higher daily limit arrives in a later release."
         );
         assert_eq!(
             points_line(&pts(1, 1, mar1, 1, true)),
             "Your points: 1. 1 expires on 2027-03-01. Earned today: 1. \
-             Priority and a higher daily limit arrive in a later release."
+             Points buy priority when you ask; a higher daily limit arrives in a later release."
         );
         // several lots: the line speaks of the soonest to expire
         assert_eq!(
             points_line(&pts(120, 30, mar1, 15, true)),
             "Your points: 120. 30 expire on 2027-03-01. Earned today: 15. \
-             Priority and a higher daily limit arrive in a later release."
+             Points buy priority when you ask; a higher daily limit arrives in a later release."
         );
         assert!(
             points_line(&pts(120, 30, mar1, 0, false))

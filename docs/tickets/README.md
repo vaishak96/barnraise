@@ -21,7 +21,7 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [points-04](points-04-points-core.md) | Points core: decide, stores, lots, cap, expiry | points-01 | M | done |
 | [points-05](points-05-earning-in-answer-path.md) | Earning in the answer path | points-02, points-04 | S | done |
 | [points-06](points-06-points-views.md) | Member and owner views, grant, off switch | points-05 | M | done |
-| [points-07](points-07-priority.md) | Priority: header, burn, refund, weights | points-03, points-05 | M | todo |
+| [points-07](points-07-priority.md) | Priority: header, burn, refund, weights | points-03, points-05 | M | done |
 | [points-08](points-08-daily-limit-purchase.md) | Daily limit purchase | points-05 | S | todo |
 | [points-09](points-09-points-e2e.md) | E2E: this Mac plus 4 simulated machines | points-07, points-08 | S | todo |
 | [points-10](points-10-points-simulation.md) | Simulation checks and golden file (points) | points-07, points-08, pod-08 | M | todo |

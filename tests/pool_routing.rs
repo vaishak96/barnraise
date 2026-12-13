@@ -426,3 +426,30 @@ async fn with_points_off_nothing_is_credited() {
     assert_eq!(c.points_of(&k.ann), 0);
     c.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_placed_at_once_never_burns_points_or_mentions_priority() {
+    let (mut c, k) = Cluster::with_points().await;
+    use barnraise::points::Cmd;
+    let id = c.db.key_by_secret(&k.ann).unwrap().id;
+    c.pool
+        .points()
+        .apply(
+            Cmd::Grant {
+                key: id,
+                points: 10,
+                note: "t".into(),
+            },
+            barnraise::util::now_ts(),
+        )
+        .unwrap();
+    for headers in [&[][..], &[("x-barnraise-priority", "1")][..]] {
+        let mut body = chat();
+        body["model"] = json!("m2"); // bob's machine, free
+        let (s, h, _) = c.request(&body, Some(&k.ann), headers).await;
+        assert_eq!(s, 200);
+        assert!(!h.contains_key("x-barnraise-priority"), "{h:?}");
+        assert_eq!(c.points_of(&k.ann), 10);
+    }
+    c.close().await;
+}
