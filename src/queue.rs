@@ -2,7 +2,7 @@
 //!
 //! Every request becomes a [`Job`]. When no member can take it right now, it waits here
 //! instead of failing. Waiting jobs are served fair-share across API keys by weighted fair
-//! queuing: every job gets a finish tag and the smallest tag goes first, so with equal weights
+//! queuing: every job gets a start tag and the smallest tag goes first, so with equal weights
 //! keys take turns (a key with 100 queued jobs cannot starve a key with 1), a key of weight 4
 //! gets four turns for each turn of a key of weight 1, and within a key jobs go in arrival
 //! order. The queue is in memory: it is not persisted.
@@ -62,15 +62,15 @@ pub struct Waiter<G> {
     pub job: Job,
     pub since: Instant,
     pub tx: oneshot::Sender<G>,
-    /// Finish tag: the job with the smallest tag is served first.
+    /// Start tag: the job with the smallest tag is served first.
     tag: u64,
 }
 
 pub struct Queue<G> {
     per_key: BTreeMap<i64, VecDeque<Waiter<G>>>,
-    /// The tag of the job served last.
+    /// The start tag of the job served last.
     virtual_time: u64,
-    /// The tag of the newest job of each key that still matters.
+    /// Where the newest job of each key ends (its start tag plus its cost), while that matters.
     last_tag: HashMap<i64, u64>,
     next_id: u64,
 }
@@ -128,11 +128,12 @@ impl<G> Queue<G> {
         let id = self.next_id;
         self.next_id += 1;
         let weight = u64::from(weight.clamp(1, MAX_WEIGHT));
+        // a key's jobs follow each other; a key that was idle starts at the present, so it
+        // gets no burst, and a key arriving into a backlog is next in line at once
         let tag = self
             .virtual_time
-            .max(self.last_tag.get(&key).copied().unwrap_or(0))
-            + TAG_UNIT / weight;
-        self.last_tag.insert(key, tag);
+            .max(self.last_tag.get(&key).copied().unwrap_or(0));
+        self.last_tag.insert(key, tag + TAG_UNIT / weight);
         self.per_key.entry(key).or_default().push_back(Waiter {
             id,
             key,
@@ -160,14 +161,20 @@ impl<G> Queue<G> {
         w
     }
 
-    /// A key with nothing waiting and a tag the clock has passed needs no history.
+    /// A key with nothing waiting whose last job ended before the present needs no history.
     fn forget_tags(&mut self) {
+        if self.per_key.is_empty() {
+            // nobody waits: the next busy spell starts from zero
+            self.last_tag.clear();
+            self.virtual_time = 0;
+            return;
+        }
         let (per_key, now) = (&self.per_key, self.virtual_time);
         self.last_tag
             .retain(|k, tag| per_key.contains_key(k) || *tag > now);
     }
 
-    /// Pick the next job to serve: the one with the smallest finish tag (ties by arrival) that
+    /// Pick the next job to serve: the one with the smallest start tag (ties by arrival) that
     /// `grant` can place. `grant` returns what to hand over, or `None` when the job cannot be
     /// placed right now; a job that cannot be placed loses nothing.
     pub fn grant_next(
@@ -394,20 +401,20 @@ mod tests {
     fn a_key_returning_after_a_long_idle_gets_no_burst() {
         let mut q = Queue::<u32>::default();
         let now = Instant::now();
-        // key 2 is served once, then idles while key 1 is served 20 times
+        // key 2 is served once, then idles while key 1 keeps a backlog and is served 20 times
         q.push(2, chat("m"), 1, now, 5).unwrap();
-        for _ in 0..20 {
+        for _ in 0..25 {
             q.push(1, chat("m"), 1, now, 30).unwrap();
         }
         for _ in 0..21 {
             q.grant_next(|_| Some(0)).unwrap();
         }
-        // both keys come back with a backlog: they alternate, key 2 does not jump ahead
+        // key 2 comes back with a backlog of its own: the keys alternate, and key 2 does not
+        // get the turns it missed
         for _ in 0..4 {
-            q.push(1, chat("m"), 1, now, 30).unwrap();
-            q.push(2, chat("m"), 1, now, 30).unwrap();
+            q.push(2, chat("m"), 1, now, 5).unwrap();
         }
         let keys: Vec<i64> = drain(&mut q, |_| true).iter().map(|x| x.0).collect();
-        assert_eq!(keys, [1, 2, 1, 2, 1, 2, 1, 2]);
+        assert_eq!(keys[..8], [2, 1, 2, 1, 2, 1, 2, 1]);
     }
 }
