@@ -179,7 +179,7 @@ fn ensure_people(conn: &Connection) -> R<()> {
 
 /// Points live in the pool database: one transaction per command.
 impl crate::points::PointsStore for Db {
-    fn book(&self, key: KeyId, now: crate::points::Ts) -> Option<crate::points::Book> {
+    fn book(&self, key: KeyId, now: f64) -> Option<crate::points::Book> {
         use crate::points::{Book, KeyKind, Lot, Source, day_of};
         let c = self.c();
         let (owner, person, daily): (i64, Option<i64>, i64) = c
@@ -419,9 +419,12 @@ impl Db {
     }
 }
 
+/// Seconds in a UTC day.
+pub const DAY: f64 = 86400.0;
+
 /// Start of the current UTC day (unix seconds).
 pub fn day_start(now: f64) -> f64 {
-    (now / 86400.0).floor() * 86400.0
+    (now / DAY).floor() * DAY
 }
 
 #[derive(Debug, Clone)]
@@ -945,8 +948,18 @@ impl Db {
 
     /// Turn a member's key back into a guest key.
     pub fn unlink_key(&self, key: KeyId) -> Result<(), LinkError> {
-        let n = self
-            .c()
+        let c = self.c();
+        let held: i64 = c
+            .query_row(
+                "SELECT COALESCE(SUM(remaining),0) FROM points_lot WHERE key_id=? AND expires>?",
+                params![key, now_ts()],
+                |r| r.get(0),
+            )
+            .map_err(|_| LinkError::NoSuchKey)?;
+        if held > 0 {
+            return Err(LinkError::HasPoints);
+        }
+        let n = c
             .execute("UPDATE keys SET person_id=NULL WHERE id=?", [key])
             .map_err(|_| LinkError::NoSuchKey)?;
         if n == 0 {
@@ -2032,7 +2045,7 @@ CREATE TABLE usage(
         Source, Who, expiry_of, random_history,
     };
 
-    const AT: f64 = 100.0 * 86400.0 + 3600.0;
+    const AT: f64 = 100.0 * DAY + 3600.0;
 
     /// Keys 1 and 2 are linked to members ann and bob, 3 is a guest key, 4 is the owner's.
     fn points_pool(d: &Path) -> Points<Db> {
@@ -2162,7 +2175,7 @@ CREATE TABLE usage(
     fn the_sweep_removes_only_expired_lots_and_leaves_balances_alone() {
         let d = tempfile::tempdir().unwrap();
         let p = points_pool(d.path());
-        let at = |day: i64| day as f64 * 86400.0 + 5.0;
+        let at = |day: i64| day as f64 * DAY + 5.0;
         for day in [10, 50] {
             p.apply(
                 Cmd::Grant {
@@ -2225,5 +2238,22 @@ CREATE TABLE usage(
             on_standby.view(1, AT).oldest_expiry,
             p.view(1, AT).oldest_expiry
         );
+    }
+
+    #[test]
+    fn a_key_that_holds_points_cannot_change_member() {
+        let (d, _) = db();
+        let p = points_pool(d.path());
+        let ann = key_id(p.store(), "ann");
+        let now = crate::util::now_ts();
+        let grant = |n| Cmd::Grant {
+            key: ann,
+            points: n,
+            note: "t".into(),
+        };
+        p.apply(grant(5), now).unwrap();
+        assert_eq!(p.store().unlink_key(ann), Err(LinkError::HasPoints));
+        p.apply(grant(-5), now).unwrap();
+        assert_eq!(p.store().unlink_key(ann), Ok(()));
     }
 }

@@ -7,12 +7,11 @@
 //! have no cash value and move nowhere: nothing in here takes points from one key to give
 //! them to another.
 
-use crate::db::{KeyId, PersonId};
+use crate::db::{DAY, KeyId, PersonId};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// Seconds since the Unix epoch, as `util::now_ts` gives them.
-pub type Ts = f64;
+// Times in this module are seconds since the Unix epoch, as `util::now_ts` gives them.
 
 /// Points a prioritised request burns.
 pub const PRIORITY_BURN: u64 = 2;
@@ -25,16 +24,14 @@ pub const EXPIRY_DAYS: i64 = 90;
 /// Bought extra tokens a day may not pass this many times the key's daily limit.
 pub const MAX_BOOST_FACTOR: u64 = 2;
 
-const DAY: f64 = 86400.0;
-
 /// The UTC day number of `now`.
-pub fn day_of(now: Ts) -> i64 {
+pub fn day_of(now: f64) -> i64 {
     (now / DAY).floor() as i64
 }
 
 /// When a lot made on `day` expires: the start of the 90th day after it, so a lot may be
 /// gone up to 24 hours before its 90th birthday.
-pub fn expiry_of(day: i64) -> Ts {
+pub fn expiry_of(day: i64) -> f64 {
     (day + EXPIRY_DAYS) as f64 * DAY
 }
 
@@ -126,8 +123,8 @@ pub enum Cmd {
     Earn(Served),
     /// A request is about to queue with priority.
     Priority { key: KeyId },
-    /// That request left the queue unserved.
-    Refund { key: KeyId },
+    /// That request left the queue unserved; `burned` is what its priority took.
+    Refund { key: KeyId, burned: Vec<Burn> },
     /// Raise today's daily limit.
     BuyLimit { key: KeyId, tokens: u64 },
     /// The owner gives points; a negative number takes them back, never below 0.
@@ -151,13 +148,17 @@ pub enum Skip {
     CapReached,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Earned(u64),
     Skipped(Skip),
     Tier(Tier),
+    /// Priority was paid for with these points.
+    Burned(Vec<Burn>),
     Refunded,
-    Bought { points: u64 },
+    Bought {
+        points: u64,
+    },
     Granted,
     Set,
 }
@@ -172,6 +173,8 @@ pub enum Refusal {
     },
     Off,
     OverMax,
+    /// The key has no daily limit, so there is nothing to raise.
+    NoLimit,
     /// The store failed (SQLite busy or full); nothing changed.
     Store,
 }
@@ -193,7 +196,7 @@ pub struct Lot {
     pub source: Source,
     pub amount: u64,
     pub remaining: u64,
-    pub expires: Ts,
+    pub expires: f64,
 }
 
 /// What `decide` needs to know about one key.
@@ -215,6 +218,14 @@ pub enum DebitKind {
     Burn,
     Buy,
     Claw,
+}
+
+/// Points a priority request took out of one lot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Burn {
+    pub day: i64,
+    pub source: Source,
+    pub amount: u64,
 }
 
 /// A change to one key's book. A store applies a list of them atomically.
@@ -243,7 +254,7 @@ pub enum Event {
 
 pub trait PointsStore {
     /// The book of `key`, or `None` when there is no such key.
-    fn book(&self, key: KeyId, now: Ts) -> Option<Book>;
+    fn book(&self, key: KeyId, now: f64) -> Option<Book>;
     /// Apply `events` to `key` all or nothing; an earn for a `usage_id` already paid does nothing.
     fn commit(&self, key: KeyId, events: &[Event]) -> Result<(), StoreError>;
     fn enabled(&self) -> bool;
@@ -254,7 +265,7 @@ pub trait PointsStore {
 
 /// A shared store is a store: the pool and its tests hold one behind an `Arc`.
 impl<T: PointsStore + ?Sized> PointsStore for std::sync::Arc<T> {
-    fn book(&self, key: KeyId, now: Ts) -> Option<Book> {
+    fn book(&self, key: KeyId, now: f64) -> Option<Book> {
         (**self).book(key, now)
     }
     fn commit(&self, key: KeyId, events: &[Event]) -> Result<(), StoreError> {
@@ -315,7 +326,11 @@ fn balance(book: &Book) -> u64 {
 /// Debits that take up to `amount` from the oldest lots first.
 fn take(book: &Book, amount: u64, kind: DebitKind) -> Vec<Event> {
     let mut lots = book.lots.clone();
-    lots.sort_by(|a, b| a.expires.total_cmp(&b.expires).then(a.day.cmp(&b.day)));
+    lots.sort_by(|a, b| {
+        (a.expires.total_cmp(&b.expires))
+            .then(a.day.cmp(&b.day))
+            .then(a.source.as_str().cmp(b.source.as_str()))
+    });
     let mut left = amount;
     let mut out = vec![];
     for l in lots {
@@ -336,7 +351,7 @@ fn take(book: &Book, amount: u64, kind: DebitKind) -> Vec<Event> {
     out
 }
 
-fn earn(book: &Book, s: Served, enabled: bool, now: Ts) -> (Outcome, Vec<Event>) {
+fn earn(book: &Book, s: Served, enabled: bool, now: f64) -> (Outcome, Vec<Event>) {
     let skip = |why| (Outcome::Skipped(why), vec![]);
     if !enabled {
         return skip(Skip::Off);
@@ -378,7 +393,12 @@ fn earn(book: &Book, s: Served, enabled: bool, now: Ts) -> (Outcome, Vec<Event>)
 
 /// What happens to a key's book under `cmd`. No I/O. `SetEnabled` is not about a key and is
 /// handled by [`Points::apply`].
-fn decide(book: &Book, enabled: bool, cmd: Cmd, now: Ts) -> Result<(Outcome, Vec<Event>), Refusal> {
+fn decide(
+    book: &Book,
+    enabled: bool,
+    cmd: Cmd,
+    now: f64,
+) -> Result<(Outcome, Vec<Event>), Refusal> {
     let day = day_of(now);
     match cmd {
         Cmd::Earn(s) => Ok(earn(book, s, enabled, now)),
@@ -386,26 +406,46 @@ fn decide(book: &Book, enabled: bool, cmd: Cmd, now: Ts) -> Result<(Outcome, Vec
             // the owner's key always has weight 4 and pays nothing, even with points off (Q31)
             KeyKind::Owner => (Outcome::Tier(Tier::Priority), vec![]),
             _ if !enabled => (Outcome::Tier(Tier::Normal), vec![]),
-            KeyKind::Member if balance(book) >= PRIORITY_BURN => (
-                Outcome::Tier(Tier::Priority),
-                take(book, PRIORITY_BURN, DebitKind::Burn),
-            ),
+            KeyKind::Member if balance(book) >= PRIORITY_BURN => {
+                let ev = take(book, PRIORITY_BURN, DebitKind::Burn);
+                let burned = ev
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::Debit {
+                            day,
+                            source,
+                            amount,
+                            ..
+                        } => Some(Burn {
+                            day: *day,
+                            source: *source,
+                            amount: *amount,
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                (Outcome::Burned(burned), ev)
+            }
             _ => (Outcome::Tier(Tier::Normal), vec![]),
         }),
-        Cmd::Refund { .. } => match book.kind {
+        Cmd::Refund { burned, .. } => match book.kind {
             KeyKind::Guest => Err(Refusal::Guest),
             // the owner's priority was free: nothing to give back
             KeyKind::Owner => Ok((Outcome::Refunded, vec![])),
+            // each point goes back into the lot it came out of, so it expires when it would have
             KeyKind::Member => Ok((
                 Outcome::Refunded,
-                vec![Event::Credit {
-                    day,
-                    source: Source::Refund,
-                    amount: PRIORITY_BURN,
-                    usage_id: None,
-                    from_key: None,
-                    note: None,
-                }],
+                burned
+                    .into_iter()
+                    .map(|b| Event::Credit {
+                        day: b.day,
+                        source: b.source,
+                        amount: b.amount,
+                        usage_id: None,
+                        from_key: None,
+                        note: None,
+                    })
+                    .collect(),
             )),
         },
         Cmd::BuyLimit { tokens, .. } => {
@@ -414,6 +454,9 @@ fn decide(book: &Book, enabled: bool, cmd: Cmd, now: Ts) -> Result<(Outcome, Vec
             }
             if book.kind != KeyKind::Member {
                 return Err(Refusal::Guest);
+            }
+            if book.daily_tokens == 0 {
+                return Err(Refusal::NoLimit);
             }
             if book.boost_today + tokens > MAX_BOOST_FACTOR * book.daily_tokens {
                 return Err(Refusal::OverMax);
@@ -464,12 +507,12 @@ impl<S: PointsStore> Points<S> {
         }
     }
 
-    pub fn store(&self) -> &S {
+    pub(crate) fn store(&self) -> &S {
         &self.store
     }
 
     /// Run one command as one transaction.
-    pub fn apply(&self, cmd: Cmd, now: Ts) -> Result<Outcome, Refusal> {
+    pub fn apply(&self, cmd: Cmd, now: f64) -> Result<Outcome, Refusal> {
         let _one_at_a_time = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let key = match &cmd {
             Cmd::SetEnabled(on) => {
@@ -494,7 +537,7 @@ impl<S: PointsStore> Points<S> {
                 }
             },
             Cmd::Priority { key }
-            | Cmd::Refund { key }
+            | Cmd::Refund { key, .. }
             | Cmd::BuyLimit { key, .. }
             | Cmd::Grant { key, .. } => *key,
         };
@@ -513,7 +556,7 @@ impl<S: PointsStore> Points<S> {
         Ok(outcome)
     }
 
-    pub fn view(&self, key: KeyId, now: Ts) -> KeyPoints {
+    pub fn view(&self, key: KeyId, now: f64) -> KeyPoints {
         let enabled = self.store.enabled();
         match self.store.book(key, now) {
             None => KeyPoints {
@@ -601,7 +644,7 @@ impl MemStore {
 }
 
 impl PointsStore for MemStore {
-    fn book(&self, key: KeyId, now: Ts) -> Option<Book> {
+    fn book(&self, key: KeyId, now: f64) -> Option<Book> {
         let st = self.st();
         let k = st.keys.get(&key)?;
         let day = day_of(now);
@@ -718,7 +761,8 @@ pub(crate) fn random_history<S: PointsStore>(p: &Points<S>, seed: u64) -> Vec<St
     };
     // keys 1 and 2 are members, 3 a guest key, 4 the owner's
     let mut trace = vec![];
-    let mut now = 100.0 * 86400.0 + 3600.0;
+    let mut last_burn = vec![];
+    let mut now = 100.0 * DAY + 3600.0;
     for step in 0..250 {
         now += next(60_000) as f64;
         let key = 1 + next(2) as i64;
@@ -751,13 +795,25 @@ pub(crate) fn random_history<S: PointsStore>(p: &Points<S>, seed: u64) -> Vec<St
                 },
                 now,
             ),
-            3 => p.apply(
-                Cmd::Priority {
-                    key: 1 + next(4) as i64,
+            3 => {
+                let r = p.apply(
+                    Cmd::Priority {
+                        key: 1 + next(4) as i64,
+                    },
+                    now,
+                );
+                if let Ok(Outcome::Burned(b)) = &r {
+                    last_burn = b.clone();
+                }
+                r
+            }
+            4 => p.apply(
+                Cmd::Refund {
+                    key,
+                    burned: last_burn.clone(),
                 },
                 now,
             ),
-            4 => p.apply(Cmd::Refund { key }, now),
             5 => p.apply(
                 Cmd::BuyLimit {
                     key,
@@ -767,7 +823,7 @@ pub(crate) fn random_history<S: PointsStore>(p: &Points<S>, seed: u64) -> Vec<St
             ),
             // a long idle stretch: points expire
             _ => {
-                now += next(60) as f64 * 86400.0;
+                now += next(60) as f64 * DAY;
                 p.apply(Cmd::Priority { key }, now)
             }
         };
@@ -780,7 +836,7 @@ pub(crate) fn random_history<S: PointsStore>(p: &Points<S>, seed: u64) -> Vec<St
 mod tests {
     use super::*;
 
-    const T0: Ts = 100.0 * 86400.0 + 3600.0; // 01:00 UTC on day 100
+    const T0: f64 = 100.0 * DAY + 3600.0; // 01:00 UTC on day 100
     const GIB: u64 = 1 << 30;
     const ANN: KeyId = 1; // member keys
     const BOB: KeyId = 2;
@@ -824,11 +880,11 @@ mod tests {
         }
     }
 
-    fn earn(p: &Points<MemStore>, s: Served, now: Ts) -> Outcome {
+    fn earn(p: &Points<MemStore>, s: Served, now: f64) -> Outcome {
         p.apply(Cmd::Earn(s), now).unwrap()
     }
 
-    fn give(p: &Points<MemStore>, key: KeyId, n: i64, now: Ts) {
+    fn give(p: &Points<MemStore>, key: KeyId, n: i64, now: f64) {
         p.apply(
             Cmd::Grant {
                 key,
@@ -983,7 +1039,7 @@ mod tests {
         };
         assert_eq!(earn(&p, other, T0), Outcome::Earned(1));
         // and the next UTC day starts afresh
-        assert_eq!(earn(&p, big(5, 1000), T0 + 86400.0), Outcome::Earned(1));
+        assert_eq!(earn(&p, big(5, 1000), T0 + DAY), Outcome::Earned(1));
         assert_eq!(p.view(ANN, T0).earned_today, 2001);
     }
 
@@ -1000,7 +1056,7 @@ mod tests {
         let p = pool();
         earn(&p, served(1, guest_asks()), T0);
         let gone = expiry_of(day_of(T0));
-        assert_eq!(gone, 190.0 * 86400.0);
+        assert_eq!(gone, 190.0 * DAY);
         assert_eq!(p.view(ANN, gone - 0.001).balance, 6);
         assert_eq!(p.view(ANN, gone).balance, 0);
         assert_eq!(p.view(ANN, gone).oldest_expiry, None);
@@ -1010,13 +1066,11 @@ mod tests {
     #[test]
     fn priority_burns_the_oldest_points_first() {
         let p = pool();
-        let (d1, d2) = (T0, T0 + 86400.0);
+        let (d1, d2) = (T0, T0 + DAY);
         give(&p, ANN, 1, d1); // lot of day 100: one point
         give(&p, ANN, 5, d2); // lot of day 101: five points
-        assert_eq!(
-            p.apply(Cmd::Priority { key: ANN }, d2).unwrap(),
-            Outcome::Tier(Tier::Priority)
-        );
+        let burned = p.apply(Cmd::Priority { key: ANN }, d2).unwrap();
+        assert!(matches!(burned, Outcome::Burned(_)), "{burned:?}");
         let lots = p.store().lots(ANN);
         let left = |day| lots.iter().find(|l| l.day == day).unwrap().remaining;
         assert_eq!(
@@ -1071,20 +1125,57 @@ mod tests {
     fn a_refund_gives_back_what_priority_burned() {
         let p = pool();
         give(&p, ANN, 5, T0);
-        p.apply(Cmd::Priority { key: ANN }, T0).unwrap();
+        let Outcome::Burned(burned) = p.apply(Cmd::Priority { key: ANN }, T0).unwrap() else {
+            panic!("priority should burn")
+        };
         assert_eq!(p.view(ANN, T0).balance, 3);
         assert_eq!(
-            p.apply(Cmd::Refund { key: ANN }, T0).unwrap(),
+            p.apply(Cmd::Refund { key: ANN, burned }, T0).unwrap(),
             Outcome::Refunded
         );
         assert_eq!(p.view(ANN, T0).balance, 5);
         // the owner's priority cost nothing, so a refund gives nothing; a guest never had any
         assert_eq!(
-            p.apply(Cmd::Refund { key: OWNER }, T0).unwrap(),
+            p.apply(
+                Cmd::Refund {
+                    key: OWNER,
+                    burned: vec![]
+                },
+                T0
+            )
+            .unwrap(),
             Outcome::Refunded
         );
         assert_eq!(p.view(OWNER, T0).balance, 0);
-        assert_eq!(p.apply(Cmd::Refund { key: GUEST }, T0), Err(Refusal::Guest));
+        assert_eq!(
+            p.apply(
+                Cmd::Refund {
+                    key: GUEST,
+                    burned: vec![]
+                },
+                T0
+            ),
+            Err(Refusal::Guest)
+        );
+    }
+
+    #[test]
+    fn a_refund_keeps_the_expiry_of_the_points_that_were_burned() {
+        let p = pool();
+        let (d1, d2) = (T0, T0 + 5.0 * DAY);
+        give(&p, ANN, 1, d1);
+        give(&p, ANN, 5, d2);
+        let Outcome::Burned(burned) = p.apply(Cmd::Priority { key: ANN }, d2).unwrap() else {
+            panic!("priority should burn")
+        };
+        p.apply(Cmd::Refund { key: ANN, burned }, d2).unwrap();
+        let v = p.view(ANN, d2);
+        assert_eq!(v.balance, 6);
+        assert_eq!(
+            (v.oldest_expiry, v.expiring),
+            (Some(expiry_of(day_of(d1)) as u64), 1),
+            "the point that was burned from the oldest lot goes back to it"
+        );
     }
 
     #[test]
@@ -1136,10 +1227,11 @@ mod tests {
         assert_eq!(buy(&p, ANN, 1250), Ok(Outcome::Bought { points: 3 }));
         assert_eq!(buy(&p, ANN, 1), Err(Refusal::OverMax));
         // tomorrow the boost is gone
-        assert_eq!(p.view(ANN, T0 + 86400.0).boost_today, 0);
-        // a key with no daily limit never needs it
+        assert_eq!(p.view(ANN, T0 + DAY).boost_today, 0);
+        // a key with no daily limit has nothing to raise, and nothing is spent
         give(&p, BOB, 10, T0);
-        assert_eq!(buy(&p, BOB, 500), Err(Refusal::OverMax));
+        assert_eq!(buy(&p, BOB, 500), Err(Refusal::NoLimit));
+        assert_eq!(p.view(BOB, T0).balance, 10);
         assert_eq!(buy(&p, GUEST, 500), Err(Refusal::Guest));
         assert_eq!(buy(&p, 99, 500), Err(Refusal::UnknownKey));
         p.apply(Cmd::SetEnabled(false), T0).unwrap();
@@ -1150,8 +1242,8 @@ mod tests {
     fn a_bought_limit_ends_at_midnight_utc() {
         let p = pool(); // Ann's daily limit is 1000 tokens
         give(&p, ANN, 10, T0);
-        let late = 101.0 * 86400.0 - 1.0; // one second before midnight, day 100
-        let after = 101.0 * 86400.0 + 1.0;
+        let late = 101.0 * DAY - 1.0; // one second before midnight, day 100
+        let after = 101.0 * DAY + 1.0;
         let buy = |now| {
             p.apply(
                 Cmd::BuyLimit {
@@ -1241,12 +1333,12 @@ mod tests {
                         *moved += p.view(key, now).balance as i64 - before;
                     }
                     4 => {
-                        if p.apply(Cmd::Priority { key }, now).unwrap()
-                            == Outcome::Tier(Tier::Priority)
+                        if let Outcome::Burned(burned) =
+                            p.apply(Cmd::Priority { key }, now).unwrap()
                         {
                             *moved -= PRIORITY_BURN as i64;
                             if next(2) == 0 {
-                                p.apply(Cmd::Refund { key }, now).unwrap();
+                                p.apply(Cmd::Refund { key, burned }, now).unwrap();
                                 *moved += PRIORITY_BURN as i64;
                             }
                         }

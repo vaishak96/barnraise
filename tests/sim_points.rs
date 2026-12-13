@@ -1,19 +1,20 @@
 //! Points over many requests, with no network and no tokio runtime: 20 machines, 500 requests, a
 //! colluding pair, a weight-1 key under a weight-4 backlog, then 120 idle days. The real
 //! `Points<MemStore>` and the real weighted `Queue` run on a virtual clock; only the traffic is made up.
+use barnraise::db::{DAY, KeyId};
 use barnraise::points::{
-    Cmd, Lot, MemStore, Outcome, PER_KEY_DAILY_CAP, PRIORITY_BURN, Points, PointsStore, Refusal,
-    Served, Skip, Source, Tier, Who, day_of,
+    Burn, Cmd, Lot, MemStore, Outcome, PER_KEY_DAILY_CAP, PRIORITY_BURN, Points, PointsStore,
+    Refusal, Served, Skip, Source, Tier, Who, day_of,
 };
 use barnraise::queue::{Job, Queue};
 use rand_chacha::ChaCha8Rng;
 use rand_core::{Rng, SeedableRng};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const GIB: u64 = 1 << 30;
 const T0: f64 = 1_700_000_000.0;
-const DAY: f64 = 86_400.0;
 const OWNER: i64 = 1;
 const GUEST: i64 = 200;
 /// Machine `m` (0..18) belongs to member key `10 + m`; machine 18 is the owner's, 19 a guest server.
@@ -33,7 +34,7 @@ fn below(rng: &mut ChaCha8Rng, n: u64) -> u64 {
     rng.next_u64() % n
 }
 
-fn person_of(key: i64) -> i64 {
+fn person_of(key: KeyId) -> i64 {
     if key == TWIN_2 { TWIN_1 } else { key }
 }
 
@@ -81,7 +82,8 @@ struct Ledger {
 }
 
 struct World {
-    points: Points<MemStore>,
+    points: Points<Arc<MemStore>>,
+    store: Arc<MemStore>,
     ledger: BTreeMap<i64, Ledger>,
     skipped: BTreeMap<&'static str, u64>,
     /// Earned by (earner, requester key, UTC day).
@@ -92,14 +94,15 @@ struct World {
 
 impl World {
     fn new() -> World {
-        let store = MemStore::default();
+        let store = Arc::new(MemStore::default());
         store.add_key(OWNER, barnraise::points::KeyKind::Owner, 0);
         store.add_key(GUEST, barnraise::points::KeyKind::Guest, 0);
         for k in (10..10 + MEMBERS).chain([LIGHT, HEAVY]) {
             store.add_key(k, barnraise::points::KeyKind::Member, 100_000);
         }
         let mut w = World {
-            points: Points::new(store),
+            points: Points::new(store.clone()),
+            store,
             ledger: BTreeMap::new(),
             skipped: BTreeMap::new(),
             cap: BTreeMap::new(),
@@ -113,7 +116,7 @@ impl World {
         w
     }
 
-    fn grant(&mut self, key: i64, points: i64, now: f64) {
+    fn grant(&mut self, key: KeyId, points: i64, now: f64) {
         let cmd = Cmd::Grant {
             key,
             points,
@@ -123,22 +126,22 @@ impl World {
         self.ledger.entry(key).or_default().granted += points as u64;
     }
 
-    /// The requester asks for priority; returns the tier it got. A burn is booked on the ledger.
-    fn priority(&mut self, key: i64, now: f64) -> Tier {
+    /// The requester asks for priority; returns the tier it got and the points that paid for it.
+    /// A burn is booked on the ledger.
+    fn priority(&mut self, key: KeyId, now: f64) -> (Tier, Vec<Burn>) {
         match self.points.apply(Cmd::Priority { key }, now) {
-            Ok(Outcome::Tier(t)) => {
-                if t == Tier::Priority && key != OWNER {
-                    self.ledger.entry(key).or_default().burned += PRIORITY_BURN;
-                }
-                t
+            Ok(Outcome::Tier(t)) => (t, vec![]),
+            Ok(Outcome::Burned(b)) => {
+                self.ledger.entry(key).or_default().burned += PRIORITY_BURN;
+                (Tier::Priority, b)
             }
             other => panic!("priority: {other:?}"),
         }
     }
 
-    fn refund(&mut self, key: i64, now: f64) {
+    fn refund(&mut self, key: KeyId, burned: Vec<Burn>, now: f64) {
         assert_eq!(
-            self.points.apply(Cmd::Refund { key }, now),
+            self.points.apply(Cmd::Refund { key, burned }, now),
             Ok(Outcome::Refunded)
         );
         if key != OWNER {
@@ -147,7 +150,7 @@ impl World {
         }
     }
 
-    fn buy(&mut self, key: i64, tokens: u64, now: f64) {
+    fn buy(&mut self, key: KeyId, tokens: u64, now: f64) {
         match self.points.apply(Cmd::BuyLimit { key, tokens }, now) {
             Ok(Outcome::Bought { points }) => self.ledger.entry(key).or_default().bought += points,
             Err(Refusal::Insufficient { .. } | Refusal::OverMax) => {}
@@ -198,7 +201,7 @@ impl World {
     }
 }
 
-fn member(key: i64) -> Who {
+fn member(key: KeyId) -> Who {
     Who {
         key: Some(key),
         person: Some(person_of(key)),
@@ -258,10 +261,10 @@ fn traffic(w: &mut World, rng: &mut ChaCha8Rng) -> f64 {
         // some requests ask for priority first, and some of those leave the queue unserved
         if let Some(k) = requester.key
             && below(rng, 10) == 0
-            && w.priority(k, now) == Tier::Priority
+            && let (Tier::Priority, burned) = w.priority(k, now)
             && below(rng, 3) == 0
         {
-            w.refund(k, now);
+            w.refund(k, burned, now);
         }
         if let Some(k) = requester.key
             && (10..10 + MEMBERS).contains(&k)
@@ -297,7 +300,7 @@ fn serve_queue(w: &mut World, now: f64, light_backlog: bool, steps: u64) -> (u64
     for s in 0..steps {
         let ms = s * 1000;
         while q.depth(HEAVY) < 40 {
-            let weight = w.priority(HEAVY, now).weight();
+            let weight = w.priority(HEAVY, now).0.weight();
             q.push(HEAVY, job(), weight, at(ms), usize::MAX).unwrap();
         }
         let want = if light_backlog {
@@ -306,7 +309,7 @@ fn serve_queue(w: &mut World, now: f64, light_backlog: bool, steps: u64) -> (u64
             usize::from(s % 15 == 0)
         };
         while q.depth(LIGHT) < want {
-            let weight = w.priority(LIGHT, now).weight();
+            let weight = w.priority(LIGHT, now).0.weight();
             q.push(LIGHT, job(), weight, at(ms), usize::MAX).unwrap();
         }
         let (waiter, ()) = q.grant_next(|_| Some(())).expect("something waits");
@@ -349,7 +352,7 @@ pub fn run_points(seed: [u8; 32]) -> PointsSummary {
         max_from_one_key_per_day: w.cap.values().copied().max().unwrap_or(0),
         ..PointsSummary::default()
     };
-    let store = w.points.store();
+    let store = &w.store;
     for (key, l) in &w.ledger {
         let lots: Vec<Lot> = store.lots(*key);
         let expired: u64 = lots

@@ -181,7 +181,7 @@ enum Cmd {
     Pause,
     /// accept requests again
     Resume,
-    /// API keys: list | create NAME | revoke NAME | link ID MEMBER | unlink ID
+    /// Keys: list | create NAME | revoke NAME | link ID MEMBER | unlink ID
     Keys {
         #[arg(value_parser = ["list", "create", "revoke", "link", "unlink"], default_value = "list")]
         action: String,

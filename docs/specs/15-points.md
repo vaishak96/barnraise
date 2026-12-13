@@ -23,7 +23,7 @@ A **member** whose **machines** serve **tokens** to other people earns **points*
 | Weight formula (q8) | `w = clamp(round(model file GiB), 1, 64)`; `points = ceil(completion_tokens x w / 1000)`. | R§4: Horde's price is near-linear in parameters; file size is what the pool knows (`model_bytes`) and tracks compute. Completion tokens only: prompt length is chosen by the requester and would be a farm lever (Horde clamps context for the same reason). |
 | Estimated counts (q8) | Rows whose tokens were estimated, or status other than 200, earn 0. | R§4 (BOINC): do not trust a claim; only the pool's own streaming count of a finished answer counts. |
 | Debit of requester (q8) | None. Self-dealing is blocked by rule and bounded by the cap. | ADR 0002 mints on serving only; a transfer system would add fraud surface (R§4). |
-| Burn timing (q9) | Per prioritised request that actually enters the queue, not per hour; refunded if it leaves unserved. | R§5: avoids a held balance meaning permanent top rank (Horde). A request placed at once is free. |
+| Burn timing (q9) | Per prioritised request that actually enters the queue, not per hour; refunded if it leaves unserved: the points go back into the lots they came out of, so they expire when they would have. | R§5: avoids a held balance meaning permanent top rank (Horde). A request placed at once is free. |
 | Weighting algorithm | Weighted fair queuing with virtual finish tags; equal weights reduce to today's round-robin. | R§5 (APF, EEVDF): per-key fairness exists already. Plain "w jobs per turn" does nothing when each key has one waiting job, which is the normal case; tags make a priority job go earlier even then. |
 | Ledger shape (q10) | Lots: one row per key, UTC day and source; expiry `day + 90 d`; spending takes the oldest lot first; balance excludes expired lots at read time, a daily sweep only tidies. | R§4: oldest-first expiry needs lots. Daily lots keep rows few (a lot may expire up to 24 h early; documented). Read-time exclusion means correctness never depends on the sweep. |
 | Clock (q12) | Pure modules take `now: Ts` (unix ms), as in spec 14; same `Clock` adapters. | One simulation clock for both features. |
@@ -41,15 +41,15 @@ impl<S: PointsStore> Points<S> {
 pub enum Cmd {
     Earn(Served),                          // after a finished answer
     Priority { key: KeyId },               // a request is about to queue with priority
-    Refund { key: KeyId },                 // that request left the queue unserved
+    Refund { key: KeyId, burned: Vec<Burn> }, // that request left the queue unserved; `burned` is what Priority took
     BuyLimit { key: KeyId, tokens: u64 },  // raise today's daily limit
     Grant { key: KeyId, points: i64, note: String },   // owner; negative claws back
     SetEnabled(bool),                      // owner: turn points off or on
 }
-pub enum Outcome { Earned(u64), Skipped(Skip), Tier(Tier), Refunded, Bought { points: u64 }, Granted, Set }
+pub enum Outcome { Earned(u64), Skipped(Skip), Tier(Tier), Burned(Vec<Burn>), Refunded, Bought { points: u64 }, Granted, Set }
 pub enum Skip { Off, SelfServed, OwnerMachine, GuestServer, Estimated, NotServed, CapReached }
 pub enum Tier { Normal, Priority }               // Tier::weight(): 1 or 4, the only place 4 appears
-pub enum Refusal { UnknownKey, Guest, Insufficient { have: u64, need: u64 }, Off, OverMax }
+pub enum Refusal { UnknownKey, Guest, Insufficient { have: u64, need: u64 }, Off, OverMax, NoLimit }
 pub struct Served { usage_id: i64, requester: Who, server: Who, model_bytes: Option<u64>,
                     completion_tokens: u32, estimated: bool, status: u16 }
 pub struct Who { key: Option<KeyId>, person: Option<PersonId>, owner: bool }   // resolved by the caller
@@ -58,10 +58,10 @@ pub struct KeyPoints { balance: u64, oldest_expiry: Option<Ts>, earned_today: u6
 Rules in `decide(book, cmd, now) -> Result<Vec<Event>, Refusal>` (internal, no I/O, used by its own tests):
 - **Earn** `Skipped` unless all hold: points on; status 200; not estimated; `completion_tokens >= 1`; server is a linked member machine (`server.key` set, not owner machine: `OwnerMachine`; none: `GuestServer`); requester is not the same person as the server (`SelfServed`; also same key). Requester may be a guest key or the owner's key (it is "another person"). Then `p = ceil(tokens x w / 1000)`, reduced to what is left of the daily cap for this (earner, requester key, UTC day) pair (`PER_KEY_DAILY_CAP`, default 2000); 0 left is `CapReached`. Idempotent per `usage_id`.
 - **Priority**: owner key gets `Tier::Priority` free. Guest key: `Tier::Normal` (no refusal; the request just does not jump). Linked key with `balance >= PRIORITY_BURN` (default 2): burn that, oldest lot first, `Tier::Priority`; else `Tier::Normal`. Points off: always `Normal`.
-- **BuyLimit**: cost `ceil(tokens / 500)` points; refused for guests (`Guest`), when off, when insufficient, or when today's boost would pass `2 x daily_tokens` of the key (`OverMax`). A key with no daily limit never needs it. The boost applies for the current UTC day only.
+- **BuyLimit**: cost `ceil(tokens / 500)` points; refused for guests (`Guest`), when off, when insufficient, or when today's boost would pass `2 x daily_tokens` of the key (`OverMax`). A key with no daily limit is refused with `NoLimit` ("this key has no daily limit, so there is nothing to raise") and no points are spent. The boost applies for the current UTC day only.
 - **Grant**: owner only (the HTTP layer enforces); creates a `grant` lot expiring in 90 days; negative values consume oldest lots down to 0 and never below.
 - Invariants: balance never negative; `earned - burned - bought - expired + granted + refunded = balance` per key (a test property); nothing moves between keys; amounts are integers; the owner's key never holds points (`Earn` skips it as a server, there is no owner machine key).
-Error modes: `Refusal` is returned to callers as 402 (`Insufficient`), 403 (`Guest`, `Off`), 422 (`OverMax`); a `StoreError` (SQLite busy or full) fails the command and, for `Earn`, is logged and the answer is not affected (the client already has it; the missed credit is counted in `barnraise_points_store_errors_total`).
+Error modes: `Refusal` is returned to callers as 402 (`Insufficient`), 403 (`Guest`, `Off`), 422 (`OverMax`, `NoLimit`); a `StoreError` (SQLite busy or full) fails the command and, for `Earn`, is logged and the answer is not affected (the client already has it; the missed credit is counted in `barnraise_points_store_errors_total`).
 
 **Seam and adapters.**
 ```rust
@@ -110,7 +110,7 @@ Migration, run in `Db::open` like the existing `fp` column: (1) create tables; (
 
 ## HTTP, CLI and app
 
-- Client (Bearer key): `GET /v1/barnraise/points` returns `KeyPoints`; `POST /v1/barnraise/points/limit {"tokens": n}` buys; the header `X-Barnraise-Priority: 1` asks for priority and is answered with `x-barnraise-priority: used|unavailable|off`. `/v1/chat/completions` limit check uses `daily_tokens + boost_today`; the owner key skips it.
+- Client (Bearer key): `GET /v1/barnraise/points` returns `KeyPoints`; `POST /v1/barnraise/points/limit {"tokens": n}` buys; the header `X-Barnraise-Priority: 1` asks for priority and is answered with `x-barnraise-priority: unused|used|unavailable|off` on every request that asked: `unused` when the request was placed at once (nothing is burned), the others when it had to queue. `/v1/chat/completions` limit check uses `daily_tokens + boost_today`; the owner key skips it.
 - Owner app actions in `POST /api/do/{action}`: `key-link {key_id, person}`, `key-unlink`, `person-merge {from, to}` (join two people when one member has several machines), `points-grant {key_id, points, note}`, `points-set {enabled}`. `GET /api/state` adds `people[]` and per key `points`, `linked_to`.
 - Invites carry an optional member name (`invite {person}`); a machine that joins with it belongs to that person, else to a new person named after the machine.
 - UI. Keys table: a guest key shows "Guest" and a **Link to member** menu listing members without a key; a linked key shows the member and its points. Pool tab: "Points are on / off" switch and a Grant box. Member view (`/pool/overview`): "Your points N, M expire on DATE, earned today". Ask: a "Priority" checkbox and a "Raise today's limit" button, both disabled with a reason when unavailable. New member join ends with "ask the owner for a key" or, for an owner-created invite, a key created for that member.

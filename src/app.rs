@@ -656,6 +656,7 @@ fn refusal_text(r: crate::points::Refusal) -> String {
         Off => "points are off".into(),
         Insufficient { have, need } => format!("needs {need} points, has {have}"),
         OverMax => "that is more than the daily limit allows".into(),
+        NoLimit => "this key has no daily limit, so there is nothing to raise".into(),
         Store => "the database could not be written".into(),
     }
 }

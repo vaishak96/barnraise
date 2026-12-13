@@ -195,9 +195,15 @@ async fn linking_keeps_usage() {
             .unwrap()
             .id;
     assert!(w.c.db.link_key(id, b).is_err(), "B already has a key");
-    w.c.db
-        .unlink_key(w.c.db.key_by_secret(&w.b).unwrap().id)
-        .unwrap();
+    let b_key = w.c.db.key_by_secret(&w.b).unwrap().id;
+    // B's key earned points from the answers above, so it cannot change member until they are gone
+    assert!(w.c.points_of(&w.b) > 0);
+    assert_eq!(
+        w.c.db.unlink_key(b_key),
+        Err(barnraise::db::LinkError::HasPoints)
+    );
+    give(&w.c, &w.b, -(w.c.points_of(&w.b) as i64));
+    w.c.db.unlink_key(b_key).unwrap();
     w.c.db.link_key(id, b).unwrap();
     let after = usage(&w.c);
     assert_eq!(

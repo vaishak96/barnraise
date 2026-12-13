@@ -455,3 +455,21 @@ async fn the_priority_header_says_why_priority_was_not_used() {
     }
     c.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_asks_for_priority_and_is_placed_at_once_says_unused_and_burns_nothing() {
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    let rich = member_with_points(&c, "rich", 10);
+    c.refresh().await;
+    let r = Api::of(&c)
+        .chat_with(Some(&rich), &[("x-barnraise-priority", "1")])
+        .await;
+    assert_eq!(r.0, 200);
+    assert_eq!(
+        r.1.get("x-barnraise-priority").map(String::as_str),
+        Some("unused")
+    );
+    assert_eq!(c.points_of(&rich), 10, "nothing was burned");
+    c.close().await;
+}
