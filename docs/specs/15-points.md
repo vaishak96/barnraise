@@ -155,3 +155,9 @@ Cash value, transfers, cross-pool balances, requester debit, automatic purchases
 9. E2E `tests/points.rs`. (7, 8; 1 d)
 10. Simulation checks, shared harness from spec 14 ticket 8, golden file. (7, 8; 1.5 d)
 11. Docs: README, spec 05 and 10 amendments, glossary entries, release notes. (9, 10; 0.5 d)
+
+## As built
+
+- A sharded model is answered by several machines at once, so nobody earns points for it. The founder decided to keep this rule.
+- The "Raise today's limit" button on the Ask tab buys 1000 tokens of limit (2 points) for each click. The founder decided to keep it. The route takes any whole number of tokens.
+- A named invite does not make a key. The owner clicks "Create key for NAME" in the Keys table; the key is linked to that member, its secret is shown once (only its hash is stored), and the owner sends it. The member view says "Ask the owner for a key" until the member has one.
