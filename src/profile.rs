@@ -34,6 +34,12 @@ pub struct Profile {
     /// Memory a model could use right now, in GB: free graphics memory, else available RAM.
     #[serde(default)]
     pub free_gb: Option<f64>,
+    /// Processor name, for example "Apple M2 Pro".
+    #[serde(default)]
+    pub chip: Option<String>,
+    /// Free disk space where models are stored, in GB (a model download needs it).
+    #[serde(default)]
+    pub free_disk_gb: Option<f64>,
 }
 
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
@@ -133,6 +139,38 @@ pub fn parse_mem_available_kb(s: &str) -> Option<f64> {
         .and_then(|n| n.parse::<f64>().ok())
 }
 
+/// `df -Pk <dir>` (macOS and Linux alike): the Available column of the data line, in GB.
+pub fn parse_df_kb(s: &str) -> Option<f64> {
+    let kb: f64 = s.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()?;
+    Some(round1(kb / 1024.0 / 1024.0))
+}
+
+/// First `model name` line of /proc/cpuinfo.
+pub fn parse_cpu_model(s: &str) -> Option<String> {
+    s.lines()
+        .find_map(|l| l.strip_prefix("model name"))
+        .and_then(|r| r.split_once(':'))
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Where Ollama keeps models: `OLLAMA_MODELS`, else `~/.ollama/models`.
+fn models_dir() -> std::path::PathBuf {
+    std::env::var_os("OLLAMA_MODELS")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".ollama/models"))
+        })
+        .unwrap_or_else(|| "/".into())
+}
+
+fn read_disk() -> Option<f64> {
+    // the directory may not exist yet: ask about the nearest one that does
+    let dir = models_dir();
+    let dir = dir.ancestors().find(|d| d.exists())?;
+    run("df", &["-Pk", dir.to_str()?]).and_then(|s| parse_df_kb(&s))
+}
+
 fn round1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
@@ -146,17 +184,21 @@ fn read_static() -> Profile {
         p.ram_gb = run("sysctl", &["-n", "hw.memsize"])
             .and_then(|s| s.parse::<f64>().ok())
             .map(|b| round1(b / 1024f64.powi(3)));
-        if let Some(brand) = run("sysctl", &["-n", "machdep.cpu.brand_string"])
-            && brand.contains("Apple")
-        {
-            p.gpu = Some(format!("{brand} (built-in)"));
-            p.unified_memory = true;
+        if let Some(brand) = run("sysctl", &["-n", "machdep.cpu.brand_string"]) {
+            if brand.contains("Apple") {
+                p.gpu = Some(format!("{brand} (built-in)"));
+                p.unified_memory = true;
+            }
+            p.chip = Some(brand);
         }
     } else {
         p.ram_gb = std::fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|s| parse_meminfo_kb(&s))
             .map(|kb| round1(kb / 1024.0 / 1024.0));
+        p.chip = std::fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|s| parse_cpu_model(&s));
         if let Some((name, gb)) = run(
             "nvidia-smi",
             &[
@@ -174,6 +216,8 @@ fn read_static() -> Profile {
 }
 
 type Power = (Option<bool>, Option<u8>);
+/// When it was read, power state, free memory, free disk.
+type Slow = (Instant, Power, Option<f64>, Option<f64>);
 
 /// Memory a model could use now: free graphics memory if there is a discrete GPU, else available RAM.
 fn read_free(has_vram: bool) -> Option<f64> {
@@ -229,17 +273,22 @@ fn read_power() -> Power {
 /// This machine's profile: static facts cached for the process, power state cached for 30 s.
 pub fn current() -> Profile {
     static STATIC: OnceLock<Profile> = OnceLock::new();
-    static POWER: Mutex<Option<(Instant, Power, Option<f64>)>> = Mutex::new(None);
+    static POWER: Mutex<Option<Slow>> = Mutex::new(None);
     let mut p = STATIC.get_or_init(read_static).clone();
     let mut g = POWER.lock().unwrap_or_else(|e| e.into_inner());
     let fresh = g
         .as_ref()
-        .is_some_and(|(t, _, _)| t.elapsed() < Duration::from_secs(30));
+        .is_some_and(|(t, ..)| t.elapsed() < Duration::from_secs(30));
     if !fresh {
-        *g = Some((Instant::now(), read_power(), read_free(p.vram_gb.is_some())));
+        *g = Some((
+            Instant::now(),
+            read_power(),
+            read_free(p.vram_gb.is_some()),
+            read_disk(),
+        ));
     }
-    if let Some((_, (ac, pct), free)) = g.as_ref() {
-        (p.on_ac, p.battery_pct, p.free_gb) = (*ac, *pct, *free);
+    if let Some((_, (ac, pct), free, disk)) = g.as_ref() {
+        (p.on_ac, p.battery_pct, p.free_gb, p.free_disk_gb) = (*ac, *pct, *free, *disk);
     }
     p
 }
@@ -280,6 +329,29 @@ mod tests {
         assert_eq!(
             parse_mem_available_kb("MemTotal: 9 kB\nMemAvailable:   2097152 kB\n"),
             Some(2097152.0)
+        );
+    }
+
+    #[test]
+    fn free_disk_from_df_on_macos_and_linux() {
+        let mac = "Filesystem    1024-blocks      Used Available Capacity  Mounted on\n/dev/disk3s5   971350180 523401224 104857600    60%    /System/Volumes/Data\n";
+        assert_eq!(parse_df_kb(mac), Some(100.0));
+        let linux = "Filesystem     1024-blocks      Used Available Capacity Mounted on\n/dev/nvme0n1p2   490690488 120000000 346000000      26% /\n";
+        assert_eq!(parse_df_kb(linux), Some(330.0));
+        assert_eq!(parse_df_kb("df: no such file"), None);
+    }
+
+    #[test]
+    fn chip_name_from_proc_cpuinfo() {
+        let info = "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Core(TM) i7-8700 CPU @ 3.20GHz\ncpu MHz\t: 3200.0\nprocessor\t: 1\nmodel name\t: Intel(R) Core(TM) i7-8700 CPU @ 3.20GHz\n";
+        assert_eq!(
+            parse_cpu_model(info).as_deref(),
+            Some("Intel(R) Core(TM) i7-8700 CPU @ 3.20GHz")
+        );
+        // some ARM boards list no model name
+        assert_eq!(
+            parse_cpu_model("processor\t: 0\nBogoMIPS\t: 108.00\n"),
+            None
         );
     }
 

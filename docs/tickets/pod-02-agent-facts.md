@@ -1,6 +1,6 @@
 # pod-02 Agent facts and per-fact share switches
 
-Size M (1.5 d) | Depends on: pod-01 | Status: todo
+Size M (1.5 d) | Depends on: pod-01 | Status: done
 
 ## Why
 The **virtual pod** needs more **shared hardware facts** (chip, free disk) plus the backend kind and model shapes, each with its own switch, so a **member** controls exactly what the pool learns.

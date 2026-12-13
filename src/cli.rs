@@ -725,6 +725,7 @@ pub fn do_join(a: JoinArgs) -> Result<(AgentCfg, String), String> {
             .unwrap_or_default(),
         failover_after: 15,
         share_profile: a.share_profile,
+        share: a.share,
     };
     write_json_file(&path, &cfg).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok((cfg, id.fp))
@@ -775,6 +776,7 @@ pub struct JoinArgs {
     pub advertise: Option<String>,
     pub force: bool,
     pub share_profile: bool,
+    pub share: crate::agent::Share,
 }
 
 fn cmd_rotate(pool_side: bool, agent_side: bool, invite: Option<String>) {
@@ -1142,6 +1144,7 @@ pub async fn main() {
             no_profile,
         } => cmd_join(JoinArgs {
             share_profile: !no_profile,
+            share: Default::default(),
             listen,
             allow_shard,
             shard_mem,

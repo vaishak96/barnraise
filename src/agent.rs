@@ -121,11 +121,76 @@ pub struct AgentCfg {
     /// Tell the pool this machine's cores, memory, graphics and power state (best effort).
     #[serde(default = "yes")]
     pub share_profile: bool,
+    /// Which hardware facts are told to the pool; `share_profile = false` overrides all of them.
+    #[serde(default)]
+    pub share: Share,
+}
+
+/// One switch per shared hardware fact; all on unless the owner turns one off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Share {
+    pub cores: bool,
+    pub chip: bool,
+    pub memory: bool,
+    pub free_memory: bool,
+    pub gpu: bool,
+    pub power: bool,
+    pub disk: bool,
+}
+
+impl Default for Share {
+    fn default() -> Self {
+        Self {
+            cores: true,
+            chip: true,
+            memory: true,
+            free_memory: true,
+            gpu: true,
+            power: true,
+            disk: true,
+        }
+    }
 }
 
 /// Exactly what this machine tells the pool about its hardware (`None` when the owner said no).
 pub fn shared_profile(cfg: &AgentCfg) -> Option<crate::profile::Profile> {
-    cfg.share_profile.then(crate::profile::current)
+    cfg.share_profile
+        .then(|| shared_profile_of(cfg, crate::profile::current()))
+        .flatten()
+}
+
+/// The one place a fact is masked: every fact whose switch is off becomes `None`.
+pub fn shared_profile_of(
+    cfg: &AgentCfg,
+    mut p: crate::profile::Profile,
+) -> Option<crate::profile::Profile> {
+    if !cfg.share_profile {
+        return None;
+    }
+    let sh = cfg.share;
+    if !sh.cores {
+        p.cpu_cores = None;
+    }
+    if !sh.chip {
+        p.chip = None;
+    }
+    if !sh.memory {
+        p.ram_gb = None;
+    }
+    if !sh.free_memory {
+        p.free_gb = None;
+    }
+    if !sh.gpu {
+        (p.gpu, p.vram_gb, p.unified_memory) = (None, None, false);
+    }
+    if !sh.power {
+        (p.on_ac, p.battery_pct) = (None, None);
+    }
+    if !sh.disk {
+        p.free_disk_gb = None;
+    }
+    Some(p)
 }
 
 type IdleFn = Box<dyn Fn() -> Option<f64> + Send + Sync>;
@@ -310,25 +375,39 @@ impl Agent {
 
     pub async fn info(&self) -> Value {
         let (mut ok, mut reason) = self.evaluate();
-        let (models, loaded, sizes) = match self.backend.listing().await {
+        let (models, loaded, sizes, shapes) = match self.backend.listing().await {
             Some(i) => {
                 let sizes: std::collections::HashMap<String, u64> = i
                     .iter()
-                    .filter_map(|(n, s)| Some((n.clone(), (*s)?)))
+                    .filter_map(|(n, s, _)| Some((n.clone(), (*s)?)))
+                    .collect();
+                let digests: std::collections::HashMap<String, String> = i
+                    .iter()
+                    .filter_map(|(n, _, d)| Some((n.clone(), d.clone()?)))
                     .collect();
                 let names = self.allow(i.into_iter().map(|m| m.0).collect());
+                let mut shapes = std::collections::HashMap::new();
+                if self.backend.kind() == "ollama" {
+                    for n in &names {
+                        if let Some(d) = digests.get(n)
+                            && let Some(s) = self.backend.shape(n, d).await
+                        {
+                            shapes.insert(n.clone(), s);
+                        }
+                    }
+                }
                 let loaded = self.backend.loaded(&names).await;
                 let sizes: std::collections::HashMap<String, u64> = names
                     .iter()
                     .filter_map(|n| Some((n.clone(), *sizes.get(n)?)))
                     .collect();
-                (names, loaded, sizes)
+                (names, loaded, sizes, shapes)
             }
             None => {
                 if ok {
                     (ok, reason) = (false, "backend unreachable".into());
                 }
-                (vec![], vec![], Default::default())
+                (vec![], vec![], Default::default(), Default::default())
             }
         };
         if !ok {
@@ -336,7 +415,7 @@ impl Agent {
         }
         let c = lock(&self.cfg);
         json!({"name": c.name, "version": VERSION, "backend": self.backend.kind(), "models": models,
-               "loaded": loaded, "model_bytes": sizes, "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent,
+               "loaded": loaded, "model_bytes": sizes, "model_shapes": shapes, "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent,
                "accepting": ok, "reason": reason, "profile": shared_profile(&c),
                "primary_down_s": lock(&self.primary_down).map(|t| t.elapsed().as_secs_f64()),
                "shard": {"allowed": c.allow_shard, "mem_mb": c.shard_mem, "active": self.shard.active()}})
@@ -1024,4 +1103,107 @@ pub async fn run_agent(host: &str, port: u16, mdns: bool) -> Result<(), String> 
     let _ = tokio::signal::ctrl_c().await;
     run.stop().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::Profile;
+
+    fn cfg(extra: Value) -> AgentCfg {
+        let mut v = json!({"name": "m", "backend_url": "http://127.0.0.1:1", "models": ["*"],
+            "token": "t", "control_token": "c", "advertise": "https://127.0.0.1:2"});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn full() -> Profile {
+        Profile {
+            cpu_cores: Some(8),
+            ram_gb: Some(32.0),
+            gpu: Some("Apple M2 Pro (built-in)".into()),
+            vram_gb: Some(16.0),
+            unified_memory: true,
+            on_ac: Some(true),
+            battery_pct: Some(80),
+            free_gb: Some(20.0),
+            chip: Some("Apple M2 Pro".into()),
+            free_disk_gb: Some(100.0),
+        }
+    }
+
+    #[test]
+    fn a_config_without_a_share_block_shares_everything() {
+        assert_eq!(shared_profile_of(&cfg(json!({})), full()), Some(full()));
+    }
+
+    #[test]
+    fn each_switch_removes_only_its_own_facts() {
+        let table: [(&str, Profile); 7] = [
+            (
+                "cores",
+                Profile {
+                    cpu_cores: None,
+                    ..full()
+                },
+            ),
+            (
+                "chip",
+                Profile {
+                    chip: None,
+                    ..full()
+                },
+            ),
+            (
+                "memory",
+                Profile {
+                    ram_gb: None,
+                    ..full()
+                },
+            ),
+            (
+                "free_memory",
+                Profile {
+                    free_gb: None,
+                    ..full()
+                },
+            ),
+            (
+                "gpu",
+                Profile {
+                    gpu: None,
+                    vram_gb: None,
+                    unified_memory: false,
+                    ..full()
+                },
+            ),
+            (
+                "power",
+                Profile {
+                    on_ac: None,
+                    battery_pct: None,
+                    ..full()
+                },
+            ),
+            (
+                "disk",
+                Profile {
+                    free_disk_gb: None,
+                    ..full()
+                },
+            ),
+        ];
+        for (switch, expected) in table {
+            let c = cfg(json!({"share": {switch: false}}));
+            assert_eq!(shared_profile_of(&c, full()), Some(expected), "{switch}");
+        }
+    }
+
+    #[test]
+    fn share_profile_false_hides_everything_whatever_the_switches_say() {
+        let c = cfg(json!({"share_profile": false, "share": {"cores": true}}));
+        assert_eq!(shared_profile_of(&c, full()), None);
+    }
 }

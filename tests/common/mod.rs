@@ -97,6 +97,9 @@ pub struct Fb {
     pub serial: bool,
     pub gate: tokio::sync::Mutex<()>,
     pub requests: AtomicUsize,
+    /// POST /api/show calls (not counted in `requests`).
+    pub shows: AtomicUsize,
+    pub size: u64,
 }
 
 #[derive(Clone)]
@@ -110,6 +113,8 @@ pub struct BackendOpts {
     pub pad: usize,
     /// Answer one request at a time, like a single GPU: the others queue inside the backend.
     pub serial: bool,
+    /// File size every listed model reports in `/api/tags`, bytes.
+    pub size: u64,
 }
 
 impl Default for BackendOpts {
@@ -122,6 +127,7 @@ impl Default for BackendOpts {
             ollama: true,
             pad: 0,
             serial: false,
+            size: 1_000_000,
         }
     }
 }
@@ -144,9 +150,16 @@ async fn fb_handler(State(fb): State<Arc<Fb>>, req: Request) -> Response {
     let path = req.uri().path().to_string();
     if req.method() == axum::http::Method::GET {
         let names = |v: &[String]| json!(v.iter().map(|m| json!({"name": m})).collect::<Vec<_>>());
+        let tagged = |v: &[String]| {
+            json!(
+                v.iter()
+                    .map(|m| json!({"name": m, "size": fb.size, "digest": format!("sha256:{m}")}))
+                    .collect::<Vec<_>>()
+            )
+        };
         let models = fb.models.lock().unwrap().clone();
         return match path.as_str() {
-            "/api/tags" if fb.ollama => json_resp(200, &json!({"models": names(&models)})),
+            "/api/tags" if fb.ollama => json_resp(200, &json!({"models": tagged(&models)})),
             "/api/ps" if fb.ollama => json_resp(200, &json!({"models": names(&fb.loaded)})),
             "/v1/models" => json_resp(
                 200,
@@ -159,6 +172,17 @@ async fn fb_handler(State(fb): State<Arc<Fb>>, req: Request) -> Response {
         .await
         .unwrap();
     let r: Value = serde_json::from_slice(&body).unwrap();
+    if path == "/api/show" && fb.ollama {
+        fb.shows.fetch_add(1, Ordering::SeqCst);
+        // model "kl" states its head size; every other model leaves it to embedding / heads
+        let mut info = json!({"general.architecture": "llama", "llama.block_count": 32,
+            "llama.attention.head_count": 32, "llama.attention.head_count_kv": 8,
+            "llama.embedding_length": 4096});
+        if r["model"] == "kl" {
+            info["llama.attention.key_length"] = json!(64);
+        }
+        return json_resp(200, &json!({"model_info": info}));
+    }
     fb.fb_count();
     {
         let _one_at_a_time = if fb.serial {
@@ -229,6 +253,8 @@ impl FakeBackend {
             serial: o.serial,
             gate: tokio::sync::Mutex::new(()),
             requests: AtomicUsize::new(0),
+            shows: AtomicUsize::new(0),
+            size: o.size,
         });
         let (l, port) = bind_free().await;
         let app = Router::new().fallback(fb_handler).with_state(fb.clone());
@@ -245,6 +271,10 @@ impl FakeBackend {
 
     pub fn requests(&self) -> usize {
         self.fb.requests.load(Ordering::SeqCst)
+    }
+
+    pub fn shows(&self) -> usize {
+        self.fb.shows.load(Ordering::SeqCst)
     }
 
     pub async fn close(&mut self) {
@@ -289,6 +319,7 @@ pub struct AddOpts {
     pub idle: Arc<Mutex<Option<f64>>>,
     pub now: Arc<Mutex<NaiveDateTime>>,
     pub backend: BackendOpts,
+    pub share: barnraise::agent::Share,
 }
 
 impl Default for AddOpts {
@@ -302,6 +333,7 @@ impl Default for AddOpts {
             idle: Arc::new(Mutex::new(Some(9999.0))),
             now: Arc::new(Mutex::new(chrono::Local::now().naive_local())),
             backend: BackendOpts::default(),
+            share: Default::default(),
         }
     }
 }
@@ -406,6 +438,7 @@ impl Cluster {
             backup_fp: String::new(),
             failover_after: 15,
             share_profile: true,
+            share: o.share,
         };
         let (idle, now) = (o.idle.clone(), o.now.clone());
         let agent = Agent::new(

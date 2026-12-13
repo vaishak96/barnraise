@@ -2,7 +2,7 @@
 //! Used by the scheduler (`pool::rank_detail`) and, later, by the pod.
 
 /// Cache shape of a model, from the backend's model info.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KvShape {
     pub layers: u32,
     pub kv_heads: u32,

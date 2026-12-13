@@ -344,3 +344,35 @@ fn discovery_degrades_without_mdns() {
     assert!(barnraise::discover::browse("pool", 0.1).is_empty());
     assert!(barnraise::discover::announce("agent", "x", "192.168.1.5", 1, &[]).is_none());
 }
+
+#[test]
+fn an_old_agents_info_still_parses_and_a_new_one_carries_the_new_facts() {
+    use barnraise::fit::KvShape;
+    use barnraise::pool::Info;
+    let old: Info = serde_json::from_value(
+        json!({"models": ["m1"], "accepting": true, "profile": {"cpu_cores": 4}}),
+    )
+    .unwrap();
+    assert_eq!(old.backend, "");
+    assert!(old.model_shapes.is_empty());
+    assert_eq!(old.profile.unwrap().chip, None);
+    let new: Info = serde_json::from_value(json!({
+        "backend": "ollama",
+        "model_shapes": {"m1": {"layers": 32, "kv_heads": 8, "head_dim": 128}},
+        "profile": {"chip": "Apple M2", "free_disk_gb": 100.0}}))
+    .unwrap();
+    assert_eq!(new.backend, "ollama");
+    assert_eq!(
+        new.model_shapes["m1"],
+        KvShape {
+            layers: 32,
+            kv_heads: 8,
+            head_dim: 128
+        }
+    );
+    let p = new.profile.unwrap();
+    assert_eq!(
+        (p.chip.as_deref(), p.free_disk_gb),
+        (Some("Apple M2"), Some(100.0))
+    );
+}

@@ -89,6 +89,12 @@ pub struct Info {
     /// Size on disk of each shared model, bytes (what loading it takes, roughly).
     #[serde(default)]
     pub model_bytes: std::collections::HashMap<String, u64>,
+    /// "ollama", "llamacpp" or "auto" (not yet known); empty from an agent that predates it.
+    #[serde(default)]
+    pub backend: String,
+    /// Cache shape of each shared model, where the backend says (Ollama `/api/show`).
+    #[serde(default)]
+    pub model_shapes: std::collections::HashMap<String, crate::fit::KvShape>,
 }
 
 /// In-memory, per-member dynamic state. Membership itself lives in SQLite.

@@ -610,3 +610,45 @@ async fn oversized_request_rejected() {
     assert_eq!(s, 413);
     c.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn info_has_the_new_facts_and_one_switch_hides_only_its_own_fact() {
+    let mut c = Cluster::new().await;
+    let o = AddOpts {
+        backend: BackendOpts {
+            has: vec!["m1", "kl"],
+            ..BackendOpts::default()
+        },
+        share: barnraise::agent::Share {
+            chip: false,
+            ..Default::default()
+        },
+        ..AddOpts::default()
+    };
+    let m = c.add_with("a", o).await;
+    let info = m.agent.info().await;
+    // old fields are still there
+    assert_eq!(info["models"], json!(["m1", "kl"]));
+    assert_eq!(info["backend"], "ollama");
+    // the switched-off fact is gone, its neighbours stay
+    assert!(info["profile"]["chip"].is_null(), "{info}");
+    assert!(info["profile"]["cpu_cores"].as_u64().unwrap() >= 1);
+    assert!(info["profile"].get("free_disk_gb").is_some(), "{info}");
+    // shapes: embedding 4096 / 32 heads = 128; "kl" states key_length 64
+    assert_eq!(
+        info["model_shapes"],
+        json!({"m1": {"layers": 32, "kv_heads": 8, "head_dim": 128},
+               "kl": {"layers": 32, "kv_heads": 8, "head_dim": 64}})
+    );
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn model_shapes_are_read_from_the_backend_once_per_digest() {
+    let mut c = Cluster::new().await;
+    let m = c.add("a").await;
+    m.agent.info().await;
+    m.agent.info().await;
+    assert_eq!(m.backend.shows(), 1);
+    c.close().await;
+}

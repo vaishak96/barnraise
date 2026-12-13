@@ -1280,13 +1280,20 @@ async fn my_machine_shows_exactly_what_it_tells_the_pool_and_the_owner_can_say_n
         b.ok(
             "join",
             json!({"invite": code, "name": name, "backend": fb.url(), "models": ["m1"],
-                   "share_profile": share}),
+                   "share_profile": share, "share": {"chip": false, "disk": false}}),
         )
         .await;
         let ag = b.state().await["agent"].clone();
         assert_eq!(ag["profile_shared"], share);
+        // the seven switches are listed, and the two turned off stay off
+        assert_eq!(
+            ag["share"],
+            json!({"cores": true, "chip": false, "memory": true, "free_memory": true,
+                   "gpu": true, "power": true, "disk": false})
+        );
         if share {
             assert!(ag["profile"]["cpu_cores"].as_i64().unwrap() >= 1, "{ag}");
+            assert!(ag["profile"]["chip"].is_null() && ag["profile"]["free_disk_gb"].is_null());
         } else {
             assert!(ag["profile"].is_null());
         }

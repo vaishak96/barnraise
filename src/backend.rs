@@ -1,7 +1,9 @@
 //! Talk to the local inference backend: Ollama (/api/tags, /api/ps) or llama.cpp llama-server.
 
+use crate::fit::KvShape;
 use crate::util::split_url;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -10,6 +12,8 @@ pub struct Backend {
     kind: Mutex<String>,
     api_key: Option<String>,
     client: reqwest::Client,
+    /// Model shapes by digest: a model's file never changes under the same digest.
+    shapes: Mutex<HashMap<String, Option<KvShape>>>,
 }
 
 impl Backend {
@@ -26,6 +30,7 @@ impl Backend {
             kind: Mutex::new(kind.to_string()),
             api_key,
             client,
+            shapes: Mutex::default(),
         })
     }
 
@@ -81,7 +86,7 @@ impl Backend {
 
     /// Installed models with their file size in bytes where the backend says (Ollama `/api/tags`
     /// `size`, llama-server `/v1/models` `meta.size`).
-    pub async fn listing(&self) -> Option<Vec<(String, Option<u64>)>> {
+    pub async fn listing(&self) -> Option<Vec<(String, Option<u64>, Option<String>)>> {
         let (path, key) = if self.detect().await == "ollama" {
             ("/api/tags", ("models", "name"))
         } else {
@@ -95,7 +100,8 @@ impl Backend {
                     a.iter()
                         .filter_map(|m| {
                             let size = m["size"].as_u64().or_else(|| m["meta"]["size"].as_u64());
-                            m[key.1].as_str().map(|n| (n.to_string(), size))
+                            let digest = m["digest"].as_str().map(String::from);
+                            m[key.1].as_str().map(|n| (n.to_string(), size, digest))
                         })
                         .collect()
                 })
@@ -119,4 +125,48 @@ impl Backend {
             installed.to_vec()
         }
     }
+}
+
+impl Backend {
+    /// Cache shape of an Ollama model from `/api/show`, asked once per digest.
+    pub async fn shape(&self, model: &str, digest: &str) -> Option<KvShape> {
+        if let Some(s) = self
+            .shapes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(digest)
+        {
+            return *s;
+        }
+        let r = self
+            .request(reqwest::Method::POST, "/api/show")
+            .timeout(Duration::from_secs(3))
+            .json(&serde_json::json!({"model": model}))
+            .send()
+            .await
+            .ok()?;
+        if r.status() != 200 {
+            return None;
+        }
+        let shape = parse_shape(&r.json().await.ok()?);
+        self.shapes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(digest.to_string(), shape);
+        shape
+    }
+}
+
+/// `model_info` keys are prefixed by the architecture, for example `llama.block_count`.
+fn parse_shape(show: &Value) -> Option<KvShape> {
+    let info = &show["model_info"];
+    let arch = info["general.architecture"].as_str()?;
+    let get = |k: &str| info[format!("{arch}.{k}")].as_u64().map(|n| n as u32);
+    let heads = get("attention.head_count")?;
+    Some(KvShape {
+        layers: get("block_count")?,
+        kv_heads: get("attention.head_count_kv").unwrap_or(heads),
+        head_dim: get("attention.key_length")
+            .or_else(|| get("embedding_length")?.checked_div(heads))?,
+    })
 }
