@@ -260,11 +260,14 @@ function poolView(v) {
     models.textContent = '';
     models.append(Object.keys(by).length ? table(['model', 'machines that have it', 'ready to answer now'], Object.keys(by).sort().map(k => [k, by[k].n, by[k].w])) : h('div', { class: 'dim' }, 'No models yet. They appear when a machine joins and shares one.'));
     keys.textContent = '';
-    const row = k => [k.name, k.tokens_today, k.requests_today,
+    const free = (p.people || []).filter(x => !x.owner && !p.keys.some(k => !k.revoked && k.linked_to === x.name));
+    const who = k => k.owner ? 'Owner' : k.linked_to ? h('span', {}, k.linked_to, ' ', btn('Unlink', () => call('key-unlink', { key_id: k.id }))) : k.revoked ? '' : h('details', {}, h('summary', {}, 'Guest. Link to member'),
+      free.length ? free.map(x => btn(x.name, () => call('key-link', { key_id: k.id, person: x.name }))) : h('span', { class: 'dim' }, 'Every member already has a key.'));
+    const row = k => [k.name, who(k), k.tokens_today, k.requests_today,
       (k.daily_tokens ? k.daily_tokens + ' tokens' : 'no token limit') + ', ' + (k.daily_requests ? k.daily_requests + ' requests' : 'no request limit'),
       k.keep_local ? 'yes' : 'no', k.tokens_total, k.queued, k.queued ? (k.oldest_wait_ms / 1000).toFixed(1) + ' s' : '-',
       k.revoked ? '' : btn('Revoke', () => sure(`Revoke the key "${k.name}"? Any app using it stops working at once, and this cannot be undone. You can make a new key.`, 'Yes, revoke it', () => call('key-revoke', { name: k.name })))];
-    const head7 = ['key', 'tokens today', 'requests today', 'daily limit', 'own machines only', 'tokens in total', 'waiting', 'longest wait', ''];
+    const head7 = ['key', 'member', 'tokens today', 'requests today', 'daily limit', 'own machines only', 'tokens in total', 'waiting', 'longest wait', ''];
     const live7 = p.keys.filter(k => !k.revoked), dead = p.keys.filter(k => k.revoked);
     const rev = h('details', {}, h('summary', {}, `Revoked keys (${dead.length})`), table(head7, dead.map(row)));
     if (ui.revOpen) rev.open = true;

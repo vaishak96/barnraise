@@ -287,6 +287,43 @@ async fn cli_end_to_end_state() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cli_links_a_key_to_the_member_an_invite_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("h");
+    let bin = env!("CARGO_BIN_EXE_barnraise");
+    let run = |args: &[&str]| {
+        let o = Command::new(bin)
+            .env("BARNRAISE_HOME", &home)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).to_string(),
+        )
+    };
+    assert!(run(&["init", "--name", "testpool"]).0);
+    assert!(
+        !run(&["keys", "link", "1", "bob"]).0,
+        "no such key or member yet"
+    );
+    run(&["keys", "create", "bobs-key"]);
+    let (ok, code) = run(&[
+        "invite",
+        "--person",
+        "bob",
+        "--url",
+        "https://10.0.0.5:8740",
+    ]);
+    assert!(ok && code.trim().starts_with("br1_"));
+    assert!(run(&["keys", "link", "1", "bob"]).1.contains("linked"));
+    assert!(run(&["keys"]).1.contains("member bob"));
+    assert!(!run(&["keys", "link", "1", "bob"]).0, "already linked");
+    assert!(run(&["keys", "unlink", "1"]).1.contains("unlinked"));
+    assert!(!run(&["keys"]).1.contains("member bob"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cli_leave_without_running_agent() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("h");

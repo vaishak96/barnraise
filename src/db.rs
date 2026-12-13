@@ -77,6 +77,41 @@ pub struct Person {
     pub owner: bool,
 }
 
+/// Why a key cannot be linked to a member (or two members merged).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkError {
+    NoSuchKey,
+    NoSuchPerson,
+    Revoked,
+    PersonHasKey,
+    KeyAlreadyLinked,
+    OwnerPerson,
+    /// Unlinking a key that holds points would move them to another person.
+    HasPoints,
+}
+
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            LinkError::NoSuchKey => "no such key",
+            LinkError::NoSuchPerson => "no such member",
+            LinkError::Revoked => "that key is revoked",
+            LinkError::PersonHasKey => "that member already has a key",
+            LinkError::KeyAlreadyLinked => "that key already belongs to a member",
+            LinkError::OwnerPerson => "the owner has no key to link",
+            LinkError::HasPoints => "that key holds points and cannot change member",
+        })
+    }
+}
+
+/// What spending an invite gives the joining machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Joined {
+    pub own: bool,
+    /// The member the invite names, if any.
+    pub person: Option<String>,
+}
+
 /// Add a column to databases written before it existed.
 fn add_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> R<()> {
     let has: bool = conn
@@ -168,6 +203,10 @@ pub struct KeyUsage {
     pub tokens_today: i64,
     pub requests_today: i64,
     pub tokens_total: i64,
+    /// The member this key belongs to; `None` for a guest key.
+    pub linked_to: Option<String>,
+    /// The owner's own key.
+    pub owner: bool,
 }
 
 /// Monotonic ledger counters.
@@ -303,6 +342,7 @@ impl Db {
         add_column(&conn, "members", "person_id", "INTEGER")?;
         add_column(&conn, "keys", "person_id", "INTEGER")?;
         add_column(&conn, "keys", "owner", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column(&conn, "invites", "person", "TEXT")?;
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS keys_person ON keys(person_id) WHERE person_id IS NOT NULL",
             [],
@@ -443,35 +483,222 @@ impl Db {
     }
 
     // invites
-    pub fn create_invite(&self, uses: i64, hours: f64, own: bool) -> R<String> {
+    /// An invite for `uses` machines. `person` names the member they belong to (made if new).
+    pub fn create_invite(
+        &self,
+        uses: i64,
+        hours: f64,
+        own: bool,
+        person: Option<&str>,
+    ) -> R<String> {
         let secret = new_secret("bri_");
         let now = now_ts();
-        self.c().execute(
-            "INSERT INTO invites(hash,expires,uses_left,own,created) VALUES(?,?,?,?,?)",
-            params![sha(&secret), now + hours * 3600.0, uses, own as i64, now],
+        let c = self.c();
+        if let Some(name) = person {
+            let owner: Option<i64> = c
+                .query_row("SELECT owner FROM people WHERE name=?", [name], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if owner == Some(1) {
+                return Err(rusqlite::Error::InvalidParameterName(format!(
+                    "{name} is the owner"
+                )));
+            }
+            c.execute(
+                "INSERT OR IGNORE INTO people(name,owner,created) VALUES(?,0,?)",
+                params![name, now],
+            )?;
+        }
+        c.execute(
+            "INSERT INTO invites(hash,expires,uses_left,own,created,person) VALUES(?,?,?,?,?,?)",
+            params![
+                sha(&secret),
+                now + hours * 3600.0,
+                uses,
+                own as i64,
+                now,
+                person
+            ],
         )?;
         Ok(secret)
     }
 
-    /// Atomically spend one use of a valid invite; returns `Some(own)` or `None`.
-    pub fn consume_invite(&self, secret: &str) -> Option<bool> {
+    /// Atomically spend one use of a valid invite.
+    pub fn consume_invite(&self, secret: &str) -> Option<Joined> {
         let mut c = self.c();
         let tx = c
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .ok()?;
-        let row: Option<(i64, i64)> = tx
+        let row: Option<(i64, i64, Option<String>)> = tx
             .query_row(
-                "SELECT id, own FROM invites WHERE hash=? AND uses_left>0 AND expires>?",
+                "SELECT id, own, person FROM invites WHERE hash=? AND uses_left>0 AND expires>?",
                 params![sha(secret), now_ts()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .ok()?;
-        let (id, own) = row?;
+        let (id, own, person) = row?;
         tx.execute("UPDATE invites SET uses_left=uses_left-1 WHERE id=?", [id])
             .ok()?;
         tx.commit().ok()?;
-        Some(own != 0)
+        Some(Joined {
+            own: own != 0,
+            person,
+        })
+    }
+
+    /// Put `machine` on the member called `person` (made if new). The person the machine
+    /// had before goes away when nothing else belongs to it.
+    pub fn assign_machine(&self, machine: &str, person: &str) -> R<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let old: Option<i64> = tx
+            .query_row(
+                "SELECT person_id FROM members WHERE name=?",
+                [machine],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        tx.execute(
+            "INSERT OR IGNORE INTO people(name,owner,created) VALUES(?,0,?)",
+            params![person, now_ts()],
+        )?;
+        let id: i64 = tx.query_row(
+            "SELECT id FROM people WHERE name=? AND owner=0",
+            [person],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "UPDATE members SET person_id=? WHERE name=?",
+            params![id, machine],
+        )?;
+        if let Some(old) = old.filter(|o| *o != id) {
+            tx.execute(
+                "DELETE FROM people WHERE id=? AND owner=0 \
+                 AND NOT EXISTS (SELECT 1 FROM members WHERE person_id=people.id) \
+                 AND NOT EXISTS (SELECT 1 FROM keys WHERE person_id=people.id)",
+                [old],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Make the guest key `key` the key of `person`. Usage stays on the key.
+    pub fn link_key(&self, key: KeyId, person: PersonId) -> Result<(), LinkError> {
+        let db_err = |_| LinkError::NoSuchKey;
+        let mut c = self.c();
+        let tx = c.transaction().map_err(db_err)?;
+        let k: Option<(bool, Option<PersonId>)> = tx
+            .query_row(
+                "SELECT revoked, person_id FROM keys WHERE id=?",
+                [key],
+                |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let (revoked, linked) = k.ok_or(LinkError::NoSuchKey)?;
+        if revoked {
+            return Err(LinkError::Revoked);
+        }
+        let owner: Option<i64> = tx
+            .query_row("SELECT owner FROM people WHERE id=?", [person], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(db_err)?;
+        match owner {
+            None => return Err(LinkError::NoSuchPerson),
+            Some(1) => return Err(LinkError::OwnerPerson),
+            _ => {}
+        }
+        if linked.is_some() {
+            return Err(LinkError::KeyAlreadyLinked);
+        }
+        // a revoked key does not keep its member from getting a new one
+        tx.execute(
+            "UPDATE keys SET person_id=NULL WHERE person_id=? AND revoked=1",
+            [person],
+        )
+        .map_err(db_err)?;
+        let has: bool = tx
+            .prepare("SELECT 1 FROM keys WHERE person_id=?")
+            .and_then(|mut s| s.exists([person]))
+            .map_err(db_err)?;
+        if has {
+            return Err(LinkError::PersonHasKey);
+        }
+        tx.execute(
+            "UPDATE keys SET person_id=? WHERE id=?",
+            params![person, key],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
+    /// Turn a member's key back into a guest key.
+    pub fn unlink_key(&self, key: KeyId) -> Result<(), LinkError> {
+        let n = self
+            .c()
+            .execute("UPDATE keys SET person_id=NULL WHERE id=?", [key])
+            .map_err(|_| LinkError::NoSuchKey)?;
+        if n == 0 {
+            return Err(LinkError::NoSuchKey);
+        }
+        Ok(())
+    }
+
+    /// Join two people who are one human: `from`'s machines and key move to `to`.
+    pub fn merge_people(&self, from: PersonId, to: PersonId) -> Result<(), LinkError> {
+        let db_err = |_| LinkError::NoSuchPerson;
+        let mut c = self.c();
+        let tx = c.transaction().map_err(db_err)?;
+        let owner = |id: PersonId| -> Result<bool, LinkError> {
+            tx.query_row("SELECT owner FROM people WHERE id=?", [id], |r| {
+                Ok(r.get::<_, i64>(0)? != 0)
+            })
+            .optional()
+            .map_err(db_err)?
+            .ok_or(LinkError::NoSuchPerson)
+        };
+        let (from_owner, to_owner) = (owner(from)?, owner(to)?);
+        if from_owner || to_owner {
+            return Err(LinkError::OwnerPerson);
+        }
+        if from == to {
+            return Ok(());
+        }
+        let live_key = |id: PersonId| -> bool {
+            tx.query_row(
+                "SELECT 1 FROM keys WHERE person_id=? AND revoked=0",
+                [id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+        };
+        if live_key(from) && live_key(to) {
+            return Err(LinkError::PersonHasKey);
+        }
+        // revoked keys do not travel: they would collide with the live one
+        tx.execute(
+            "UPDATE keys SET person_id=NULL WHERE revoked=1 AND person_id IN (?,?)",
+            [from, to],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "UPDATE members SET person_id=? WHERE person_id=?",
+            [to, from],
+        )
+        .map_err(db_err)?;
+        tx.execute("UPDATE keys SET person_id=? WHERE person_id=?", [to, from])
+            .map_err(db_err)?;
+        tx.execute("DELETE FROM people WHERE id=?", [from])
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)
     }
 
     // keys
@@ -546,7 +773,8 @@ impl Db {
              k.revoked,k.created,\
              COALESCE(SUM(CASE WHEN u.ts>=?1 THEN u.prompt_tokens+u.completion_tokens END),0),\
              COUNT(CASE WHEN u.ts>=?1 THEN 1 END),\
-             COALESCE(SUM(u.prompt_tokens+u.completion_tokens),0) \
+             COALESCE(SUM(u.prompt_tokens+u.completion_tokens),0),\
+             (SELECT name FROM people WHERE id=k.person_id), k.owner \
              FROM keys k LEFT JOIN usage u ON u.key_id=k.id GROUP BY k.id ORDER BY k.id",
         ) else {
             return vec![];
@@ -564,6 +792,8 @@ impl Db {
                 tokens_today: r.get(8)?,
                 requests_today: r.get(9)?,
                 tokens_total: r.get(10)?,
+                linked_to: r.get(11)?,
+                owner: r.get::<_, i64>(12)? != 0,
             })
         })
         .map(|rows| rows.flatten().collect())
@@ -949,12 +1179,12 @@ mod tests {
     #[test]
     fn invites_are_single_use_and_expire() {
         let (_d, db) = db();
-        let s = db.create_invite(1, 1.0, true).unwrap();
-        assert_eq!(db.consume_invite(&s), Some(true));
-        assert_eq!(db.consume_invite(&s), None);
-        let e = db.create_invite(1, -1.0, false).unwrap();
-        assert_eq!(db.consume_invite(&e), None);
-        assert_eq!(db.consume_invite("bri_forged"), None);
+        let s = db.create_invite(1, 1.0, true, None).unwrap();
+        assert_eq!(db.consume_invite(&s).map(|j| j.own), Some(true));
+        assert!(db.consume_invite(&s).is_none());
+        let e = db.create_invite(1, -1.0, false, None).unwrap();
+        assert!(db.consume_invite(&e).is_none());
+        assert!(db.consume_invite("bri_forged").is_none());
     }
 
     #[test]
@@ -1184,6 +1414,156 @@ CREATE TABLE usage(
                 ("app".into(), true),
                 ("other".into(), false)
             ]
+        );
+    }
+
+    fn machine(db: &Db, name: &str) {
+        db.upsert_member(&Member {
+            name: name.into(),
+            url: "tunnel".into(),
+            token: "t".into(),
+            own: false,
+            fp: String::new(),
+        })
+        .unwrap();
+    }
+
+    fn person(db: &Db, name: &str) -> PersonId {
+        db.people().into_iter().find(|p| p.name == name).unwrap().id
+    }
+
+    fn key_id(db: &Db, name: &str) -> KeyId {
+        db.keys_with_usage()
+            .into_iter()
+            .find(|k| k.name == name)
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn linking_a_guest_key_to_a_member_keeps_its_usage_and_unlinking_returns_a_guest_key() {
+        let (_d, db) = db();
+        machine(&db, "ann");
+        db.create_key("ann-key", NewKey::default()).unwrap();
+        let key = key_id(&db, "ann-key");
+        db.record_usage(&Usage {
+            key_id: key,
+            member: "ann",
+            model: "m",
+            prompt: 7,
+            completion: 4,
+            ms: 5,
+            status: 200,
+            estimated: false,
+        });
+        let before = db.keys_with_usage();
+        assert_eq!(before[0].linked_to, None, "a new key is a guest key");
+
+        db.link_key(key, person(&db, "ann")).unwrap();
+        let after = db.keys_with_usage();
+        assert_eq!(after[0].linked_to.as_deref(), Some("ann"));
+        assert_eq!(
+            (
+                after[0].tokens_total,
+                after[0].tokens_today,
+                after[0].requests_today
+            ),
+            (
+                before[0].tokens_total,
+                before[0].tokens_today,
+                before[0].requests_today
+            ),
+            "usage carries over"
+        );
+
+        db.unlink_key(key).unwrap();
+        assert_eq!(db.keys_with_usage()[0].linked_to, None);
+        assert_eq!(db.keys_with_usage()[0].tokens_total, 11);
+    }
+
+    #[test]
+    fn a_key_link_is_refused_when_it_would_break_one_key_per_member() {
+        let (_d, db) = db();
+        machine(&db, "ann");
+        machine(&db, "bob");
+        for k in ["k1", "k2", "k3"] {
+            db.create_key(k, NewKey::default()).unwrap();
+        }
+        let (k1, k2, k3) = (key_id(&db, "k1"), key_id(&db, "k2"), key_id(&db, "k3"));
+        let (ann, bob) = (person(&db, "ann"), person(&db, "bob"));
+
+        assert_eq!(db.link_key(999, ann), Err(LinkError::NoSuchKey));
+        assert_eq!(db.unlink_key(999), Err(LinkError::NoSuchKey));
+        assert_eq!(db.link_key(k1, 999), Err(LinkError::NoSuchPerson));
+        assert_eq!(
+            db.link_key(k1, db.owner_person()),
+            Err(LinkError::OwnerPerson)
+        );
+        db.link_key(k1, ann).unwrap();
+        assert_eq!(db.link_key(k2, ann), Err(LinkError::PersonHasKey));
+        assert_eq!(db.link_key(k1, bob), Err(LinkError::KeyAlreadyLinked));
+        assert_eq!(db.link_key(k1, ann), Err(LinkError::KeyAlreadyLinked));
+        assert!(db.revoke_key("k3"));
+        assert_eq!(db.link_key(k3, bob), Err(LinkError::Revoked));
+
+        // a revoked key does not keep its member from getting a new one
+        assert!(db.revoke_key("k1"));
+        db.link_key(k2, ann).unwrap();
+    }
+
+    #[test]
+    fn merging_two_people_moves_machines_and_the_key_unless_both_have_keys() {
+        let (_d, db) = db();
+        machine(&db, "ann-laptop");
+        machine(&db, "ann-desktop");
+        machine(&db, "bob");
+        for k in ["ak", "bk"] {
+            db.create_key(k, NewKey::default()).unwrap();
+        }
+        let (laptop, desktop, bob) = (
+            person(&db, "ann-laptop"),
+            person(&db, "ann-desktop"),
+            person(&db, "bob"),
+        );
+        db.link_key(key_id(&db, "ak"), desktop).unwrap();
+        db.link_key(key_id(&db, "bk"), bob).unwrap();
+
+        assert_eq!(db.merge_people(desktop, bob), Err(LinkError::PersonHasKey));
+        assert_eq!(
+            db.merge_people(laptop, db.owner_person()),
+            Err(LinkError::OwnerPerson)
+        );
+        assert_eq!(db.merge_people(999, laptop), Err(LinkError::NoSuchPerson));
+
+        db.merge_people(desktop, laptop).unwrap();
+        assert_eq!(db.person_of_member("ann-desktop"), Some(laptop));
+        assert_eq!(db.person_of_member("ann-laptop"), Some(laptop));
+        let ak = db
+            .keys_with_usage()
+            .into_iter()
+            .find(|k| k.name == "ak")
+            .unwrap();
+        assert_eq!(ak.linked_to.as_deref(), Some("ann-laptop"));
+        assert!(
+            db.people().iter().all(|p| p.id != desktop),
+            "the merged person is gone"
+        );
+    }
+
+    #[test]
+    fn an_invite_naming_a_member_puts_the_joining_machine_on_that_person() {
+        let (_d, db) = db();
+        let named = db.create_invite(1, 1.0, false, Some("cleo")).unwrap();
+        let plain = db.create_invite(1, 1.0, false, None).unwrap();
+        let j = db.consume_invite(&named).unwrap();
+        assert_eq!((j.own, j.person.as_deref()), (false, Some("cleo")));
+        assert_eq!(db.consume_invite(&plain).unwrap().person, None);
+        machine(&db, "cleo-mac");
+        db.assign_machine("cleo-mac", "cleo").unwrap();
+        assert_eq!(db.person_of_member("cleo-mac"), Some(person(&db, "cleo")));
+        assert!(
+            db.people().iter().all(|p| p.name != "cleo-mac"),
+            "no stray person is left behind"
         );
     }
 }

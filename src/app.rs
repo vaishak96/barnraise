@@ -637,6 +637,14 @@ fn port_of(v: &Value, k: &str, default: u16) -> Result<u16, String> {
     u16::try_from(p).map_err(|_| format!("{k}: not a port"))
 }
 
+fn person_named(db: &crate::db::Db, name: &str) -> Result<crate::db::PersonId, String> {
+    db.people()
+        .into_iter()
+        .find(|p| p.name == name)
+        .map(|p| p.id)
+        .ok_or_else(|| format!("no member called {name}"))
+}
+
 fn need_pool(rt: &Rt) -> Result<&PoolRun, String> {
     rt.pool
         .as_ref()
@@ -662,6 +670,7 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
                 minutes as f64 / 60.0,
                 std::slice::from_ref(&p.base_url),
                 &names(v, "want"),
+                Some(text(v, "person")).filter(|n| !n.is_empty()),
             )?;
             Ok(
                 json!({"code": code, "link": format!("barnraise://join?invite={code}"),
@@ -711,6 +720,30 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
                 .map_err(|e| e.message())?;
             Ok(json!({"ok": true}))
         }
+        "key-link" => {
+            let db = &need_pool(rt)?.pool.db;
+            let person = person_named(db, text(v, "person"))?;
+            db.link_key(num(v, "key_id", -1, i64::MAX)?, person)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"ok": true}))
+        }
+        "key-unlink" => {
+            need_pool(rt)?
+                .pool
+                .db
+                .unlink_key(num(v, "key_id", -1, i64::MAX)?)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"ok": true}))
+        }
+        "person-merge" => {
+            let db = &need_pool(rt)?.pool.db;
+            let (from, to) = (
+                person_named(db, text(v, "from"))?,
+                person_named(db, text(v, "to"))?,
+            );
+            db.merge_people(from, to).map_err(|e| e.to_string())?;
+            Ok(json!({"ok": true}))
+        }
         "key-revoke" => Ok(json!({"ok": need_pool(rt)?.pool.db.revoke_key(text(v, "name"))})),
         "member-remove" => Ok(json!({"ok": need_pool(rt)?.pool.db.remove_member(text(v, "name"))})),
         "join-code-create" => {
@@ -721,6 +754,7 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
                 joincode::lifetime().as_secs_f64() / 3600.0,
                 std::slice::from_ref(&p.base_url),
                 &names(v, "want"),
+                None,
             )?;
             let code = p.pool.issue_join_code(invite);
             Ok(json!({"code": code, "url": p.base_url,

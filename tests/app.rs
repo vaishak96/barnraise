@@ -1487,3 +1487,65 @@ async fn my_machine_switches_flip_and_are_kept_in_the_config() {
         400
     );
 }
+
+#[tokio::test]
+async fn the_owner_links_a_guest_key_to_a_member_and_the_keys_table_says_so() {
+    let _g = serial();
+    let a = AppProc::start(free_port()).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": free_port()}),
+    )
+    .await;
+    // an invite naming a member makes that member; a key starts as a guest key
+    a.ok("invite", json!({"person": "bob"})).await;
+    a.ok("key-create", json!({"name": "bobs"})).await;
+    let key_id = async |a: &AppProc| {
+        let st = a.state().await;
+        let k = st["pool"]["keys"].as_array().unwrap().iter().cloned();
+        let k = k.into_iter().find(|k| k["name"] == "bobs").unwrap();
+        (k["id"].as_i64().unwrap(), k["linked_to"].clone())
+    };
+    let (id, linked) = key_id(&a).await;
+    assert_eq!(linked, Value::Null, "a new key is a guest key");
+    let people = a.state().await["pool"]["people"].clone();
+    assert!(
+        people
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "bob")
+    );
+
+    a.ok("key-link", json!({"key_id": id, "person": "bob"}))
+        .await;
+    assert_eq!(key_id(&a).await.1, "bob");
+    assert_eq!(
+        a.act("key-link", json!({"key_id": id, "person": "bob"}))
+            .await
+            .0,
+        400,
+        "a second link is refused"
+    );
+    assert_eq!(
+        a.act("key-link", json!({"key_id": id, "person": "nobody"}))
+            .await
+            .0,
+        400
+    );
+    a.ok("key-unlink", json!({"key_id": id})).await;
+    assert_eq!(key_id(&a).await.1, Value::Null);
+
+    // two members who are one person, merged
+    a.ok("invite", json!({"person": "bob-phone"})).await;
+    a.ok("person-merge", json!({"from": "bob-phone", "to": "bob"}))
+        .await;
+    let people = a.state().await["pool"]["people"].clone();
+    assert!(
+        !people
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "bob-phone")
+    );
+}

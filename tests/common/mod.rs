@@ -487,7 +487,7 @@ impl Cluster {
             advertise: format!("https://127.0.0.1:{port}"),
             pool_urls: vec![format!("http://127.0.0.1:{}", self.port)],
             pool_name: String::new(),
-            invite_secret: register.then(|| self.db.create_invite(1, 1.0, o.own).unwrap()),
+            invite_secret: register.then(|| self.db.create_invite(1, 1.0, o.own, None).unwrap()),
             host: None,
             port: None,
             left: false,

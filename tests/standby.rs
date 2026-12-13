@@ -126,7 +126,7 @@ async fn member(p: &Node, s: &Node, name: &str) -> (Arc<Agent>, FakeBackend) {
         advertise: String::new(),
         pool_urls: vec![p.url()],
         pool_name: String::new(),
-        invite_secret: Some(p.db.create_invite(1, 1.0, true).unwrap()),
+        invite_secret: Some(p.db.create_invite(1, 1.0, true, None).unwrap()),
         host: None,
         port: None,
         left: false,

@@ -1000,6 +1000,7 @@ impl Pool {
             .collect();
         drop(inner);
         let (depths, total) = self.queue_view();
+        let people = serde_json::to_value(self.db.people()).unwrap_or(json!([]));
         let mut keys = serde_json::to_value(self.db.keys_with_usage()).unwrap_or(json!([]));
         for k in keys.as_array_mut().into_iter().flatten() {
             let d = depths.iter().find(|d| Some(d.key) == k["id"].as_i64());
@@ -1008,7 +1009,7 @@ impl Pool {
         }
         let (cap, wait) = *lock(&self.queue_cfg);
         json!({"pool": self.db.get_meta("name").unwrap_or_else(|| "pool".into()), "members": rows,
-               "keys": keys, "time": now_ts(), "fingerprint": self.identity.fp,
+               "keys": keys, "people": people, "time": now_ts(), "fingerprint": self.identity.fp,
                "shard": self.shard_status(), "standby": self.standby_view(),
                "activity": self.recent_activity(), "stats": crate::metrics::view(self),
                "queue": {"depth": total, "cap_per_key": cap, "max_wait_s": wait.as_secs(),
@@ -1437,6 +1438,7 @@ async fn register(State(p): S, req: Request) -> ApiResult {
     let db = &p.db;
     let refuse = || ApiError::new(403, "registration refused");
     let invite = get("invite");
+    let mut person = None;
     let own = match db.member(name) {
         // same machine again: a new address is fine, a new certificate needs a fresh invite
         Some(ex) if same(&ex.token, token) => {
@@ -1449,9 +1451,13 @@ async fn register(State(p): S, req: Request) -> ApiResult {
             ex.own
         }
         Some(_) => return Err(refuse()),
-        None => invite
-            .and_then(|i| db.consume_invite(i))
-            .ok_or_else(refuse)?,
+        None => {
+            let joined = invite
+                .and_then(|i| db.consume_invite(i))
+                .ok_or_else(refuse)?;
+            person = joined.person;
+            joined.own
+        }
     };
     let m = Member {
         name: name.into(),
@@ -1462,6 +1468,10 @@ async fn register(State(p): S, req: Request) -> ApiResult {
     };
     db.upsert_member(&m)
         .map_err(|e| ApiError::new(500, e.to_string()))?;
+    if let Some(person) = person.filter(|_| !own) {
+        db.assign_machine(name, &person)
+            .map_err(|e| ApiError::new(500, e.to_string()))?;
+    }
     if url != "tunnel" {
         p.poll(&m).await;
     }

@@ -1,5 +1,6 @@
 //! Auth on every hop, quotas, keep-local, owner controls, leaving (port of tests/test_controls.py).
 mod common;
+use barnraise::db::NewKey;
 use chrono::NaiveDate;
 use common::*;
 use serde_json::{Value, json};
@@ -119,7 +120,7 @@ async fn registration_needs_a_valid_single_use_invite() {
     };
     assert_eq!(post(body.clone()).await, 403);
     assert_eq!(post(json!({"name": "x", "url": "https://127.0.0.1:1", "fp": "a".repeat(64), "token": "t".repeat(30), "invite": "bri_forged"})).await, 403);
-    let inv = c.db.create_invite(1, 1.0, false).unwrap();
+    let inv = c.db.create_invite(1, 1.0, false, None).unwrap();
     let mut with = body.clone();
     with["invite"] = json!(inv);
     assert_eq!(post(with.clone()).await, 200);
@@ -129,9 +130,72 @@ async fn registration_needs_a_valid_single_use_invite() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_machine_joining_with_a_named_invite_belongs_to_that_member() {
+    let mut c = Cluster::new().await;
+    let named = c.db.create_invite(1, 1.0, false, Some("cleo")).unwrap();
+    let plain = c.db.create_invite(1, 1.0, false, None).unwrap();
+    let join = |name: &str, invite: &str| {
+        json!({"name": name, "url": "https://127.0.0.1:1", "fp": "a".repeat(64),
+               "token": "t".repeat(30), "invite": invite})
+    };
+    let port = c.port;
+    for (name, invite) in [("cleo-mac", &named), ("dev-box", &plain)] {
+        let r = raw(
+            port,
+            "POST",
+            "/pool/register",
+            Some(&join(name, invite)),
+            &[],
+        )
+        .await;
+        assert_eq!(r.0, 200);
+    }
+    let people = c.db.people();
+    let cleo = people.iter().find(|p| p.name == "cleo").unwrap().id;
+    assert_eq!(c.db.person_of_member("cleo-mac"), Some(cleo));
+    let dev = people.iter().find(|p| p.name == "dev-box").unwrap().id;
+    assert_eq!(
+        c.db.person_of_member("dev-box"),
+        Some(dev),
+        "else a person named after the machine"
+    );
+    assert!(people.iter().all(|p| p.name != "cleo-mac"));
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_key_passes_quota_and_routing_like_any_other() {
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    let secret =
+        c.db.create_key(
+            "linked",
+            NewKey {
+                daily_requests: 2,
+                ..NewKey::default()
+            },
+        )
+        .unwrap();
+    let id = c.db.key_by_secret(&secret).unwrap().id;
+    c.db.create_invite(1, 1.0, false, Some("cleo")).unwrap();
+    let cleo =
+        c.db.people()
+            .into_iter()
+            .find(|p| p.name == "cleo")
+            .unwrap()
+            .id;
+    c.db.link_key(id, cleo).unwrap();
+    let ask = async || c.request(&chat(), Some(&secret), &[]).await.0;
+    assert_eq!(ask().await, 200);
+    assert_eq!(ask().await, 200);
+    assert_eq!(ask().await, 429, "the daily request limit still applies");
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn expired_invite_rejected() {
     let mut c = Cluster::new().await;
-    let inv = c.db.create_invite(1, -1.0, false).unwrap();
+    let inv = c.db.create_invite(1, -1.0, false, None).unwrap();
     let body = json!({"name": "x", "url": "https://127.0.0.1:1", "fp": "a".repeat(64), "token": "t".repeat(30), "invite": inv});
     assert_eq!(
         raw(c.port, "POST", "/pool/register", Some(&body), &[])
@@ -146,7 +210,7 @@ async fn expired_invite_rejected() {
 async fn name_cannot_be_hijacked_without_its_token() {
     let mut c = Cluster::new().await;
     c.add("a").await;
-    let inv = c.db.create_invite(1, 1.0, false).unwrap();
+    let inv = c.db.create_invite(1, 1.0, false, None).unwrap();
     let body = json!({"name": "a", "url": "https://127.0.0.1:2", "fp": "b".repeat(64), "token": "z".repeat(30), "invite": inv});
     assert_eq!(
         raw(c.port, "POST", "/pool/register", Some(&body), &[])
