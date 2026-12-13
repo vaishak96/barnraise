@@ -428,7 +428,7 @@ async fn with_points_off_nothing_is_credited() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_placed_at_once_never_burns_points_or_mentions_priority() {
+async fn a_request_placed_at_once_never_burns_points() {
     let (mut c, k) = Cluster::with_points().await;
     use barnraise::points::Cmd;
     let id = c.db.key_by_secret(&k.ann).unwrap().id;
@@ -443,12 +443,17 @@ async fn a_request_placed_at_once_never_burns_points_or_mentions_priority() {
             barnraise::util::now_ts(),
         )
         .unwrap();
-    for headers in [&[][..], &[("x-barnraise-priority", "1")][..]] {
+    // Spec 15 as built: asked for priority but placed at once answers "unused"; not asked, no header.
+    for (headers, answer) in [
+        (&[][..], None),
+        (&[("x-barnraise-priority", "1")][..], Some("unused")),
+    ] {
         let mut body = chat();
         body["model"] = json!("m2"); // bob's machine, free
         let (s, h, _) = c.request(&body, Some(&k.ann), headers).await;
         assert_eq!(s, 200);
-        assert!(!h.contains_key("x-barnraise-priority"), "{h:?}");
+        let got = h.get("x-barnraise-priority").map(String::as_str);
+        assert_eq!(got, answer, "{h:?}");
         assert_eq!(c.points_of(&k.ann), 10);
     }
     c.close().await;
