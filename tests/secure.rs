@@ -167,6 +167,8 @@ fn agent_cfg(
         backup_fp: String::new(),
         failover_after: 15,
         share_profile: true,
+        share: Default::default(),
+        allow_pull: true,
     }
 }
 

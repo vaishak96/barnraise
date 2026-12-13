@@ -143,6 +143,8 @@ async fn member(p: &Node, s: &Node, name: &str) -> (Arc<Agent>, FakeBackend) {
         backup_fp: s.id.fp.clone(),
         failover_after: 2,
         share_profile: true,
+        share: Default::default(),
+        allow_pull: true,
     };
     let agent = Agent::new(
         cfg,

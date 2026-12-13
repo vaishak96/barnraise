@@ -1,0 +1,56 @@
+{
+  "seed 0 declines": {
+    "hides": 28,
+    "loads": 0,
+    "p95_ms": 97650,
+    "suggestions": 28
+  },
+  "seed 0 ignores": {
+    "hides": 0,
+    "loads": 0,
+    "p95_ms": 97650,
+    "suggestions": 26
+  },
+  "seed 0 obedient": {
+    "hides": 0,
+    "loads": 14,
+    "p95_ms": 0,
+    "suggestions": 14
+  },
+  "seed 1 declines": {
+    "hides": 28,
+    "loads": 0,
+    "p95_ms": 54836,
+    "suggestions": 28
+  },
+  "seed 1 ignores": {
+    "hides": 0,
+    "loads": 0,
+    "p95_ms": 54836,
+    "suggestions": 26
+  },
+  "seed 1 obedient": {
+    "hides": 0,
+    "loads": 14,
+    "p95_ms": 0,
+    "suggestions": 14
+  },
+  "seed 2 declines": {
+    "hides": 56,
+    "loads": 0,
+    "p95_ms": 61278,
+    "suggestions": 56
+  },
+  "seed 2 ignores": {
+    "hides": 0,
+    "loads": 0,
+    "p95_ms": 61278,
+    "suggestions": 30
+  },
+  "seed 2 obedient": {
+    "hides": 0,
+    "loads": 28,
+    "p95_ms": 0,
+    "suggestions": 28
+  }
+}

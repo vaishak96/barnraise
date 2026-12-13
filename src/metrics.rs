@@ -250,6 +250,19 @@ pub fn render(p: &Pool) -> String {
     let _ = writeln!(o, "barnraise_queue_depth {}", p.queue_depth());
     family(
         &mut o,
+        "barnraise_pod_suggestions_total",
+        "counter",
+        "Placement suggestions by outcome since the pool started.",
+    );
+    let (shown, loaded, hidden) = p.pod_counts();
+    for (outcome, n) in [("shown", shown), ("loaded", loaded), ("hidden", hidden)] {
+        let _ = writeln!(
+            o,
+            "barnraise_pod_suggestions_total{{outcome=\"{outcome}\"}} {n}"
+        );
+    }
+    family(
+        &mut o,
         "barnraise_key_requests_total",
         "counter",
         "Requests answered per key.",

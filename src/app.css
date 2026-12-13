@@ -74,3 +74,4 @@ td{display:grid;grid-template-columns:42% 1fr;gap:8px;padding:3px 0}
 td:before{content:attr(data-label);color:#b0b0b0}
 td[data-label=""]:before{content:none}
 }
+.pod-suggest .row{margin-top:10px}.pod .row{margin-top:8px}

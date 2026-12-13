@@ -155,7 +155,7 @@ without keyboard or mouse input. On other systems idle time is unknown, so idle-
 
 Each request goes to the machine expected to finish it first: measured tokens per second per model, load, whether the
 model is already loaded, and recent failures. A machine only gets a model it has memory for (the model file plus the
-prompt, with 20% headroom). Among the machines that can do it, the smallest one within 20% of the fastest time gets
+prompt, which must stay within 80% of free memory). Among the machines that can do it, the smallest one within 20% of the fastest time gets
 the request, so big machines stay free for big models; ties go to the idlest, then to one on mains power. Machines that
 have not been timed yet get a turn every few requests; a conversation stays on its machine unless that machine is much slower. A
 machine can share its cores, memory, graphics and power state to help (`join --no-profile` keeps it private; My machine
@@ -173,6 +173,24 @@ Mixed-speed benchmark (three fake machines, 50 / 150 / 500 ms an answer, one ans
 
 The gain is in the tail at light and medium load, where v1 still gave the slowest machine a third of the work; at
 saturation every machine has to work and the two behave the same.
+
+## The pool as one computer
+
+The owner's Pool tab starts with the **Pod card**: the pool's address, how many machines it has, how much memory they
+share, which models are on how many machines, and how many requests are waiting. When requests wait more than 10
+seconds, or no machine can serve a model that some machine already has, the card makes a **placement suggestion**
+("Load qwen3.5:4b on mac-mini?"). The owner answers **Load it** (that machine downloads the model, nothing more) or
+**Not now** (hidden for 7 days). The pool never loads a model by itself, and suggestions never appear on member screens.
+
+A machine only takes part if its member agrees. On **My machine** a member sees exactly which hardware facts are
+shared (processor cores, processor name, memory, free memory, graphics, mains or battery, free disk space), each with
+its own switch, and the setting **Allow the pool to download models here**. That setting is on for machines that join
+after this release and off for older configurations; with it off, the machine still counts on the Pod card but is
+never suggested a download. Details: [spec 14](docs/specs/14-virtual-pod.md).
+
+## Changes
+
+- A machine now needs the model file plus the prompt to stay within 80% of its free memory. Borderline models that the old 120% rule placed are no longer placed.
 
 ## Dashboard
 

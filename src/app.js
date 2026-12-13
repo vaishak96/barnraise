@@ -38,12 +38,22 @@ const checkbox = (label, checked) => {
 };
 function profileLines(p) {
   const l = [];
+  if (p.chip) l.push(`processor: ${p.chip}`);
   if (p.cpu_cores != null) l.push(`${p.cpu_cores} processor cores`);
   if (p.ram_gb != null) l.push(`${p.ram_gb} GB of memory${p.free_gb != null ? ', about ' + p.free_gb + ' GB free now' : ''}`);
   if (p.gpu) l.push(`graphics: ${p.gpu}${p.vram_gb != null ? ', ' + p.vram_gb + ' GB' : ''}${p.unified_memory ? ' (shares the main memory)' : ''}`);
   if (p.on_ac != null) l.push(p.on_ac ? 'on mains power' : `on battery${p.battery_pct != null ? ' (' + p.battery_pct + '%)' : ''}`);
+  if (p.free_disk_gb != null) l.push(`about ${p.free_disk_gb} GB of free disk space for models`);
   return l.length ? l : ['nothing could be read'];
 }
+// A switch on My machine: changing it is saved at once and takes effect on the next report to the pool.
+function toggle(label, on, body) {
+  const c = checkbox(label, on);
+  c.box.addEventListener('change', () => go(() => call('sharing', body(c.box.checked))));
+  return c.el;
+}
+const SHARE_SWITCHES = [['cores', 'processor cores'], ['chip', 'processor name'], ['memory', 'memory'], ['free_memory', 'free memory right now'],
+  ['gpu', 'graphics'], ['power', 'mains or battery'], ['disk', 'free disk space']];
 function bar(n, d) {
   const i = h('i'); i.style.width = (d ? Math.min(100, 100 * n / d) : 0) + '%';
   return h('span', { class: 'bar' }, i);
@@ -161,7 +171,30 @@ function startPool(v) {
     h('div', { class: 'hint' }, 'In LAN and Internet modes the pool listens on the network over HTTPS (TLS 1.3, certificate pinned by every invite). Loopback is the default for a reason: only widen it on purpose.'));
 }
 
+// The Pod card: the pool as one computer, then what the pool suggests the owner load.
+function podCard(pod) {
+  const mem = pod.free_mem_gb != null && pod.total_mem_gb > 0 ? `${pod.free_mem_gb} GB free of ${pod.total_mem_gb} GB` : 'memory not shared';
+  const out = h('div', { class: 'card pod' },
+    h('div', {}, h('b', {}, 'Pod card'), '  ', h('span', { class: 'dim' }, 'this pool as one computer')),
+    kv([
+      ['address', h('span', { class: 'on' }, pod.address + '/v1')],
+      ['machines', `${pod.machines}, ${mem}${pod.memory_note ? ' (' + pod.memory_note + ')' : ''}`],
+      ['models', pod.models.length ? pod.models.map(m => h('div', {}, `${m.name}: on ${m.machines} machine${m.machines === 1 ? '' : 's'}${m.loaded ? ', loaded on ' + m.loaded : ''}`)) : 'none yet'],
+      ['waiting now', String(pod.queue_depth)],
+    ]));
+  if ((pod.cannot_load || []).length) out.append(h('div', { class: 'hint' }, 'Cannot load models here (the member has not allowed it): ' + pod.cannot_load.join(', ')));
+  (pod.loading || []).forEach(l => out.append(h('div', { class: 'row' },
+    `Loading ${l.model} on ${l.machine}: ${l.pct}% `, bar(l.pct, 100), ' ',
+    btn('Stop', () => go(() => call('pod-stop', { machine: l.machine }))))));
+  (pod.suggestions || []).forEach(s => out.append(h('div', { class: 'warn pod-suggest' },
+    h('div', {}, s.text),
+    h('div', { class: 'row' }, btn('Load it', () => go(() => call('pod-load', { id: s.id }))), ' ',
+      btn('Not now', () => go(() => call('pod-hide', { id: s.id })))))));
+  return out;
+}
+
 function poolView(v) {
+  const podBox = h('div');
   const head = h('div', { class: 'card' });
   const keyOut = h('div');
   const kname = h('input', { type: 'text', placeholder: 'e.g. laptop-app', maxlength: '40' });
@@ -175,7 +208,7 @@ function poolView(v) {
     conf.append(h('div', { class: 'err' }, msg, ' ', btn(yes, () => { conf.textContent = ''; go(fn); }), ' ', btn('Cancel', () => { conf.textContent = ''; })));
     conf.scrollIntoView({ block: 'nearest' });
   };
-  v.append(head, conf, stepBox,
+  v.append(podBox, head, conf, stepBox,
     h('h2', {}, 'Live activity'), today, live, h('h2', {}, 'Machines'), mem, h('h2', {}, 'Stats per machine'), statBox, keys,
     h('details', { class: 'card' }, h('summary', {}, 'Make a key for an app'),
       h('div', { class: 'hint' }, 'A key lets a program (or a friend on the Ask tab) use this pool. It is shown once.'),
@@ -194,6 +227,8 @@ function poolView(v) {
   return () => {
     const p = S.pool; if (!p) return;
     steps(stepBox);
+    podBox.textContent = '';
+    if (p.pod) podBox.append(podCard(p.pod));
     head.textContent = '';
     head.append(h('div', {}, h('span', { class: 'on' }, p.pool), '  ', h('span', { class: 'dim' }, p.mode === 'local' ? 'this machine only' : p.mode)),
       h('div', {}, 'Address: ', h('span', { class: 'on' }, p.url + '/v1')),
@@ -353,6 +388,9 @@ function machineView(v) {
       ['models shared', a.models.includes('*') ? 'all installed models' : a.models.join(', ')],
       ['pool', `${a.pool_name || '?'} (${a.mode === 'tunnel' ? 'this machine dials out, no open port' : 'pool dials this machine'})`],
       ['pool certificate', h('details', {}, h('summary', {}, 'Details'), h('span', { class: 'fp' }, fpFmt(a.pool_fp)))],
+      ['you share', [toggle('Tell the pool about this machine at all', a.profile_shared, on => ({ share_profile: on })),
+        ...SHARE_SWITCHES.map(([k, t]) => toggle(t, a.share[k], on => ({ share: { [k]: on } })))]],
+      ['downloads', toggle('Allow the pool to download models here', a.allow_pull, on => ({ allow_pull: on }))],
       ['told the pool', a.profile_shared ? (a.profile ? [h('div', {}, 'These facts about this machine (nothing else): '), ...profileLines(a.profile).map(t => h('div', {}, t))] : 'nothing could be read') : 'nothing. You chose not to share hardware facts.'],
       ['when it serves', [a.idle_only_s ? `only after ${Math.round(a.idle_only_s / 60)} idle min; ` : '', a.schedule ? `window ${a.schedule}; ` : '', a.allow_shard ? `may hold part of a large model${a.shard_mem ? ' up to ' + a.shard_mem + ' MB' : ''}` : 'always whole models']],
       ['what you give and get', S.pool ? 'You also own a pool: see the Pool tab for what each key used.' : 'Your work is counted above. Use the Ask tab to ask the pool a question.'],
@@ -369,7 +407,9 @@ function joinView(v) {
   const name = h('input', { type: 'text', value: S.hostname, maxlength: '40' });
   const burl = h('input', { type: 'text', value: 'http://127.0.0.1:11434' });
   const modelBox = h('div'), allM = checkbox('Share every installed model', false);
-  const prof = checkbox('Tell the pool about this machine (processor cores, memory, graphics, mains or battery) so it can send work to the right machine', true);
+  const shareAll = checkbox('Tell the pool about this machine, so it can send work to the right machine (untick to share nothing)', true);
+  const prof = SHARE_SWITCHES.map(([k, t]) => [k, checkbox('Tell the pool this machine\'s ' + t, true)]);
+  const pull = checkbox('Allow the pool to download models here', true);
   const conc = h('input', { type: 'number', value: '1', min: '1', max: '256' });
   const idleC = checkbox('Only serve when I am not using this computer', false);
   const idleM = h('input', { type: 'number', value: '5', min: '1' });
@@ -426,7 +466,7 @@ function joinView(v) {
     const warn = h('div', { class: 'note' });
     const more = h('details', {}, h('summary', {}, 'More options'),
       field('Name of this machine', name), field('Model program on this machine', burl), btn('Detect', () => go(async () => { touched = true; await scan(); warn.textContent = missing() || ''; })),
-      allM.el, prof.el, field('Most requests at once', conc),
+      allM.el, shareAll.el, ...prof.map(([, c]) => c.el), pull.el, field('Most requests at once', conc),
       idleC.el, field('Idle minutes before serving', idleM),
       schC.el, h('div', { class: 'grid2' }, field('From (HH:MM)', s1), field('Until (HH:MM)', s2)),
       shC.el, field('Memory cap for a shard (MB, 0 = no cap)', shM),
@@ -440,7 +480,7 @@ function joinView(v) {
           const models = [...modelBox.querySelectorAll('input[data-model]')].filter(i => i.checked).map(i => i.dataset.model);
           if (!models.length && !allM.box.checked) throw new Error('Tick at least one model to share, then press Join pool again.');
           await call('join', {
-            invite: info.from_code ? '' : paste.value, share_profile: prof.box.checked, name: name.value, backend: burl.value, models, all_models: allM.box.checked,
+            invite: info.from_code ? '' : paste.value, allow_pull: pull.box.checked, share_profile: shareAll.box.checked, share: Object.fromEntries(prof.map(([k, c]) => [k, c.box.checked])), name: name.value, backend: burl.value, models, all_models: allM.box.checked,
             max_concurrent: +conc.value, idle_minutes: idleC.box.checked ? +idleM.value : 0,
             schedule: schC.box.checked ? s1.value + '-' + s2.value : '', allow_shard: shC.box.checked,
             shard_mem: shC.box.checked ? +shM.value : 0, connection: conn.value, port: conn.value === 'lan' ? +port.value : 0,

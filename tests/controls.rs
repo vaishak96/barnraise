@@ -4,6 +4,7 @@ use chrono::NaiveDate;
 use common::*;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::time::Duration;
 
 fn bearer(t: &str) -> Vec<(&'static str, String)> {
     auth(t)
@@ -608,5 +609,292 @@ async fn oversized_request_rejected() {
     ];
     let (s, _, _) = tcp(c.port, "POST", "/v1/chat/completions", &h, b"").await;
     assert_eq!(s, 413);
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn info_has_the_new_facts_and_one_switch_hides_only_its_own_fact() {
+    let mut c = Cluster::new().await;
+    let o = AddOpts {
+        backend: BackendOpts {
+            has: vec!["m1", "kl"],
+            ..BackendOpts::default()
+        },
+        share: barnraise::agent::Share {
+            chip: false,
+            ..Default::default()
+        },
+        ..AddOpts::default()
+    };
+    let m = c.add_with("a", o).await;
+    let info = m.agent.info().await;
+    // old fields are still there
+    assert_eq!(info["models"], json!(["m1", "kl"]));
+    assert_eq!(info["backend"], "ollama");
+    // the switched-off fact is gone, its neighbours stay
+    assert!(info["profile"]["chip"].is_null(), "{info}");
+    assert!(info["profile"]["cpu_cores"].as_u64().unwrap() >= 1);
+    assert!(info["profile"].get("free_disk_gb").is_some(), "{info}");
+    // shapes: embedding 4096 / 32 heads = 128; "kl" states key_length 64
+    assert_eq!(
+        info["model_shapes"],
+        json!({"m1": {"layers": 32, "kv_heads": 8, "head_dim": 128},
+               "kl": {"layers": 32, "kv_heads": 8, "head_dim": 64}})
+    );
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn model_shapes_are_read_from_the_backend_once_per_digest() {
+    let mut c = Cluster::new().await;
+    let m = c.add("a").await;
+    m.agent.info().await;
+    m.agent.info().await;
+    assert_eq!(m.backend.shows(), 1);
+    c.close().await;
+}
+
+/// Pull helper: one call to the agent's pull endpoint with its token.
+async fn pull(m: &Member, method: &str, body: Option<Value>) -> (u16, Value) {
+    let (st, bytes) = raw(
+        m.port,
+        method,
+        "/barnraise/pull",
+        body.as_ref(),
+        &bearer(&m.token()),
+    )
+    .await;
+    (st, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+fn slow_pull() -> BackendOpts {
+    bo(|b| {
+        b.pull_steps = 50;
+        b.pull_step_ms = 40;
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_is_refused_without_the_token_and_when_the_member_has_not_allowed_it() {
+    let mut c = Cluster::new().await;
+    let m = c
+        .add_with(
+            "off",
+            AddOpts {
+                allow_pull: false,
+                ..AddOpts::default()
+            },
+        )
+        .await;
+    let body = json!({"model": "q:4b", "bytes": 1000});
+    assert_eq!(
+        raw(m.port, "POST", "/barnraise/pull", Some(&body), &[])
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        raw(m.port, "GET", "/barnraise/pull", None, &[]).await.0,
+        401
+    );
+    assert_eq!(
+        raw(m.port, "DELETE", "/barnraise/pull", None, &[]).await.0,
+        401
+    );
+    assert_eq!(pull(m, "POST", Some(body)).await.0, 403);
+    assert_eq!(
+        m.backend.pulls(),
+        0,
+        "a refused pull never reaches the backend"
+    );
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_refuses_bad_names_other_backends_busy_machines_and_full_disks() {
+    let mut c = Cluster::new().await;
+    let m = c
+        .add_with(
+            "a",
+            AddOpts {
+                backend: slow_pull(),
+                ..AddOpts::default()
+            },
+        )
+        .await;
+    for bad in ["", "has space", "a;b", "../../x\u{0}", &"x".repeat(129)] {
+        assert_eq!(
+            pull(m, "POST", Some(json!({"model": bad, "bytes": 1})))
+                .await
+                .0,
+            422,
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        pull(m, "POST", Some(json!({"bytes": 1}))).await.0,
+        422,
+        "no model"
+    );
+    // 1 PB cannot fit on any disk this test runs on
+    assert_eq!(
+        pull(
+            m,
+            "POST",
+            Some(json!({"model": "q:4b", "bytes": 1_000_000_000_000_000u64}))
+        )
+        .await
+        .0,
+        507
+    );
+    assert_eq!(m.backend.pulls(), 0);
+    // a second pull while one runs
+    assert_eq!(
+        pull(m, "POST", Some(json!({"model": "q:4b", "bytes": 10_000})))
+            .await
+            .0,
+        202
+    );
+    assert_eq!(
+        pull(m, "POST", Some(json!({"model": "other", "bytes": 10_000})))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(m.backend.pulls(), 1);
+    pull(m, "DELETE", None).await;
+    let n = c
+        .add_with(
+            "llama",
+            AddOpts {
+                backend: bo(|b| b.ollama = false),
+                ..AddOpts::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        pull(n, "POST", Some(json!({"model": "q:4b", "bytes": 1})))
+            .await
+            .0,
+        422
+    );
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_reports_rising_progress_ends_done_and_lists_the_model() {
+    let mut c = Cluster::new().await;
+    let m = c
+        .add_with(
+            "a",
+            AddOpts {
+                backend: bo(|b| {
+                    b.pull_steps = 4;
+                    b.pull_step_ms = 30;
+                }),
+                ..AddOpts::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        pull(m, "POST", Some(json!({"model": "q:4b", "bytes": 10_000})))
+            .await
+            .0,
+        202
+    );
+    let mut seen = vec![];
+    let end = loop {
+        let (st, v) = pull(m, "GET", None).await;
+        assert_eq!(st, 200);
+        seen.push(v["completed"].as_u64().unwrap());
+        if v["state"] != "pulling" {
+            break v;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        (end["state"].as_str(), end["model"].as_str()),
+        (Some("done"), Some("q:4b"))
+    );
+    assert_eq!(
+        (end["completed"].as_u64(), end["total"].as_u64()),
+        (Some(10_000), Some(10_000))
+    );
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+    assert!(
+        m.agent.info().await["models"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("q:4b"))
+    );
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_error_ends_the_pull_failed_with_its_message() {
+    let mut c = Cluster::new().await;
+    let m = c
+        .add_with(
+            "a",
+            AddOpts {
+                backend: bo(|b| b.pull_error = true),
+                ..AddOpts::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        pull(m, "POST", Some(json!({"model": "q:4b", "bytes": 1})))
+            .await
+            .0,
+        202
+    );
+    let end = loop {
+        let (_, v) = pull(m, "GET", None).await;
+        if v["state"] != "pulling" {
+            break v;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(end["state"], "failed");
+    assert!(end["error"].as_str().unwrap().contains("boom"), "{end}");
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_stops_a_pull_and_a_new_one_can_start() {
+    let mut c = Cluster::new().await;
+    let m = c
+        .add_with(
+            "a",
+            AddOpts {
+                backend: slow_pull(),
+                ..AddOpts::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        pull(m, "POST", Some(json!({"model": "q:4b", "bytes": 10_000})))
+            .await
+            .0,
+        202
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(pull(m, "DELETE", None).await.0, 204);
+    assert_eq!(pull(m, "GET", None).await.1["state"], "idle");
+    // the backend saw the connection close: the model never appears
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !m.agent.info().await["models"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("q:4b"))
+    );
+    assert_eq!(
+        pull(m, "POST", Some(json!({"model": "q:4b", "bytes": 10_000})))
+            .await
+            .0,
+        202
+    );
+    pull(m, "DELETE", None).await;
     c.close().await;
 }

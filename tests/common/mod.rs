@@ -97,6 +97,14 @@ pub struct Fb {
     pub serial: bool,
     pub gate: tokio::sync::Mutex<()>,
     pub requests: AtomicUsize,
+    /// POST /api/show calls (not counted in `requests`).
+    pub shows: AtomicUsize,
+    pub size: u64,
+    /// POST /api/pull calls.
+    pub pulls: AtomicUsize,
+    pub pull_steps: u32,
+    pub pull_step_ms: u64,
+    pub pull_error: bool,
 }
 
 #[derive(Clone)]
@@ -110,6 +118,13 @@ pub struct BackendOpts {
     pub pad: usize,
     /// Answer one request at a time, like a single GPU: the others queue inside the backend.
     pub serial: bool,
+    /// File size every listed model reports in `/api/tags`, bytes.
+    pub size: u64,
+    /// `/api/pull` streams this many progress lines per layer (two layers: 4000 and 6000 bytes).
+    pub pull_steps: u32,
+    pub pull_step_ms: u64,
+    /// `/api/pull` answers with an error line instead of downloading.
+    pub pull_error: bool,
 }
 
 impl Default for BackendOpts {
@@ -122,6 +137,10 @@ impl Default for BackendOpts {
             ollama: true,
             pad: 0,
             serial: false,
+            size: 1_000_000,
+            pull_steps: 2,
+            pull_step_ms: 0,
+            pull_error: false,
         }
     }
 }
@@ -144,9 +163,16 @@ async fn fb_handler(State(fb): State<Arc<Fb>>, req: Request) -> Response {
     let path = req.uri().path().to_string();
     if req.method() == axum::http::Method::GET {
         let names = |v: &[String]| json!(v.iter().map(|m| json!({"name": m})).collect::<Vec<_>>());
+        let tagged = |v: &[String]| {
+            json!(
+                v.iter()
+                    .map(|m| json!({"name": m, "size": fb.size, "digest": format!("sha256:{m}")}))
+                    .collect::<Vec<_>>()
+            )
+        };
         let models = fb.models.lock().unwrap().clone();
         return match path.as_str() {
-            "/api/tags" if fb.ollama => json_resp(200, &json!({"models": names(&models)})),
+            "/api/tags" if fb.ollama => json_resp(200, &json!({"models": tagged(&models)})),
             "/api/ps" if fb.ollama => json_resp(200, &json!({"models": names(&fb.loaded)})),
             "/v1/models" => json_resp(
                 200,
@@ -159,6 +185,20 @@ async fn fb_handler(State(fb): State<Arc<Fb>>, req: Request) -> Response {
         .await
         .unwrap();
     let r: Value = serde_json::from_slice(&body).unwrap();
+    if path == "/api/pull" && fb.ollama {
+        return fb_pull(&fb, r["model"].as_str().unwrap_or("").to_string());
+    }
+    if path == "/api/show" && fb.ollama {
+        fb.shows.fetch_add(1, Ordering::SeqCst);
+        // model "kl" states its head size; every other model leaves it to embedding / heads
+        let mut info = json!({"general.architecture": "llama", "llama.block_count": 32,
+            "llama.attention.head_count": 32, "llama.attention.head_count_kv": 8,
+            "llama.embedding_length": 4096});
+        if r["model"] == "kl" {
+            info["llama.attention.key_length"] = json!(64);
+        }
+        return json_resp(200, &json!({"model_info": info}));
+    }
     fb.fb_count();
     {
         let _one_at_a_time = if fb.serial {
@@ -210,6 +250,43 @@ async fn fb_handler(State(fb): State<Arc<Fb>>, req: Request) -> Response {
         .unwrap()
 }
 
+/// Ollama's pull stream: NDJSON, one layer (digest) after the other, then `success`.
+fn fb_pull(fb: &Arc<Fb>, model: String) -> Response {
+    fb.pulls.fetch_add(1, Ordering::SeqCst);
+    let fb = fb.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    tokio::spawn(async move {
+        let line = |v: Value| Ok(Bytes::from(format!("{v}\n")));
+        if tx
+            .send(line(json!({"status": "pulling manifest"})))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if fb.pull_error {
+            let _ = tx.send(line(json!({"error": "boom"}))).await;
+            return;
+        }
+        for (digest, total) in [("sha256:aaa", 4000u64), ("sha256:bbb", 6000)] {
+            for i in 1..=fb.pull_steps {
+                tokio::time::sleep(Duration::from_millis(fb.pull_step_ms)).await;
+                let done = total * u64::from(i) / u64::from(fb.pull_steps);
+                let l = json!({"status": format!("pulling {digest}"), "digest": digest, "total": total, "completed": done});
+                if tx.send(line(l)).await.is_err() {
+                    return; // the agent closed the connection: partial layers stay, nothing is listed
+                }
+            }
+        }
+        fb.models.lock().unwrap().push(model);
+        let _ = tx.send(line(json!({"status": "success"}))).await;
+    });
+    Response::builder()
+        .header("content-type", "application/x-ndjson")
+        .body(Body::from_stream(ReceiverStream::new(rx)))
+        .unwrap()
+}
+
 impl Fb {
     fn fb_count(&self) {
         self.requests.fetch_add(1, Ordering::SeqCst);
@@ -229,6 +306,12 @@ impl FakeBackend {
             serial: o.serial,
             gate: tokio::sync::Mutex::new(()),
             requests: AtomicUsize::new(0),
+            shows: AtomicUsize::new(0),
+            size: o.size,
+            pulls: AtomicUsize::new(0),
+            pull_steps: o.pull_steps,
+            pull_step_ms: o.pull_step_ms,
+            pull_error: o.pull_error,
         });
         let (l, port) = bind_free().await;
         let app = Router::new().fallback(fb_handler).with_state(fb.clone());
@@ -245,6 +328,14 @@ impl FakeBackend {
 
     pub fn requests(&self) -> usize {
         self.fb.requests.load(Ordering::SeqCst)
+    }
+
+    pub fn pulls(&self) -> usize {
+        self.fb.pulls.load(Ordering::SeqCst)
+    }
+
+    pub fn shows(&self) -> usize {
+        self.fb.shows.load(Ordering::SeqCst)
     }
 
     pub async fn close(&mut self) {
@@ -289,6 +380,10 @@ pub struct AddOpts {
     pub idle: Arc<Mutex<Option<f64>>>,
     pub now: Arc<Mutex<NaiveDateTime>>,
     pub backend: BackendOpts,
+    pub share: barnraise::agent::Share,
+    pub allow_pull: bool,
+    /// Use this backend instead of the fake one (the fake still starts, unused).
+    pub backend_url: Option<String>,
 }
 
 impl Default for AddOpts {
@@ -302,6 +397,9 @@ impl Default for AddOpts {
             idle: Arc::new(Mutex::new(Some(9999.0))),
             now: Arc::new(Mutex::new(chrono::Local::now().naive_local())),
             backend: BackendOpts::default(),
+            share: Default::default(),
+            allow_pull: true,
+            backend_url: None,
         }
     }
 }
@@ -377,7 +475,7 @@ impl Cluster {
         let identity = Identity::generate(&tls::default_sans()).unwrap();
         let cfg = AgentCfg {
             name: name.into(),
-            backend_url: backend.url(),
+            backend_url: o.backend_url.clone().unwrap_or_else(|| backend.url()),
             backend_kind: "auto".into(),
             backend_key: None,
             models: o.models.iter().map(|s| s.to_string()).collect(),
@@ -406,6 +504,8 @@ impl Cluster {
             backup_fp: String::new(),
             failover_after: 15,
             share_profile: true,
+            share: o.share,
+            allow_pull: o.allow_pull,
         };
         let (idle, now) = (o.idle.clone(), o.now.clone());
         let agent = Agent::new(

@@ -226,3 +226,58 @@ async fn a_client_that_disconnects_while_queued_cancels_its_job() {
     assert_eq!(c.members["a"].agent.in_flight(), 0);
     c.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_queues_leaves_one_wait_for_the_pod() {
+    use barnraise::pod::WaitKind;
+    let mut c = Cluster::new().await;
+    c.add_with("a", busy(0.3)).await;
+    c.pool.set_queue(8, Duration::from_secs(10));
+    c.refresh().await;
+    let api = Api::of(&c);
+    let first = {
+        let api = api.clone();
+        tokio::spawn(async move { api.chat().await.0 })
+    };
+    sleep(100).await; // the first request holds the only place
+    assert_eq!(api.chat().await.0, 200);
+    assert_eq!(first.await.unwrap(), 200);
+    let waits = c.pool.pod().waits();
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    assert_eq!(
+        (waits[0].model.as_str(), waits[0].kind),
+        ("m1", WaitKind::Queued)
+    );
+    assert!(
+        waits[0].waited_s > 0.15 && waits[0].waited_s < 5.0,
+        "{waits:?}"
+    );
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_404_leaves_a_no_machine_wait_whether_the_model_is_too_big_or_unknown() {
+    use barnraise::pod::WaitKind;
+    let mut c = Cluster::new().await;
+    // listed, but 1 PB cannot fit this machine's memory: `listed` stays false after `fits`
+    let big = AddOpts {
+        backend: BackendOpts {
+            size: 1_000_000_000_000_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    c.add_with("a", big).await;
+    c.refresh().await;
+    assert_eq!(c.chat().await.0, 404);
+    let ghost =
+        serde_json::json!({"model": "ghost", "messages": [{"role": "user", "content": "hi"}]});
+    assert_eq!(c.request(&ghost, None, &[]).await.0, 404);
+    let waits = c.pool.pod().waits();
+    let got: Vec<_> = waits.iter().map(|w| (w.model.as_str(), w.kind)).collect();
+    assert_eq!(
+        got,
+        [("m1", WaitKind::NoMachine), ("ghost", WaitKind::NoMachine)]
+    );
+    c.close().await;
+}

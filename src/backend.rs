@@ -1,15 +1,27 @@
 //! Talk to the local inference backend: Ollama (/api/tags, /api/ps) or llama.cpp llama-server.
 
+use crate::fit::KvShape;
 use crate::util::split_url;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
+
+/// One installed model as the backend lists it.
+pub struct Listed {
+    pub name: String,
+    /// File size in bytes, where the backend says.
+    pub size: Option<u64>,
+    pub digest: Option<String>,
+}
 
 pub struct Backend {
     pub url: String,
     kind: Mutex<String>,
     api_key: Option<String>,
     client: reqwest::Client,
+    /// Model shapes by digest: a model's file never changes under the same digest.
+    shapes: Mutex<HashMap<String, Option<KvShape>>>,
 }
 
 impl Backend {
@@ -26,6 +38,7 @@ impl Backend {
             kind: Mutex::new(kind.to_string()),
             api_key,
             client,
+            shapes: Mutex::default(),
         })
     }
 
@@ -76,12 +89,12 @@ impl Backend {
 
     /// Installed model names, or `None` when the backend is unreachable.
     pub async fn models(&self) -> Option<Vec<String>> {
-        Some(self.listing().await?.into_iter().map(|m| m.0).collect())
+        Some(self.listing().await?.into_iter().map(|m| m.name).collect())
     }
 
     /// Installed models with their file size in bytes where the backend says (Ollama `/api/tags`
     /// `size`, llama-server `/v1/models` `meta.size`).
-    pub async fn listing(&self) -> Option<Vec<(String, Option<u64>)>> {
+    pub async fn listing(&self) -> Option<Vec<Listed>> {
         let (path, key) = if self.detect().await == "ollama" {
             ("/api/tags", ("models", "name"))
         } else {
@@ -95,7 +108,12 @@ impl Backend {
                     a.iter()
                         .filter_map(|m| {
                             let size = m["size"].as_u64().or_else(|| m["meta"]["size"].as_u64());
-                            m[key.1].as_str().map(|n| (n.to_string(), size))
+                            let digest = m["digest"].as_str().map(String::from);
+                            m[key.1].as_str().map(|n| Listed {
+                                name: n.to_string(),
+                                size,
+                                digest,
+                            })
                         })
                         .collect()
                 })
@@ -119,4 +137,89 @@ impl Backend {
             installed.to_vec()
         }
     }
+
+    /// Cache shape of an Ollama model from `/api/show`, asked once per digest.
+    pub async fn shape(&self, model: &str, digest: &str) -> Option<KvShape> {
+        if let Some(s) = self
+            .shapes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(digest)
+        {
+            return *s;
+        }
+        let r = self
+            .request(reqwest::Method::POST, "/api/show")
+            .timeout(Duration::from_secs(3))
+            .json(&serde_json::json!({"model": model}))
+            .send()
+            .await
+            .ok()?;
+        if r.status() != 200 {
+            return None;
+        }
+        let shape = parse_shape(&r.json().await.ok()?);
+        self.shapes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(digest.to_string(), shape);
+        shape
+    }
+
+    /// Ollama `POST /api/pull`: `on_progress(completed, total)` is called as layers download,
+    /// both summed over every digest seen so far. Dropping this future closes the connection.
+    pub async fn pull(
+        &self,
+        model: &str,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> Result<(), String> {
+        let mut r = self
+            .request(reqwest::Method::POST, "/api/pull")
+            .json(&serde_json::json!({"model": model, "stream": true}))
+            .send()
+            .await
+            .map_err(|e| format!("backend unreachable: {e}"))?;
+        if !r.status().is_success() {
+            return Err(format!("backend answered {}", r.status()));
+        }
+        let mut layers: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut buf = Vec::new();
+        while let Some(chunk) = r.chunk().await.map_err(|e| e.to_string())? {
+            buf.extend_from_slice(&chunk);
+            while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=i).collect();
+                let Ok(v) = serde_json::from_slice::<Value>(&line) else {
+                    continue;
+                };
+                if let Some(e) = v["error"].as_str() {
+                    return Err(e.to_string());
+                }
+                if v["status"] == "success" {
+                    return Ok(());
+                }
+                if let (Some(d), Some(t)) = (v["digest"].as_str(), v["total"].as_u64()) {
+                    layers.insert(d.to_string(), (v["completed"].as_u64().unwrap_or(0), t));
+                    on_progress(
+                        layers.values().map(|l| l.0).sum(),
+                        layers.values().map(|l| l.1).sum(),
+                    );
+                }
+            }
+        }
+        Err("the backend ended the download early".into())
+    }
+}
+
+/// `model_info` keys are prefixed by the architecture, for example `llama.block_count`.
+fn parse_shape(show: &Value) -> Option<KvShape> {
+    let info = &show["model_info"];
+    let arch = info["general.architecture"].as_str()?;
+    let get = |k: &str| info[format!("{arch}.{k}")].as_u64().map(|n| n as u32);
+    let heads = get("attention.head_count")?;
+    Some(KvShape {
+        layers: get("block_count")?,
+        kv_heads: get("attention.head_count_kv").unwrap_or(heads),
+        head_dim: get("attention.key_length")
+            .or_else(|| get("embedding_length")?.checked_div(heads))?,
+    })
 }

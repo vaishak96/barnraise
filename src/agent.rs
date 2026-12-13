@@ -31,6 +31,36 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use tokio_stream::wrappers::ReceiverStream;
 
+/// State of the model download the pool asked for (`GET /barnraise/pull`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PullStatus {
+    pub model: String,
+    /// "idle", "pulling", "done" or "failed"
+    pub state: String,
+    pub completed: u64,
+    pub total: u64,
+    pub error: Option<String>,
+}
+
+impl Default for PullStatus {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            state: "idle".into(),
+            completed: 0,
+            total: 0,
+            error: None,
+        }
+    }
+}
+
+/// Model names the agent will hand to the backend: `[A-Za-z0-9._:/-]{1,128}`.
+pub fn valid_model_name(n: &str) -> bool {
+    (1..=128).contains(&n.len())
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+}
+
 pub const CHAT: &str = "/v1/chat/completions";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -121,11 +151,79 @@ pub struct AgentCfg {
     /// Tell the pool this machine's cores, memory, graphics and power state (best effort).
     #[serde(default = "yes")]
     pub share_profile: bool,
+    /// The owner lets the pool download models here. Off when the config predates the setting.
+    #[serde(default)]
+    pub allow_pull: bool,
+    /// Which hardware facts are told to the pool; `share_profile = false` overrides all of them.
+    #[serde(default)]
+    pub share: Share,
+}
+
+/// One switch per shared hardware fact; all on unless the owner turns one off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Share {
+    pub cores: bool,
+    pub chip: bool,
+    pub memory: bool,
+    pub free_memory: bool,
+    pub gpu: bool,
+    pub power: bool,
+    pub disk: bool,
+}
+
+impl Default for Share {
+    fn default() -> Self {
+        Self {
+            cores: true,
+            chip: true,
+            memory: true,
+            free_memory: true,
+            gpu: true,
+            power: true,
+            disk: true,
+        }
+    }
 }
 
 /// Exactly what this machine tells the pool about its hardware (`None` when the owner said no).
 pub fn shared_profile(cfg: &AgentCfg) -> Option<crate::profile::Profile> {
-    cfg.share_profile.then(crate::profile::current)
+    cfg.share_profile
+        .then(|| shared_profile_of(cfg, crate::profile::current()))
+        .flatten()
+}
+
+/// The one place a fact is masked: every fact whose switch is off becomes `None`.
+pub fn shared_profile_of(
+    cfg: &AgentCfg,
+    mut p: crate::profile::Profile,
+) -> Option<crate::profile::Profile> {
+    if !cfg.share_profile {
+        return None;
+    }
+    let sh = cfg.share;
+    if !sh.cores {
+        p.cpu_cores = None;
+    }
+    if !sh.chip {
+        p.chip = None;
+    }
+    if !sh.memory {
+        p.ram_gb = None;
+    }
+    if !sh.free_memory {
+        p.free_gb = None;
+    }
+    if !sh.gpu {
+        (p.gpu, p.vram_gb, p.unified_memory) = (None, None, false);
+    }
+    if !sh.power {
+        (p.on_ac, p.battery_pct) = (None, None);
+    }
+    if !sh.disk {
+        p.free_disk_gb = None;
+    }
+    Some(p)
 }
 
 type IdleFn = Box<dyn Fn() -> Option<f64> + Send + Sync>;
@@ -157,6 +255,8 @@ pub struct Agent {
     served: Mutex<(f64, u64, u64)>,
     /// The last 50 requests this machine served: (id, time, tokens, ms). Never any text.
     recent: Mutex<std::collections::VecDeque<(u64, f64, u64, u64)>>,
+    /// The one download this machine may run at a time, and the means to stop it.
+    pull: Mutex<(PullStatus, Option<tokio::task::AbortHandle>)>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -199,6 +299,7 @@ impl Agent {
             shard: AgentShard::default(),
             served: Mutex::new((0.0, 0, 0)),
             recent: Mutex::new(std::collections::VecDeque::new()),
+            pull: Mutex::default(),
         }))
     }
 
@@ -310,25 +411,39 @@ impl Agent {
 
     pub async fn info(&self) -> Value {
         let (mut ok, mut reason) = self.evaluate();
-        let (models, loaded, sizes) = match self.backend.listing().await {
+        let (models, loaded, sizes, shapes) = match self.backend.listing().await {
             Some(i) => {
                 let sizes: std::collections::HashMap<String, u64> = i
                     .iter()
-                    .filter_map(|(n, s)| Some((n.clone(), (*s)?)))
+                    .filter_map(|m| Some((m.name.clone(), m.size?)))
                     .collect();
-                let names = self.allow(i.into_iter().map(|m| m.0).collect());
+                let digests: std::collections::HashMap<String, String> = i
+                    .iter()
+                    .filter_map(|m| Some((m.name.clone(), m.digest.clone()?)))
+                    .collect();
+                let names = self.allow(i.into_iter().map(|m| m.name).collect());
+                let mut shapes = std::collections::HashMap::new();
+                if self.backend.kind() == "ollama" {
+                    for n in &names {
+                        if let Some(d) = digests.get(n)
+                            && let Some(s) = self.backend.shape(n, d).await
+                        {
+                            shapes.insert(n.clone(), s);
+                        }
+                    }
+                }
                 let loaded = self.backend.loaded(&names).await;
                 let sizes: std::collections::HashMap<String, u64> = names
                     .iter()
                     .filter_map(|n| Some((n.clone(), *sizes.get(n)?)))
                     .collect();
-                (names, loaded, sizes)
+                (names, loaded, sizes, shapes)
             }
             None => {
                 if ok {
                     (ok, reason) = (false, "backend unreachable".into());
                 }
-                (vec![], vec![], Default::default())
+                (vec![], vec![], Default::default(), Default::default())
             }
         };
         if !ok {
@@ -336,10 +451,79 @@ impl Agent {
         }
         let c = lock(&self.cfg);
         json!({"name": c.name, "version": VERSION, "backend": self.backend.kind(), "models": models,
-               "loaded": loaded, "model_bytes": sizes, "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent,
+               "loaded": loaded, "model_bytes": sizes, "model_shapes": shapes, "allow_pull": c.allow_pull, "pull": self.pull_status(), "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent,
                "accepting": ok, "reason": reason, "profile": shared_profile(&c),
                "primary_down_s": lock(&self.primary_down).map(|t| t.elapsed().as_secs_f64()),
                "shard": {"allowed": c.allow_shard, "mem_mb": c.shard_mem, "active": self.shard.active()}})
+    }
+
+    pub fn pull_status(&self) -> PullStatus {
+        lock(&self.pull).0.clone()
+    }
+
+    /// Stop the running download, if any; partial files stay with the backend.
+    pub fn stop_pull(&self) {
+        let mut p = lock(&self.pull);
+        if let Some(t) = p.1.take() {
+            t.abort();
+        }
+        p.0 = PullStatus::default();
+    }
+
+    /// Start downloading `model` (`bytes` is its size, for the disk check) if the owner allows it.
+    pub async fn start_pull(self: &Arc<Self>, model: &str, bytes: u64) -> Result<(), ApiError> {
+        if !lock(&self.cfg).allow_pull {
+            return Err(ApiError::new(
+                403,
+                "the owner has not allowed downloads on this machine",
+            ));
+        }
+        if self.backend.detect().await != "ollama" {
+            return Err(ApiError::new(
+                422,
+                "only an Ollama backend can download models",
+            ));
+        }
+        if !valid_model_name(model) {
+            return Err(ApiError::new(422, "bad model name"));
+        }
+        // free disk, read here and not from what is shared: hiding it must not switch the check off
+        let need_gb = (bytes as f64 * 1.1 + 1_073_741_824.0) / 1_073_741_824.0;
+        if crate::profile::current()
+            .free_disk_gb
+            .is_some_and(|free| free < need_gb)
+        {
+            return Err(ApiError::new(507, "not enough free disk space"));
+        }
+        let mut p = lock(&self.pull);
+        if p.0.state == "pulling" {
+            return Err(ApiError::new(409, "a download is already running"));
+        }
+        p.0 = PullStatus {
+            model: model.into(),
+            state: "pulling".into(),
+            ..Default::default()
+        };
+        let (a, model) = (self.clone(), model.to_string());
+        let task = tokio::spawn(async move {
+            let res = a
+                .backend
+                .pull(&model, |completed, total| {
+                    let mut p = lock(&a.pull);
+                    (p.0.completed, p.0.total) = (completed, total);
+                })
+                .await;
+            let mut p = lock(&a.pull);
+            match res {
+                Ok(()) => {
+                    p.0.state = "done".into();
+                    p.0.completed = p.0.total;
+                }
+                Err(e) => (p.0.state, p.0.error) = ("failed".into(), Some(e)),
+            }
+        });
+        p.1 = Some(task.abort_handle());
+        Ok(())
     }
 
     fn acquire(self: &Arc<Self>) -> Result<Slot, ApiError> {
@@ -614,6 +798,13 @@ impl Agent {
         notify_pool_leave(&self.cfg()).await;
     }
 
+    /// Change the config and keep it: used for the sharing switches on My machine. The next
+    /// `info` report already reflects it.
+    pub fn update_cfg(&self, f: impl FnOnce(&mut AgentCfg)) {
+        f(&mut lock(&self.cfg));
+        self.persist();
+    }
+
     /// Pause or resume serving (persisted). Pausing also leaves any shard group.
     pub fn set_paused(&self, paused: bool) {
         lock(&self.cfg).paused = paused;
@@ -682,6 +873,10 @@ type S = State<Arc<Agent>>;
 pub fn router(agent: Arc<Agent>) -> Router {
     Router::new()
         .route("/barnraise/info", get(info))
+        .route(
+            "/barnraise/pull",
+            get(pull_get).post(pull_post).delete(pull_delete),
+        )
         .route("/barnraise/control/status", get(control_status))
         .route("/barnraise/control/{act}", post(control))
         .route("/barnraise/shard/{act}", post(shard_act))
@@ -709,6 +904,37 @@ async fn info(State(a): S, h: HeaderMap) -> ApiResult {
         return Err(ApiError::new(401, "agent token required"));
     }
     Ok(json_response(200, &a.info().await))
+}
+
+async fn pull_get(State(a): S, h: HeaderMap) -> ApiResult {
+    if !authed(&a, &h) {
+        return Err(ApiError::new(401, "agent token required"));
+    }
+    Ok(json_response(200, &json!(a.pull_status())))
+}
+
+async fn pull_post(State(a): S, h: HeaderMap, body: Bytes) -> ApiResult {
+    if !authed(&a, &h) {
+        return Err(ApiError::new(401, "agent token required"));
+    }
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let Some(model) = v["model"].as_str() else {
+        return Err(ApiError::new(422, "model required"));
+    };
+    a.start_pull(model, v["bytes"].as_u64().unwrap_or(0))
+        .await?;
+    Ok(json_response(202, &json!(a.pull_status())))
+}
+
+async fn pull_delete(State(a): S, h: HeaderMap) -> ApiResult {
+    if !authed(&a, &h) {
+        return Err(ApiError::new(401, "agent token required"));
+    }
+    a.stop_pull();
+    Ok(Response::builder()
+        .status(204)
+        .body(Body::empty())
+        .expect("empty response"))
 }
 
 async fn control_status(
@@ -1024,4 +1250,129 @@ pub async fn run_agent(host: &str, port: u16, mdns: bool) -> Result<(), String> 
     let _ = tokio::signal::ctrl_c().await;
     run.stop().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::Profile;
+
+    fn cfg(extra: Value) -> AgentCfg {
+        let mut v = json!({"name": "m", "backend_url": "http://127.0.0.1:1", "models": ["*"],
+            "token": "t", "control_token": "c", "advertise": "https://127.0.0.1:2"});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn full() -> Profile {
+        Profile {
+            cpu_cores: Some(8),
+            ram_gb: Some(32.0),
+            gpu: Some("Apple M2 Pro (built-in)".into()),
+            vram_gb: Some(16.0),
+            unified_memory: true,
+            on_ac: Some(true),
+            battery_pct: Some(80),
+            free_gb: Some(20.0),
+            chip: Some("Apple M2 Pro".into()),
+            free_disk_gb: Some(100.0),
+        }
+    }
+
+    #[test]
+    fn a_config_without_a_share_block_shares_everything() {
+        assert_eq!(shared_profile_of(&cfg(json!({})), full()), Some(full()));
+    }
+
+    #[test]
+    fn each_switch_removes_only_its_own_facts() {
+        let table: [(&str, Profile); 7] = [
+            (
+                "cores",
+                Profile {
+                    cpu_cores: None,
+                    ..full()
+                },
+            ),
+            (
+                "chip",
+                Profile {
+                    chip: None,
+                    ..full()
+                },
+            ),
+            (
+                "memory",
+                Profile {
+                    ram_gb: None,
+                    ..full()
+                },
+            ),
+            (
+                "free_memory",
+                Profile {
+                    free_gb: None,
+                    ..full()
+                },
+            ),
+            (
+                "gpu",
+                Profile {
+                    gpu: None,
+                    vram_gb: None,
+                    unified_memory: false,
+                    ..full()
+                },
+            ),
+            (
+                "power",
+                Profile {
+                    on_ac: None,
+                    battery_pct: None,
+                    ..full()
+                },
+            ),
+            (
+                "disk",
+                Profile {
+                    free_disk_gb: None,
+                    ..full()
+                },
+            ),
+        ];
+        for (switch, expected) in table {
+            let c = cfg(json!({"share": {switch: false}}));
+            assert_eq!(shared_profile_of(&c, full()), Some(expected), "{switch}");
+        }
+    }
+
+    #[test]
+    fn share_profile_false_hides_everything_whatever_the_switches_say() {
+        let c = cfg(json!({"share_profile": false, "share": {"cores": true}}));
+        assert_eq!(shared_profile_of(&c, full()), None);
+    }
+
+    #[test]
+    fn a_config_that_predates_allow_pull_has_it_off() {
+        assert!(!cfg(json!({})).allow_pull);
+        assert!(cfg(json!({"allow_pull": true})).allow_pull);
+    }
+
+    #[test]
+    fn model_names_are_checked_before_they_reach_the_backend() {
+        for ok in [
+            "qwen3.5:4b",
+            "library/llama3.2:1b-instruct-q4_K_M",
+            "a",
+            "hf.co/x/y:Q4_0",
+        ] {
+            assert!(valid_model_name(ok), "{ok}");
+        }
+        for bad in ["", "a b", "a;b", "a\nb", "名前", &"x".repeat(129)] {
+            assert!(!valid_model_name(bad), "{bad:?}");
+        }
+        assert!(valid_model_name(&"x".repeat(128)));
+    }
 }

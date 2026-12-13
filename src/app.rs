@@ -50,6 +50,17 @@ struct PoolRun {
     app_key: String,
 }
 
+impl PoolRun {
+    /// The pool as the owner's screens show it: the snapshot, its address and mode, the Pod.
+    fn owner_view(&self) -> Value {
+        let mut s = self.pool.snapshot();
+        s["url"] = json!(self.base_url);
+        s["mode"] = json!(self.mode);
+        s["pod"] = self.pool.pod_view().to_json(&self.base_url, true);
+        s
+    }
+}
+
 #[derive(Default)]
 struct Rt {
     pool: Option<PoolRun>,
@@ -192,10 +203,7 @@ async fn poolview(State(a): S, h: HeaderMap) -> Response {
     }
     let rt = a.rt.lock().await;
     if let Some(p) = &rt.pool {
-        let mut s = p.pool.snapshot();
-        s["url"] = json!(p.base_url);
-        s["mode"] = json!(p.mode);
-        return js(200, &json!({"role": "owner", "pool": s}));
+        return js(200, &json!({"role": "owner", "pool": p.owner_view()}));
     }
     let Some(r) = &rt.agent else {
         return js(200, &json!({"role": "none"}));
@@ -544,9 +552,7 @@ fn ask_info(rt: &Rt, tally: (f64, i64)) -> Value {
 async fn view(rt: &Rt, tally: (f64, i64)) -> Value {
     let saved_pool: Option<Value> = read_json_file(&home().join("pool.json"));
     let pool = rt.pool.as_ref().map(|p| {
-        let mut s = p.pool.snapshot();
-        s["url"] = json!(p.base_url);
-        s["mode"] = json!(p.mode);
+        let mut s = p.owner_view();
         s["port"] = json!(p.port);
         s
     });
@@ -603,7 +609,7 @@ async fn agent_view(r: &AgentRun) -> Value {
            "idle_only_s": cfg.idle_only, "schedule": cfg.schedule, "allow_shard": cfg.allow_shard,
            "shard_mem": cfg.shard_mem, "served_requests": req, "served_tokens": tok,
            "activity": a.recent_requests(),
-           "profile": crate::agent::shared_profile(&cfg), "profile_shared": cfg.share_profile,
+           "profile": crate::agent::shared_profile(&cfg), "profile_shared": cfg.share_profile, "share": cfg.share, "allow_pull": cfg.allow_pull,
            "on_backup": a.on_backup.load(SeqCst)})
 }
 
@@ -682,6 +688,29 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
                 .map_err(|e| format!("cannot create key: {e}"))?;
             Ok(json!({"key": key, "name": n, "url": format!("{}/v1", p.base_url)}))
         }
+        "pod-load" => {
+            let p = need_pool(rt)?;
+            p.pool
+                .pod_load(text(v, "id"))
+                .await
+                .map_err(|e| e.message())?;
+            Ok(json!({"ok": true}))
+        }
+        "pod-hide" => {
+            need_pool(rt)?
+                .pool
+                .pod_hide(text(v, "id"))
+                .map_err(|e| e.message())?;
+            Ok(json!({"ok": true}))
+        }
+        "pod-stop" => {
+            need_pool(rt)?
+                .pool
+                .pod_stop(text(v, "machine"))
+                .await
+                .map_err(|e| e.message())?;
+            Ok(json!({"ok": true}))
+        }
         "key-revoke" => Ok(json!({"ok": need_pool(rt)?.pool.db.revoke_key(text(v, "name"))})),
         "member-remove" => Ok(json!({"ok": need_pool(rt)?.pool.db.remove_member(text(v, "name"))})),
         "join-code-create" => {
@@ -731,6 +760,33 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
                 .as_ref()
                 .ok_or("this machine has not joined a pool")?;
             r.agent.set_paused(name == "pause");
+            Ok(json!({"ok": true}))
+        }
+        "sharing" => {
+            let r = rt
+                .agent
+                .as_ref()
+                .ok_or("this machine has not joined a pool")?;
+            r.agent.update_cfg(|c| {
+                if let Some(b) = v["share_profile"].as_bool() {
+                    c.share_profile = b;
+                }
+                if let Some(b) = v["allow_pull"].as_bool() {
+                    c.allow_pull = b;
+                }
+                // only the switches that were sent change
+                let mut share = serde_json::to_value(c.share).unwrap_or_default();
+                if let (Some(now), Some(sent)) = (share.as_object_mut(), v["share"].as_object()) {
+                    for (k, b) in sent {
+                        if now.contains_key(k)
+                            && let Some(b) = b.as_bool()
+                        {
+                            now.insert(k.clone(), b.into());
+                        }
+                    }
+                }
+                c.share = serde_json::from_value(share).unwrap_or(c.share);
+            });
             Ok(json!({"ok": true}))
         }
         "leave" => {
@@ -816,6 +872,7 @@ async fn start_pool(rt: &mut Rt) -> Result<(), String> {
         .map_err(|e| format!("cannot bind {host}:{port}: {e}"))?;
     let p = Pool::new(db, id, 600.0, pool::POLL_EVERY, Limits::default());
     p.set_queue(64, Duration::from_secs(60));
+    p.set_address(&base_url);
     *p.metrics_token.lock().unwrap_or_else(|e| e.into_inner()) = cli::metrics_token();
     p.start();
     if mode == "lan" {
@@ -937,6 +994,8 @@ async fn join(rt: &mut Rt, v: &Value) -> Result<Value, String> {
         advertise: None,
         force: true,
         share_profile: v["share_profile"].as_bool().unwrap_or(true),
+        share: serde_json::from_value(v["share"].clone()).unwrap_or_default(),
+        allow_pull: v["allow_pull"].as_bool().unwrap_or(true),
     };
     let (cfg, _) = cli::do_join(args)?;
     let host = cfg.host.clone().unwrap_or_else(|| "127.0.0.1".into());

@@ -89,6 +89,17 @@ pub struct Info {
     /// Size on disk of each shared model, bytes (what loading it takes, roughly).
     #[serde(default)]
     pub model_bytes: std::collections::HashMap<String, u64>,
+    /// "ollama", "llamacpp" or "auto" (not yet known); empty from an agent that predates it.
+    #[serde(default)]
+    pub backend: String,
+    /// Cache shape of each shared model, where the backend says (Ollama `/api/show`).
+    #[serde(default)]
+    pub model_shapes: std::collections::HashMap<String, crate::fit::KvShape>,
+    /// The owner allows the pool to download models on this machine.
+    #[serde(default)]
+    pub allow_pull: bool,
+    #[serde(default)]
+    pub pull: crate::agent::PullStatus,
 }
 
 /// In-memory, per-member dynamic state. Membership itself lives in SQLite.
@@ -153,6 +164,7 @@ pub struct Pool {
     pub(crate) read_timeout: Duration,
     stop: Notify,
     pub announcement: Mutex<Option<discover::Announcement>>,
+    pub(crate) pod: crate::pod_service::PodService,
 }
 
 // ---- pure routing + quota logic (unit-tested) ---------------------------------
@@ -232,18 +244,24 @@ pub fn rank_detail(
     explore: bool,
     queue: Option<usize>,
 ) -> Ranked {
-    // can it do it: weights plus room for this request's context, with headroom, in the memory
-    // the model would use (graphics memory, else RAM); a model already loaded needs the total only
+    // can it do it: `fit::fits` in the memory the model would use (graphics memory, else RAM);
+    // a model already loaded is held against the total only
     let fits = |s: &MemberState| -> bool {
         let (Some(bytes), Some(p)) = (s.info.model_bytes.get(model), s.info.profile.as_ref())
         else {
             return true; // size or hardware unknown: do not guess
         };
-        let need = (*bytes as f64 / GIB + ctx_tokens * KV_GIB_PER_TOKEN) * FIT_HEADROOM;
         let total = p.vram_gb.or(p.ram_gb);
         let warm = s.info.loaded.iter().any(|x| x == model);
         let room = if warm { total } else { p.free_gb.or(total) };
-        room.is_none_or(|r| need <= r)
+        let free = room.map(|r| (r * GIB) as u64);
+        crate::fit::fits(
+            *bytes,
+            s.info.model_shapes.get(model).copied(),
+            ctx_tokens as u32,
+            free,
+        )
+        .may_fit()
     };
     let size_of = |s: &MemberState| {
         s.info
@@ -432,10 +450,6 @@ const CONTENTION: f64 = 0.5;
 const ERR_WEIGHT: f64 = 5.0;
 /// Best fit: among machines that can do it, the smallest one within this factor of the fastest time.
 pub const BEST_FIT_BAND: f64 = 1.20;
-/// A model fits when its weights plus the request's context, times this, are within free memory.
-pub const FIT_HEADROOM: f64 = 1.20;
-/// Rough context memory per token (a mid-size model with grouped-query attention), GiB.
-const KV_GIB_PER_TOKEN: f64 = 0.000_125;
 const GIB: f64 = 1_073_741_824.0;
 /// The conversation's machine keeps it unless its time is above best * STICKY_FACTOR + STICKY_SLACK.
 pub const STICKY_FACTOR: f64 = 1.3;
@@ -539,7 +553,7 @@ impl Up {
         }
     }
 
-    async fn bytes(self) -> Result<Bytes, String> {
+    pub async fn bytes(self) -> Result<Bytes, String> {
         match self {
             Up::Member(r) => r.bytes().await,
             Up::Local(r) => r.bytes().await.map_err(|e| e.to_string()),
@@ -565,6 +579,10 @@ impl Pool {
         poll_every: f64,
         limits: Limits,
     ) -> Arc<Pool> {
+        let pod = crate::pod_service::PodService::new(
+            db.clone(),
+            Arc::new(crate::pod_service::SystemClock),
+        );
         Arc::new(Pool {
             db,
             identity,
@@ -587,7 +605,23 @@ impl Pool {
             read_timeout: Duration::from_secs_f64(read_timeout),
             stop: Notify::new(),
             announcement: Mutex::new(None),
+            pod,
         })
+    }
+
+    /// The virtual pod: waits, suggestions and what the owner settled.
+    pub fn pod(&self) -> &crate::pod_service::PodService {
+        &self.pod
+    }
+
+    /// (shown, loaded, hidden) suggestions since the pool started, for `/metrics`.
+    pub fn pod_counts(&self) -> (u64, u64, u64) {
+        self.pod.counts()
+    }
+
+    /// The address members reach the pool at; the Pod card shows it.
+    pub fn set_address(&self, url: &str) {
+        self.pod.set_address(url);
     }
 
     pub fn clock(&self) -> f64 {
@@ -927,7 +961,8 @@ impl Pool {
             .collect();
         json!({"pool": snap["pool"], "machines": machines, "models": self.models(false),
                "today": {"requests": requests, "tokens": tokens},
-               "mine": {"requests": mine.requests, "tokens": mine.tokens}, "activity": feed})
+               "mine": {"requests": mine.requests, "tokens": mine.tokens}, "activity": feed,
+               "pod": self.pod_card_json()})
     }
 
     // ---- dashboard snapshot -----------------------------------------
@@ -1032,6 +1067,7 @@ struct Waiting {
     id: u64,
     key: i64,
     kind: &'static str,
+    model: String,
     since: Instant,
     rx: Option<oneshot::Receiver<Member>>,
     done: bool,
@@ -1040,6 +1076,14 @@ struct Waiting {
 impl Waiting {
     fn finish(&mut self, outcome: &str) {
         self.done = true;
+        if outcome != "cancelled" {
+            self.pool.pod.record_wait(crate::pod::Wait {
+                model: self.model.clone(),
+                waited_s: self.since.elapsed().as_secs_f64(),
+                at: now_ts(),
+                kind: crate::pod::WaitKind::Queued,
+            });
+        }
         self.pool.db.record_queue(
             self.key,
             self.kind,
@@ -1164,6 +1208,7 @@ impl Pool {
             id,
             key: key.id,
             kind,
+            model: model.clone(),
             since,
             rx: Some(rx),
             done: false,
@@ -1219,6 +1264,20 @@ impl Pool {
 
     pub fn queue_depth(&self) -> usize {
         self.queue_len.load(Ordering::Relaxed)
+    }
+
+    /// The jobs still queued, as waits the pod can already count.
+    pub(crate) fn queued_waits(&self) -> Vec<crate::pod::Wait> {
+        let now = now_ts();
+        lock(&self.queue)
+            .waiting()
+            .map(|w| crate::pod::Wait {
+                model: w.job.model().to_string(),
+                waited_s: w.since.elapsed().as_secs_f64(),
+                at: now,
+                kind: crate::pod::WaitKind::Queued,
+            })
+            .collect()
     }
 
     fn queue_view(&self) -> (Vec<crate::queue::KeyDepth>, usize) {
@@ -1659,6 +1718,15 @@ async fn route(p: &Arc<Pool>, ctx: Ctx, keep_local: bool, kslot: KeySlot) -> Api
                     ApiError::new(503, format!("all members for {model:?} failed or are busy"))
                         .retry_after(5)
                 } else if !listed {
+                    if !keep_local {
+                        // no machine can serve it: the pod may suggest a download
+                        p.pod.record_wait(crate::pod::Wait {
+                            model: model.clone(),
+                            waited_s: 0.0,
+                            at: now_ts(),
+                            kind: crate::pod::WaitKind::NoMachine,
+                        });
+                    }
                     let w = if keep_local {
                         " among your own machines"
                     } else {
@@ -2339,7 +2407,7 @@ mod tests {
 
     #[test]
     fn a_model_that_does_not_fit_is_never_sent_to_a_too_small_machine() {
-        // 14 GB model: 16 GB total with 6 GB free cannot hold it (14 x 1.2 = 16.8 GB), however fast
+        // 14 GiB model: with 6 GiB free it cannot be held (it needs about 17.5 GiB free), however fast
         let tiny = sized(timed(st(&["m1"], &[], 2, 0), 400.0, 9), 16.0, 6.0, 14.0);
         let big = sized(timed(st(&["m1"], &[], 2, 0), 20.0, 9), 64.0, 50.0, 14.0);
         let ms = [(m("tiny", false), tiny), (m("big", false), big)];
@@ -2378,6 +2446,111 @@ mod tests {
             .len()
         };
         assert_eq!((at(1_000.0), at(100_000.0)), (1, 0));
+    }
+
+    #[test]
+    fn a_10_gib_model_needs_just_over_12_5_gib_free_not_12_4() {
+        // weights 10 GiB + 200 tokens x 0.125 MiB = 10_763_632_640 bytes; / 0.8 = 12.53 GiB free
+        let at = |free: f64| {
+            let s = sized(timed(st(&["m1"], &[], 2, 0), 40.0, 9), 64.0, free, 10.0);
+            rank_detail(
+                "m1",
+                false,
+                &HashSet::new(),
+                100.0,
+                &[(m("edge", false), &s)],
+                None,
+                200.0,
+                200.0,
+                false,
+                None,
+            )
+            .order
+            .len()
+        };
+        assert_eq!((at(12.4), at(12.5), at(12.55)), (0, 0, 1));
+    }
+
+    #[test]
+    fn the_scheduler_and_the_pod_agree_on_what_fits_once_the_models_shape_is_known() {
+        use crate::fit::KvShape;
+        use crate::pod::{Cfg, Input, MachineFacts, ModelFact, Wait, WaitKind};
+        // 4 GiB of weights on a machine with 5.5 GiB free, 1000 tokens of context: the 0.125 MiB
+        // a token guess (131 MB) fits; this model's real cache (80 x 64 x 128 x 4 B x 1000 = 2.6 GB) does not
+        let shape = KvShape {
+            layers: 80,
+            kv_heads: 64,
+            head_dim: 128,
+        };
+        let bytes = (4.0 * GIB) as u64;
+        let scheduler = |known: Option<KvShape>| {
+            let mut s = sized(timed(st(&["m1"], &[], 2, 0), 40.0, 9), 64.0, 5.5, 4.0);
+            s.info
+                .model_shapes
+                .extend(known.map(|k| ("m1".to_string(), k)));
+            rank_detail(
+                "m1",
+                false,
+                &HashSet::new(),
+                100.0,
+                &[(m("x", false), &s)],
+                None,
+                200.0,
+                1000.0,
+                false,
+                None,
+            )
+            .order
+            .len()
+        };
+        let pod = |known: Option<KvShape>| {
+            let machine = |name: &str, models: Vec<ModelFact>| MachineFacts {
+                name: name.into(),
+                backend: crate::pod::BackendKind::Ollama,
+                healthy: true,
+                accepting: true,
+                in_flight: 0,
+                models,
+                loaded: vec![],
+                free_mem: Some((5.5 * GIB) as u64),
+                total_mem: Some((64.0 * GIB) as u64),
+                free_disk: Some(500 * 1_073_741_824),
+                can_pull: true,
+                pulling: None,
+            };
+            let holder = machine(
+                "holder",
+                vec![ModelFact {
+                    name: "m1".into(),
+                    bytes,
+                    kv: known,
+                }],
+            );
+            let waits = [Wait {
+                model: "m1".into(),
+                waited_s: 30.0,
+                at: 100.0,
+                kind: WaitKind::Queued,
+            }];
+            let machines = [holder, machine("x", vec![])];
+            let cfg = Cfg {
+                suggest_ctx: 1000,
+                ..Cfg::default()
+            };
+            crate::pod::advise(
+                &Input {
+                    machines: &machines,
+                    waits: &waits,
+                    memory: &[],
+                    cfg: &cfg,
+                },
+                100.0,
+            )
+            .len()
+        };
+        // the same verdict from both, with and without the shape
+        assert_eq!((scheduler(None), pod(None)), (1, 1));
+        assert_eq!((scheduler(Some(shape)), pod(Some(shape))), (0, 0));
     }
 
     #[test]
