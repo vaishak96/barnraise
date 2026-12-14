@@ -1,6 +1,6 @@
 # tuner-02 Pure tune module: memory, parallel limit, mode gate
 
-Size M (2 d) | Depends on: tuner-01 | Status: todo
+Size M (2 d) | Depends on: tuner-01 | Status: done
 
 ## Why
 The parallel limit and the mode switch are the heart of the tuner; as pure functions they are testable without Ollama.

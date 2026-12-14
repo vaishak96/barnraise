@@ -38,7 +38,7 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [fix-10](fix-10-unused-invite-person-not-offered.md) | A member who never joined is not offered in Link to member | points-02 | S | done |
 | [fix-11](fix-11-own-invite-for-a-member-refused.md) | An own invite for someone who is not the owner is refused | points-01 | S | done |
 | [tuner-01](tuner-01-ps-facts.md) | Loaded model details from /api/ps | none | S | done |
-| [tuner-02](tuner-02-decide-limit.md) | Pure tune module: memory, parallel limit, mode gate | tuner-01 | M | todo |
+| [tuner-02](tuner-02-decide-limit.md) | Pure tune module: memory, parallel limit, mode gate | tuner-01 | M | done |
 | [tuner-03](tuner-03-decide-keepalive-unload.md) | Decide: keep-alive from request gaps, one unload when tight | tuner-02 | M | todo |
 | [tuner-04](tuner-04-tuner-shell.md) | Tuner shell: tick loop, unload, keep_alive on requests | tuner-03 | M | todo |
 | [tuner-05](tuner-05-effective-limit.md) | Effective parallel limit replaces max concurrent at admission | tuner-02, tuner-04 | S | todo |

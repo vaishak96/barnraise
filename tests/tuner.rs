@@ -1,4 +1,5 @@
 //! Machine tuner (spec 16). Integration tests use ports 8750-8759 and run one at a time.
+#![allow(clippy::await_holding_lock)]
 mod common;
 
 use barnraise::backend::{Backend, LoadedModel};

@@ -29,4 +29,5 @@ pub mod serve;
 pub mod shard;
 pub mod standby;
 pub mod tls;
+pub mod tune;
 pub mod util;
