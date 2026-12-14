@@ -1,6 +1,6 @@
 # tuner-13 Docs, glossary check, release note (tuner)
 
-Size S (0.5 d) | Depends on: tuner-12 | Status: todo
+Size S (0.5 d) | Depends on: tuner-12 | Status: done
 
 ## Why
 Members need to know what the tuner may change and how to switch it off.

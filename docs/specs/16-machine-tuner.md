@@ -1,6 +1,6 @@
 # 16 Machine tuner: fit each machine and the pool to the memory and speed they have
 
-Status: design (tickets tuner-01 to tuner-13). Decisions: [ADR 0003](../adr/0003-tuner-never-sends-model-options.md), [ADR 0001](../adr/0001-pod-suggests-owner-loads.md) (the tuner follows its spirit: the member decides what happens on their machine). Research and sources: [research-machine-tuner.md](../research-machine-tuner.md) (cited as R§n). Terms are those of [GLOSSARY.md](../../GLOSSARY.md), section Machine tuner. Design words (module, interface, seam, adapter, depth) are used as in the codebase-design vocabulary.
+Status: built (tickets tuner-01 to tuner-13). Decisions: [ADR 0003](../adr/0003-tuner-never-sends-model-options.md), [ADR 0001](../adr/0001-pod-suggests-owner-loads.md) (the tuner follows its spirit: the member decides what happens on their machine). Research and sources: [research-machine-tuner.md](../research-machine-tuner.md) (cited as R§n). Terms are those of [GLOSSARY.md](../../GLOSSARY.md), section Machine tuner. Design words (module, interface, seam, adapter, depth) are used as in the codebase-design vocabulary.
 
 ## Purpose
 
@@ -62,7 +62,7 @@ pub struct ModelDemand { model, per_min_10: f64, mean_service_s: f64 }
 | Piece | What it does | Seam (adapters) |
 |---|---|---|
 | `Tuner` (agent) | Every 5 s: read `/api/ps`, build `TuneInput`, `decide`, `gate`, apply the plan, publish state in `/barnraise/info` | `trait Ps { loaded_detail(); unload(model); }`: Ollama over HTTP, in-memory fake |
-| request path in `agent.rs` | After a request for a model the tuner has a keep-alive for, sets it with one native call (empty prompt, `keep_alive`; Ollama's OpenAI route ignores it, see Open questions); admission uses the effective limit instead of `max_concurrent` | none (reads the tuner's current `Plan`) |
+| request path in `agent.rs` | After a request for a model the tuner has a keep-alive for, sets it with one native call (empty prompt, `keep_alive`; Ollama's OpenAI route ignores it, see Verified facts); admission uses the effective limit instead of `max_concurrent` | none (reads the tuner's current `Plan`) |
 | `TunerService` (pool) | Collects `MachineView`s, calls `balance::plan`, sends hints with `POST /barnraise/tune`, builds the owner pool view | `trait HintSink { send(machine, hints) }`: mutual-TLS call (as `Puller`), in-memory |
 | `Clock` | existing | existing |
 
@@ -109,7 +109,7 @@ Unload sends `keep_alive: 0` to Ollama's native generate endpoint with an empty 
 Only in Auto, only for a model that is in the owner's model list, installed on this machine and shared by it (`owner.models`), only when a pool `KeepHot` hint names it, the model is not loaded, the machine is not tight and `free - need >= reserve` (so after loading it is still not tight), and nothing is paused, idle-blocked or off schedule. At most one pre-load per 60 s per machine. Pre-load sends the native generate endpoint with an empty prompt and `keep_alive = max(keep-alive value, 1800 s)` (never above 3600 s), so it expires on its own like everything else. In Suggest the same hint is advice with "Do it". The pool never downloads a model (ADR 0001); pre-loading touches only models already installed.
 
 ### Pool level
-- **Route to spare capacity.** (Confirmed by the founder for every mode: it uses only reported facts. The tuner unloads and pre-loads only models barnraise itself manages or serves.) `spare(m, model) = slot_spare x (0.5 + 0.5 x mem_spare)`, `slot_spare = (limit - in_flight) / limit`, `mem_spare = 1` when the model is loaded, else `clamp((free - need - reserve) / total, 0, 1)` (need from `fit`). In `rank_detail` the estimated time becomes `t x (1 + SPARE_WEIGHT x (1 - spare))`, `SPARE_WEIGHT = 0.3` (to confirm in the simulation). It applies to every machine in every mode (it uses only reported facts) and stays inside the existing eligibility, best-fit and stickiness rules, so owner switches still decide who is eligible.
+- **Route to spare capacity.** (Confirmed by the founder for every mode: it uses only reported facts. The tuner unloads and pre-loads only models barnraise itself manages or serves.) `spare(m, model) = slot_spare x (0.5 + 0.5 x mem_spare)`, `slot_spare = (limit - in_flight) / limit`, `mem_spare = 1` when the model is loaded, else `clamp((free - need - reserve) / total, 0, 1)` (need from `fit`). In `rank_detail` the estimated time becomes `t x (1 + SPARE_WEIGHT x (1 - spare))`, `SPARE_WEIGHT = 0.3` (not varied in the simulation; placement golden files are unchanged). It applies to every machine in every mode (it uses only reported facts) and stays inside the existing eligibility, best-fit and stickiness rules, so owner switches still decide who is eligible.
 - **Keep popular models loaded.** `copies_wanted = clamp(ceil(per_min_10 x mean_service_s / 60 / (0.7 x mean_limit)), 1, 3)`. If fewer machines hold the model loaded, holders get `KeepHot`. If still fewer, the pool also sends `KeepHot` to the machines in Auto that list the model as installed but have it not loaded, best `spare` first, one per poll; the agent turns it into a pre-load only when `decide` allows it (see Pre-loading). Spill to a second machine otherwise happens through normal placement.
 - **Free memory held by rarely used models.** A model with no request in 30 min that is loaded on a machine in Auto gets `Release`. When a wait or `NoMachine` is waiting for a model that is installed on a machine but does not fit there now, and unloading that machine's idle cold models would make it fit, the pool sends `Release` for those models (never a model with in-flight work).
 - Hints go to a machine in Auto: applied as above. In Suggest: shown as advice ("The pool would like to keep qwen3.5:4b loaded here", with "Do it" when that means a pre-load). In Off: not sent.
@@ -171,3 +171,15 @@ llama.cpp (later; R§5 lists its equivalents); sending `num_ctx`, `num_batch`, `
 ## Verified facts
 
 1. Per-request `keep_alive` on Ollama's OpenAI-compatible `/v1/chat/completions` is ignored. Checked 2026-12-14 on Ollama 0.34.0 with `gemma3:4b`: a `/v1` request with `keep_alive: "10m"` left `expires_at` 5 minutes ahead (the default) and `keep_alive: 0` did not unload; a native `/api/generate` with an empty prompt and `keep_alive: "10m"` set `expires_at` 10 minutes ahead and `keep_alive: 0` unloaded. So the agent never changes a request body: after a request it makes one native empty-prompt call with the value (`ignored` test `real_ollama_keep_alive_on_v1` reproduces the check). `/api/ps` on 0.34.0 does carry `context_length` and `expires_at` (with a UTC offset).
+
+## As built: differences from the design above
+
+- The agent sets keep-alive by one native call after each request, not in the request body (Verified facts 1).
+- `Decision` also carries `preload` and `tight`; `TuneInput` carries `installed`, `was_tight` and the pool's hints; `OwnerState` carries the ceiling; `History::push` takes the time.
+- Unknown or hidden memory still allows keep-alive (the tuner does not act on memory it cannot see, but keeps models as long as the request gaps say).
+- An unload is only chosen when the model's memory brings free memory over the reserve with the hysteresis margin; found in the simulation, where smaller models were unloaded and reloaded for nothing.
+- The agent's `wait_s` is approximated by the first-byte time when more than one request is in flight.
+- The owner's Pool tab shows mode, limit, ceiling, spare and loaded models (answer 3).
+- Metrics are summed over the machines now in the pool (the agents send their counts in `/barnraise/info`); a machine that leaves drops out of the totals.
+- The simulation (`tests/sim_tuner.rs`) holds the memory model constants in its golden file. In scenario B the tuner cannot lower a peak that coincides with a big model answering a request, so the test asserts the peak is not higher in any seed, lower in at least one, and that time past 97% of RAM is lower in all.
+- The real run (`real_run_off_then_auto`, 2026-12-14, Ollama 0.34.0) is in the research note; it is one model and 30 requests a phase and shows the calls working, not a speed-up.

@@ -174,6 +174,20 @@ Mixed-speed benchmark (three fake machines, 50 / 150 / 500 ms an answer, one ans
 The gain is in the tail at light and medium load, where v1 still gave the slowest machine a third of the work; at
 saturation every machine has to work and the two behave the same.
 
+## Machine tuner
+
+Each machine has a tuner with three modes, set in My machine (or `barnraise join --tuner off|suggest|auto`):
+
+- **Off**: nothing changes and nothing is reported beyond what older versions reported.
+- **Suggest** (the default): the tuner reads what Ollama has loaded and shows advice cards with a "Do it" button (a one-time action) and "Not now" (hidden for 24 hours). It changes nothing by itself.
+- **Auto**: the tuner may change only these, and lists each one in "What the tuner did": how many requests run at once (never above the ceiling the owner set), how long a model stays loaded after a request (by an extra call to Ollama's native API, not by changing the request), unloading an idle model that barnraise started when memory is short, and loading a model the pool wants kept ready when there is room.
+
+The tuner never changes Ollama's own settings (`OLLAMA_*`, parallel slots, flash attention, cache type) and never sets the context size or any other option on a request; where one of those would help it shows the command to copy and you run it yourself. It only works with Ollama; a llama.cpp backend reads as Off. The pool owner sees each machine's mode, current limit and spare capacity, never its advice or log.
+
+It fits settings to memory and removes avoidable waiting; it does not make Ollama itself faster.
+
+Release note: the scheduler now also prefers a machine with spare capacity (free slots and memory that a new model would not need) among machines of similar speed. This applies in every mode, uses only what machines already report, and shifts placement slightly. Details: [spec 16](docs/specs/16-machine-tuner.md).
+
 ## The pool as one computer
 
 The owner's Pool tab starts with the **Pod card**: the pool's address, how many machines it has, how much memory they
