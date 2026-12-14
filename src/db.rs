@@ -334,6 +334,7 @@ impl crate::points::PointsStore for Db {
                             .map_err(err)?;
                     }
                     match source {
+                        _ if e.is_refund() => log("refund", amount, None, None),
                         Source::Earn => Ok(()),
                         Source::Grant => log("grant", amount, None, note.as_deref()),
                         Source::Refund => log("refund", amount, None, None),

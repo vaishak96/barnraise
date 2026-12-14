@@ -425,6 +425,11 @@ async fn a_priority_request_that_times_out_in_the_queue_gets_its_points_back() {
         10,
         "the two points burned for the wait came back"
     );
+    // the audit table shows both, and they cancel out
+    let rows = c.db.export_replica(0, 100).points_event;
+    let rows: Vec<(&str, i64)> = rows.iter().map(|e| (e.kind.as_str(), e.delta)).collect();
+    assert!(rows.contains(&("burn", -2)), "{rows:?}");
+    assert!(rows.contains(&("refund", 2)), "{rows:?}");
     // /metrics tells both: 2 burned and 2 given back
     *c.pool.metrics_token.lock().unwrap() = "bra_q".into();
     let (_, text) = raw(c.port, "GET", "/metrics", None, &auth("bra_q")).await;

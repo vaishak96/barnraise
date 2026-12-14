@@ -165,3 +165,4 @@ Cash value, transfers, cross-pool balances, requester debit, automatic purchases
 - The owner's key cannot be linked to a member (`key-link` answers 400, fix-03); it never holds points.
 - `/metrics` keeps the counters of revoked keys; a failed answer (for example one that broke mid-stream) is in the ledger but not in the request counters, which count answered requests (fix-05).
 - "Create key for NAME" on a member who already has a key answers "NAME already has a key"; a name clash says "a key named X already exists" (fix-07).
+- A refund is written to `points_event` as `refund` (it used to leave no row, or a `grant` row when the points came from a grant), so burns and refunds add up to the balance change (fix-08).

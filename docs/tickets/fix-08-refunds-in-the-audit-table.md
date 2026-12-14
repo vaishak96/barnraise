@@ -1,6 +1,6 @@
 # fix-08 Refunds are written to points_event
 
-Size S (0.5 d) | Depends on: points-07 | Status: todo
+Size S (0.5 d) | Depends on: points-07 | Status: done
 
 ## Why
 Source: simulation report, bug 8. Spec 15 says `points_event` records burn, refund, buy, grant and expire. A refund puts the points back into the lot they came from and nothing is logged, so after 3 refunds the burn rows (-16) no longer add up to the net burn (-12).

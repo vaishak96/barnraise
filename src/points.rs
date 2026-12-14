@@ -252,6 +252,22 @@ pub enum Event {
     Boost { day: i64, tokens: u64 },
 }
 
+impl Event {
+    /// Points put back where a burn took them from: a credit that no answer, no other key and
+    /// no owner note stands behind. A store logs it as a refund.
+    pub fn is_refund(&self) -> bool {
+        matches!(
+            self,
+            Event::Credit {
+                usage_id: None,
+                from_key: None,
+                note: None,
+                ..
+            }
+        )
+    }
+}
+
 pub trait PointsStore {
     /// The book of `key`, or `None` when there is no such key.
     fn book(&self, key: KeyId, now: f64) -> Option<Book>;
