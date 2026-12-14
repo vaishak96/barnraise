@@ -404,6 +404,9 @@ impl<P: Ps> Tuner<P> {
                 .and_then(|a| a.action.clone())
         }
         .ok_or("That advice is out of date.")?;
+        if env.mode == Mode::Off {
+            return Err("The machine tuner is off, so nothing is changed.".into());
+        }
         let o = &env.owner;
         if o.paused || o.idle_blocked || o.off_schedule {
             return Err("This machine is not taking part right now (paused, idle-only or outside its schedule), so nothing is changed.".into());
@@ -514,13 +517,21 @@ impl<P: Ps> Tuner<P> {
         st.log.push_back(a);
     }
 
+    /// Mode Off: forget the plan, the advice, what Ollama listed and every keep-alive value, and
+    /// run at the ceiling again.
+    pub fn reset_off(&self, ceiling: usize) {
+        let ceiling = ceiling.max(1);
+        let mut st = self.st();
+        (st.limit, st.tight, st.plan) = (ceiling, false, Plan::none(ceiling));
+        st.kept.clear();
+        st.loaded_view.clear();
+    }
+
     /// One pass: read, decide, gate, apply.
     pub async fn tick(&self, env: &Env) {
         let ceiling = env.owner.ceiling.max(1);
         if env.mode == Mode::Off {
-            let mut st = self.st();
-            (st.limit, st.tight, st.plan) = (ceiling, false, Plan::none(ceiling));
-            st.kept.clear();
+            self.reset_off(ceiling);
             return;
         }
         let detail = match self.ps.loaded_detail().await {

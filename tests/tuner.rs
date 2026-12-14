@@ -464,6 +464,47 @@ async fn do_runs_one_unload() {
     c.close().await;
 }
 
+/// Switching to Off must drop the old cards and loaded list at once, and "Do it" must refuse.
+#[tokio::test(flavor = "multi_thread")]
+async fn off_clears_plan_and_refuses_do() {
+    let mut c = auto_cluster(Mode::Suggest).await;
+    assert_eq!(c.chat().await.0, 200);
+    let a = c.members["a"].agent.clone();
+    let e = env(now_ts() + 300.0, Mode::Suggest, TIGHT);
+    a.tuner.tick(&e).await;
+    assert!(!a.tuner_view()["advice"].as_array().unwrap().is_empty());
+    assert!(!a.tuner_view()["loaded"].as_array().unwrap().is_empty());
+    a.tuner_set_mode(Mode::Off);
+    let v = a.tuner_view();
+    assert!(v["advice"].as_array().unwrap().is_empty(), "{v}");
+    assert!(v["loaded"].as_array().unwrap().is_empty(), "{v}");
+    let off = env(e.now, Mode::Off, TIGHT);
+    assert!(a.tuner_do("unload:m1", &off).await.is_err());
+    assert!(generate_calls(&c).is_empty(), "nothing was run in Off");
+    c.close().await;
+}
+
+/// The same when the mode is changed under the tuner's feet (config edit): the view and "Do it" follow the mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn do_refused_when_mode_is_off() {
+    let mut c = auto_cluster(Mode::Suggest).await;
+    assert_eq!(c.chat().await.0, 200);
+    let a = c.members["a"].agent.clone();
+    let e = env(now_ts() + 300.0, Mode::Suggest, TIGHT);
+    a.tuner.tick(&e).await;
+    a.update_cfg(|cfg| cfg.tuner_mode = Mode::Off);
+    assert!(a.tuner_view()["advice"].as_array().unwrap().is_empty());
+    assert!(a.tuner_do("unload:m1", &e).await.is_err());
+    assert!(
+        a.tuner
+            .do_advice("unload:m1", &env(e.now, Mode::Off, TIGHT))
+            .await
+            .is_err()
+    );
+    assert!(generate_calls(&c).is_empty());
+    c.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn hide_24h() {
     let mut c = auto_cluster(Mode::Suggest).await;

@@ -1240,7 +1240,11 @@ impl Agent {
         let cfg = self.cfg();
         let ollama = self.backend.kind() != "llamacpp";
         let mode = self.tuner_mode();
-        let snap = self.tuner.snapshot();
+        let mut snap = self.tuner.snapshot();
+        if mode == Mode::Off {
+            // the config can change under the tuner: Off shows nothing left over
+            (snap.advise, snap.loaded) = (vec![], vec![]);
+        }
         let advice: Vec<Value> = snap
             .advise
             .iter()
@@ -1268,6 +1272,9 @@ impl Agent {
 
     pub fn tuner_set_mode(&self, mode: Mode) {
         self.update_cfg(|c| c.tuner_mode = mode);
+        if mode == Mode::Off {
+            self.tuner.reset_off(self.cfg().max_concurrent);
+        }
     }
 
     /// "Not now": hide this advice for 24 hours (kept in the config, so a restart keeps it hidden).
@@ -1281,6 +1288,9 @@ impl Agent {
 
     /// "Do it": run what a card offers.
     pub async fn tuner_do(&self, id: &str, env: &Env) -> Result<(), String> {
+        if self.tuner_mode() == Mode::Off {
+            return Err("The machine tuner is off, so nothing is changed.".into());
+        }
         self.tuner.do_advice(id, env).await
     }
 
@@ -1387,7 +1397,10 @@ impl Agent {
     /// Every few seconds: let the tuner read Ollama, decide and (in Auto) act.
     pub async fn tuner_loop(self: Arc<Self>) {
         while !self.stopped.load(Ordering::SeqCst) {
-            if self.tuner_mode() != Mode::Off {
+            if self.tuner_mode() == Mode::Off {
+                // drop what an earlier mode left behind, without asking Ollama anything
+                self.tuner.reset_off(self.cfg().max_concurrent);
+            } else {
                 let env = self.tuner_env().await;
                 self.tuner.tick(&env).await;
             }
