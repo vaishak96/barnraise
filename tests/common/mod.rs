@@ -117,6 +117,8 @@ pub struct Fb {
     pub ps: Mutex<Option<Vec<Value>>>,
     /// Every POST the backend got: path and JSON body (tuner tests read what is on the wire).
     pub calls: Mutex<Vec<(String, Value)>>,
+    /// Milliseconds every GET (`/api/tags`, `/api/ps`, ...) waits before it answers.
+    pub get_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone)]
@@ -176,6 +178,10 @@ fn json_resp(status: u16, v: &Value) -> Response {
 async fn fb_handler(State(fb): State<Arc<Fb>>, req: Request) -> Response {
     let path = req.uri().path().to_string();
     if req.method() == axum::http::Method::GET {
+        let wait = fb.get_delay_ms.load(Ordering::SeqCst);
+        if wait > 0 {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
         let names = |v: &[String]| json!(v.iter().map(|m| json!({"name": m})).collect::<Vec<_>>());
         let tagged = |v: &[String]| {
             json!(
@@ -335,6 +341,7 @@ impl FakeBackend {
             pull_error: o.pull_error,
             ps: Mutex::new(o.ps.clone()),
             calls: Mutex::default(),
+            get_delay_ms: Default::default(),
         });
         let (l, port) = bind_free().await;
         let app = Router::new().fallback(fb_handler).with_state(fb.clone());

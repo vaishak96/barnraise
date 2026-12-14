@@ -296,11 +296,26 @@ async fn act(State(a): S, Path(name): Path<String>, req: Request) -> Response {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if name == "tuner-do" {
+        // waits on Ollama: take the agent and let go of the lock first
+        let agent = a.rt.lock().await.agent.as_ref().map(|r| r.agent.clone());
+        return match tuner_do(agent, &v).await {
+            Ok(r) => js(200, &r),
+            Err(e) => fail(400, &e),
+        };
+    }
     let mut rt = a.rt.lock().await;
     match dispatch(&mut rt, &name, &v).await {
         Ok(r) => js(200, &r),
         Err(e) => fail(400, &e),
     }
+}
+
+async fn tuner_do(agent: Option<Arc<crate::agent::Agent>>, v: &Value) -> Result<Value, String> {
+    let a = agent.ok_or("this machine has not joined a pool")?;
+    let env = a.tuner_env().await;
+    a.tuner_do(text(v, "id"), &env).await?;
+    Ok(json!({"ok": true}))
 }
 
 /// Look for pools and agents on the LAN (mDNS) in the background, at most every 30 s.
@@ -941,12 +956,6 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
                 _ => return Err("mode: off, suggest or auto".into()),
             };
             agent_of(rt)?.agent.tuner_set_mode(mode);
-            Ok(json!({"ok": true}))
-        }
-        "tuner-do" => {
-            let a = &agent_of(rt)?.agent;
-            let env = a.tuner_env().await;
-            a.tuner_do(text(v, "id"), &env).await?;
             Ok(json!({"ok": true}))
         }
         "tuner-hide" => {

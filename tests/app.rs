@@ -1967,3 +1967,27 @@ async fn member_overview_unchanged() {
     let o = b.state().await.to_string();
     assert!(!o.contains("\"spare\""), "{o}");
 }
+
+/// "Do it" waits on Ollama; other buttons must not wait behind it.
+#[tokio::test]
+async fn tuner_do_does_not_hold_the_app_lock() {
+    use std::sync::atomic::Ordering;
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let (_a, b) = joined_app(&fb).await;
+    fb.fb.get_delay_ms.store(1500, Ordering::SeqCst);
+    let slow = b.act("tuner-do", json!({"id": "unload:nothing"}));
+    let quick = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let t = std::time::Instant::now();
+        let r = b.act("tuner-hide", json!({"id": "limit:1"})).await;
+        (r.0, t.elapsed())
+    };
+    let (slow, (status, took)) = tokio::join!(slow, quick);
+    assert_eq!(slow.0, 400, "a stale card gets its plain message");
+    assert_eq!(status, 200);
+    assert!(
+        took < std::time::Duration::from_millis(700),
+        "another action waited {took:?} behind Do it"
+    );
+}
