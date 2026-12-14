@@ -1898,3 +1898,72 @@ async fn mode_switch_persists() {
     assert_eq!(s, 400);
     assert!(v["error"].as_str().unwrap().contains("out of date"), "{v}");
 }
+
+// ---- tuner-09: Pool tab, owner view --------------------------------------------------
+
+/// The owner's row for the joined machine, once the pool has polled it in `mode`.
+async fn tuner_row(a: &AppProc, b: &AppProc, mode: &str) -> Value {
+    b.ok("tuner-mode", json!({"mode": mode})).await;
+    until(20, "pool sees the mode", async || {
+        a.state().await["pool"]["members"][0]["tuner"]["mode"] == mode
+    })
+    .await;
+    a.state().await["pool"]["members"][0]["tuner"].clone()
+}
+
+#[tokio::test]
+async fn owner_sees_tuner_rows() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let (a, b) = joined_app(&fb).await;
+    let t = tuner_row(&a, &b, "auto").await;
+    assert_eq!(t["reporting"], true, "{t}");
+    assert_eq!(t["ceiling"], 1);
+    assert_eq!(t["limit"], 1);
+    assert!(
+        t["spare"]
+            .as_f64()
+            .is_some_and(|s| (0.0..=1.0).contains(&s)),
+        "{t}"
+    );
+    assert!(t["loaded"].is_array(), "{t}");
+}
+
+#[tokio::test]
+async fn owner_never_sees_member_log() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let (a, b) = joined_app(&fb).await;
+    let t = tuner_row(&a, &b, "suggest").await;
+    let keys: Vec<&String> = t.as_object().unwrap().keys().collect();
+    for k in ["log", "advice", "last_action", "advice_count"] {
+        assert!(!keys.iter().any(|x| x.as_str() == k), "{k} leaked: {t}");
+    }
+    let row = a.state().await["pool"]["members"][0].to_string();
+    assert!(
+        !row.contains("\"log\"") && !row.contains("\"advice\""),
+        "{row}"
+    );
+}
+
+#[tokio::test]
+async fn off_shows_mode_only() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let (a, b) = joined_app(&fb).await;
+    let t = tuner_row(&a, &b, "off").await;
+    assert_eq!(t, json!({"reporting": true, "mode": "off"}));
+}
+
+#[tokio::test]
+async fn member_overview_unchanged() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let (a, b) = joined_app(&fb).await;
+    tuner_row(&a, &b, "auto").await;
+    let text = a.state().await["pool"]["members"].to_string();
+    assert!(text.contains("tuner"));
+    // the machines a member sees carry no tuner detail
+    let o = b.state().await.to_string();
+    assert!(!o.contains("\"spare\""), "{o}");
+}

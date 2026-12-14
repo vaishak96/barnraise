@@ -255,13 +255,15 @@ function poolView(v) {
     today.append(h('span', {}, 'Today: '), h('b', {}, rq), ' requests, ', h('b', {}, tk), ' tokens');
     live.textContent = '';
     live.append(feed('pool', p.activity || [], a => `${clock(a.ts)}  ${a.key} \u2192 ${a.machine} \u00b7 ${a.tokens} tokens \u00b7 ${secs(a.ms)}`));
+    const tunerCell = t => !t || !t.reporting ? 'not reporting' : t.mode === 'off' ? 'off'
+      : `${t.mode}: ${t.limit} of ${t.ceiling} at once, ${Math.round(t.spare * 100)}% spare, ${t.loaded.length} loaded`;
     mem.textContent = '';
-    mem.append(p.members.length ? table(['machine', 'state', 'yours?', 'busy now', 'reply time', 'work done', 'models', ''],
+    mem.append(p.members.length ? table(['machine', 'state', 'yours?', 'busy now', 'reply time', 'work done', 'models', 'tuner', ''],
       p.members.map(m => [h('span', { class: m.accepting ? 'on' : 'off' }, m.name),
         m.accepting ? 'accepting' : (m.healthy ? 'refusing: ' + m.reason : 'down: ' + m.reason),
         m.own ? 'yes' : 'no', [bar(m.in_flight, m.max_concurrent), ` ${m.in_flight}/${m.max_concurrent}`],
         m.latency_ms == null ? '-' : m.latency_ms + ' ms', `${m.served.requests} ${m.served.requests === 1 ? 'request' : 'requests'}, ${m.served.tokens} tokens`,
-        m.models.join(', '), btn('Remove', () => sure(`Remove the machine "${m.name}" from the pool? It stops serving at once and needs a new join code to come back. Its past usage stays in the totals.`, 'Yes, remove it', () => call('member-remove', { name: m.name })))]))
+        m.models.join(', '), tunerCell(m.tuner), btn('Remove', () => sure(`Remove the machine "${m.name}" from the pool? It stops serving at once and needs a new join code to come back. Its past usage stays in the totals.`, 'Yes, remove it', () => call('member-remove', { name: m.name })))]))
       : h('div', { class: 'dim' }, 'No machines yet. Go to Invite and send the code to a friend.'));
     statBox.textContent = '';
     const st = p.stats || [];

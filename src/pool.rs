@@ -327,6 +327,27 @@ fn view_of(s: &MemberState, model: &str, busy: usize) -> crate::balance::Machine
     machine_view("", s, Some(model), busy)
 }
 
+/// What the owner sees of a member's tuner: its mode and numbers, never its advice or log.
+/// An agent that predates the tuner is "not reporting"; one with the tuner Off shows only that.
+fn tuner_row(s: &MemberState) -> Value {
+    use crate::tune::Mode;
+    match s.info.tuner_mode {
+        None => json!({"reporting": false}),
+        Some(Mode::Off) => json!({"reporting": true, "mode": "off"}),
+        Some(mode) => {
+            let view = machine_view("", s, None, s.in_flight.max(s.info.in_flight));
+            let spare = view
+                .models
+                .first()
+                .map(|m| crate::balance::spare(&view, &m.name, &Default::default()))
+                .unwrap_or(0.0);
+            json!({"reporting": true, "mode": mode, "limit": s.info.limit(),
+                   "ceiling": s.info.max_concurrent, "spare": (spare * 100.0).round() / 100.0,
+                   "loaded": s.info.loaded})
+        }
+    }
+}
+
 /// A machine as `balance` sees it: all its listed models, or only `only`.
 fn machine_view(
     name: &str,
@@ -1285,7 +1306,7 @@ impl Pool {
                 json!({"name": m.name, "url": m.url, "own": m.own, "healthy": s.healthy,
                     "accepting": i.accepting && s.healthy, "reason": reason, "models": i.models,
                     "loaded": i.loaded, "in_flight": s.in_flight.max(i.in_flight),
-                    "max_concurrent": i.max_concurrent, "via": if m.url == "tunnel" { "tunnel" } else { "dial" },
+                    "max_concurrent": i.max_concurrent, "tuner": tuner_row(s), "via": if m.url == "tunnel" { "tunnel" } else { "dial" },
                     "tunnel_up": tunnels.contains(&m.name),
                     "latency_ms": s.ttfb.map(|l| (l * 1000.0).round() as i64),
                     "tokens_per_s": s.tps.map(|t| (t * 10.0).round() / 10.0),
@@ -2725,6 +2746,14 @@ mod tests {
             .limit(),
             4
         );
+    }
+
+    #[test]
+    fn old_agent_not_reporting() {
+        let mut s = MemberState::default();
+        assert_eq!(tuner_row(&s), json!({"reporting": false}));
+        s.info.tuner_mode = Some(crate::tune::Mode::Off);
+        assert_eq!(tuner_row(&s), json!({"reporting": true, "mode": "off"}));
     }
 
     #[test]

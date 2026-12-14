@@ -1,6 +1,6 @@
 # tuner-09 Owner Pool tab: tuner row per machine
 
-Size S (1 d) | Depends on: tuner-06, tuner-08 | Status: todo
+Size S (1 d) | Depends on: tuner-06, tuner-08 | Status: done
 
 ## Why
 The owner needs to see what the tuner does across the pool without changing members' settings.
