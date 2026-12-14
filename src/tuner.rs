@@ -6,7 +6,7 @@ use crate::backend::{Backend, LoadedModel};
 use crate::fit::KvShape;
 use crate::tune::{
     Act, Advice, Hint, History, Installed, KeepAlive, Loaded, MemFacts, Mode, Os, OwnerState, Plan,
-    Sample, TuneCfg, TuneInput, decide, gate,
+    Sample, TuneCfg, TuneInput, decide, gate, swapping,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -287,6 +287,8 @@ struct State {
     /// Models with a keep-alive call on its way, and the last value sent to each with its time.
     ka_in_flight: HashSet<String>,
     ka_sent: HashMap<String, (u32, f64)>,
+    /// Memory is over the swapping line at the last tick: an idle model may go at once.
+    swapping: bool,
     /// The tuner is on (not Off) as of the last tick or mode change.
     active: bool,
     plan: Plan,
@@ -333,6 +335,7 @@ impl<P: Ps> Tuner<P> {
                 kept: HashMap::new(),
                 ka_in_flight: HashSet::new(),
                 ka_sent: HashMap::new(),
+                swapping: false,
                 active: false,
                 plan: Plan::none(1),
                 loaded_view: vec![],
@@ -427,7 +430,7 @@ impl<P: Ps> Tuner<P> {
                 if st.in_flight.get(m).copied().unwrap_or(0) > 0 {
                     return Err(format!("{m} is in use right now, so it stays loaded."));
                 }
-                if st.last_used.get(m).is_some_and(|t| now - t < UNLOAD_IDLE_S) {
+                if !st.swapping && st.last_used.get(m).is_some_and(|t| now - t < UNLOAD_IDLE_S) {
                     return Err(format!("{m} was used a moment ago, so it stays loaded."));
                 }
                 if !st.tight {
@@ -765,6 +768,7 @@ impl<P: Ps> Tuner<P> {
             now,
         );
         st.tight = d.tight;
+        st.swapping = swapping(&env.mem, &cfg);
         let plan = gate(d.clone(), env.mode, &env.owner);
         // the limit moves one step a minute, but down to 1 at once when memory is short. In Auto
         // the limit in force is the gated one (the ceiling while the owner's switches stop the

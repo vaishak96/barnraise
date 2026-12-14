@@ -165,6 +165,10 @@ pub struct TuneCfg {
     pub keep_alive_min_s: f64,
     pub keep_alive_max_s: f64,
     pub keep_alive_tight_s: f64,
+    /// Above this share of memory in use, keep-alive is never lengthened (the tight value applies).
+    pub busy_mem_frac: f64,
+    /// Above this share of memory in use the machine swaps.
+    pub swap_mem_frac: f64,
     pub keep_hot_s: f64,
     pub keep_alive_min_requests: usize,
     pub idle_unload_s: f64,
@@ -193,6 +197,8 @@ impl Default for TuneCfg {
             keep_alive_min_s: 300.0,
             keep_alive_max_s: 3600.0,
             keep_alive_tight_s: 120.0,
+            busy_mem_frac: 0.9,
+            swap_mem_frac: 0.97,
             keep_hot_s: 1800.0,
             keep_alive_min_requests: 3,
             idle_unload_s: 60.0,
@@ -287,6 +293,22 @@ fn reserve(mem: &MemFacts, cfg: &TuneCfg) -> u64 {
         (cfg.reserve_min_unified, cfg.reserve_frac_unified)
     };
     floor.max((mem.total.unwrap_or(0) as f64 * frac) as u64)
+}
+
+/// More than `swap_mem_frac` of memory is in use: the machine is swapping, every request runs far
+/// slower, and an idle model goes at once rather than after a minute.
+pub fn swapping(mem: &MemFacts, cfg: &TuneCfg) -> bool {
+    match (mem.total, mem.free) {
+        (Some(t), Some(f)) if t > 0 => 1.0 - f as f64 / t as f64 > cfg.swap_mem_frac,
+        _ => false,
+    }
+}
+
+/// More than `busy_mem_frac` of the memory models live in is in use.
+fn busy_memory(i: &TuneInput, free: u64) -> bool {
+    i.mem
+        .total
+        .is_some_and(|t| t > 0 && 1.0 - free as f64 / t as f64 > i.cfg.busy_mem_frac)
 }
 
 fn median(v: &mut [f64]) -> f64 {
@@ -469,7 +491,7 @@ fn unload_choice(i: &TuneInput, now: f64, free: u64, reserve: u64) -> Option<Str
         .filter(|m| m.in_flight == 0 && m.served_by_barnraise && !kept(&m.name))
         .filter(|m| free.saturating_add(m.size) as f64 >= reserve as f64 * i.cfg.hysteresis)
         .filter_map(|m| Some((m, m.last_used?)))
-        .filter(|(_, used)| now - used >= i.cfg.idle_unload_s)
+        .filter(|(_, used)| swapping(&i.mem, i.cfg) || now - used >= i.cfg.idle_unload_s)
         .min_by(|(a, ua), (b, ub)| {
             ua.total_cmp(ub)
                 .then(b.size.cmp(&a.size))
@@ -629,7 +651,7 @@ pub fn decide(i: &TuneInput, now: f64) -> Decision {
     };
     Decision {
         limit,
-        keep_alive: keep_alives(i, &recent, now, tight, &preload),
+        keep_alive: keep_alives(i, &recent, now, tight || busy_memory(i, free), &preload),
         unload,
         preload,
         advice: notes,
@@ -1052,6 +1074,67 @@ mod tests {
             "the tuner does nothing on memory it cannot see: {:?}",
             r.decide().keep_alive
         );
+    }
+
+    #[test]
+    fn busy_memory_never_lengthens_keep_alive() {
+        let keep = |free: u64| {
+            let mut r = Rig::new(free);
+            // a small reserve, so that tight does not already cover it
+            (r.cfg.reserve_min_unified, r.cfg.reserve_frac_unified) = (0, 0.01);
+            for k in 0..4 {
+                r.history.push(
+                    Sample {
+                        model: "m".into(),
+                        at: 100.0 + 400.0 * f64::from(k),
+                        ctx_tokens: 100,
+                        ttfb: 0.5,
+                        tps: 20.0,
+                        in_flight: 1,
+                        wait_s: 0.0,
+                    },
+                    1000.0,
+                );
+            }
+            r.decide().keep_alive
+        };
+        // 16 GiB, 8 GiB free: gaps say 800 s, and that stands
+        assert_eq!(keep(8 * GIB), vec![("m".to_string(), KeepAlive::Secs(800))]);
+        // 85% used is allowed; 95% used gets the tight value
+        assert_eq!(
+            keep(MEM16 * 15 / 100),
+            vec![("m".to_string(), KeepAlive::Secs(800))]
+        );
+        assert_eq!(
+            keep(MEM16 * 5 / 100),
+            vec![("m".to_string(), KeepAlive::Secs(120))]
+        );
+    }
+
+    #[test]
+    fn swapping_frees_an_idle_model_at_once() {
+        let m = |n: &str, last| Loaded {
+            name: n.into(),
+            size: 4 * GIB,
+            size_vram: Some(4 * GIB),
+            context_length: None,
+            expires_at: None,
+            in_flight: 0,
+            last_used: Some(last),
+            served_by_barnraise: true,
+        };
+        // 1.5% free of 16 GiB: tight and swapping; "a" was used 5 s ago, "b" is running
+        let mut r = Rig::new(MEM16 * 15 / 1000);
+        let mut b = m("b", 999.0);
+        b.in_flight = 1;
+        r.loaded = vec![m("a", 995.0), b];
+        assert_eq!(r.decide().unload, vec!["a".to_string()]);
+        // tight but not swapping (4% free): a model used 5 s ago stays
+        let mut t = Rig::new(MEM16 * 4 / 100);
+        t.loaded = vec![m("a", 995.0)];
+        assert!(t.decide().tight && t.decide().unload.is_empty());
+        t.loaded = vec![m("a", 900.0)];
+        assert_eq!(t.decide().unload, vec!["a".to_string()]);
     }
 
     #[test]

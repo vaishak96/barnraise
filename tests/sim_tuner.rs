@@ -75,6 +75,26 @@ fn squeeze_peak_memory_lower() {
     assert!(lower > 0, "the peak is lower in at least one seed");
 }
 
+/// Past 97% of RAM the machine swaps. The tuner may not make that worse than no tuner, in any
+/// scenario and seed, beyond the one tick (10 s in this simulation) it needs to see a spike that a
+/// request's own memory causes; before the idle-model rule let it act at once while swapping, one
+/// seed spent 55 s there.
+#[test]
+fn tuner_never_adds_time_past_97_percent_of_ram() {
+    const ONE_TICK_S: u64 = 10;
+    for sc in [Scenario::A, Scenario::B] {
+        for b in SEEDS {
+            let (no, yes) = both(b, sc);
+            assert!(
+                yes.thrash_s <= no.thrash_s + ONE_TICK_S,
+                "{sc:?} seed {b}: {} s past 97% of RAM with the tuner, {} s without",
+                yes.thrash_s,
+                no.thrash_s
+            );
+        }
+    }
+}
+
 #[test]
 fn safety_invariants() {
     for sc in [Scenario::A, Scenario::B] {
