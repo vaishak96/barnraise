@@ -35,8 +35,10 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [fix-07](fix-07-second-key-for-a-person.md) | A second Create key for gives a plain message | points-06 | S | done |
 | [fix-08](fix-08-refunds-in-the-audit-table.md) | Refunds are written to points_event | points-07 | S | done |
 | [fix-09](fix-09-hidden-gpu-shows-no-unified-memory.md) | A hidden GPU hides unified memory as no value | pod-02 | S | done |
+| [fix-10](fix-10-unused-invite-person-not-offered.md) | A member who never joined is not offered in Link to member | points-02 | S | done |
+| [fix-11](fix-11-own-invite-for-a-member-refused.md) | An own invite for someone who is not the owner is refused | points-01 | S | done |
 
-Total: pod 13.5 d, points 13.5 d, 27 d. The fix tickets (2026-12-14, from the end-to-end simulation report) add 4.5 d.
+Total: pod 13.5 d, points 13.5 d, 27 d. The fix tickets (2026-12-14, from the end-to-end simulation report) add 4.5 d; fix-10 and fix-11 (2026-12-14, founder decisions on the rest of bug 9) add 1 d.
 
 Founder decisions applied (final): Q29 no points when requester and serving machine belong to the same person, members earn from the owner's requests; Q30 `allow_pull` ("Allow the pool to download models here") on for new joins, off for older configs; Q31 owner key weight 4, free; Q32 hidden memory is treated like hidden disk.
 

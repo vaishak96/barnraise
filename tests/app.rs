@@ -1727,3 +1727,49 @@ async fn the_owner_key_cannot_be_linked_to_a_member() {
     // ann can still get a key of her own
     a.ok("key-create-for", json!({"person": "ann"})).await;
 }
+
+#[tokio::test]
+async fn a_member_who_never_joined_is_not_offered_in_the_link_menu() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let a = AppProc::start(free_port()).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": free_port()}),
+    )
+    .await;
+    // ann joins; ghost is invited and never shows up
+    let code = a.ok("invite", json!({"person": "ann"})).await["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    a.ok("invite", json!({"person": "ghost"})).await;
+    let b = AppProc::start(free_port()).await;
+    b.ok(
+        "join",
+        json!({"invite": code, "name": "ann-mac", "backend": fb.url(), "models": ["m1"]}),
+    )
+    .await;
+    until(20, "ann's machine in the pool", async || {
+        a.state().await["pool"]["members"]
+            .as_array()
+            .is_some_and(|m| !m.is_empty())
+    })
+    .await;
+    let machines = async |who: &str| {
+        let st = a.state().await;
+        let p = st["pool"]["people"].as_array().unwrap().iter().cloned();
+        let p = p.into_iter().find(|p| p["name"] == who).unwrap();
+        p["machines"].clone()
+    };
+    assert_eq!(
+        machines("ann").await,
+        1,
+        "the page lists members with machines"
+    );
+    assert_eq!(
+        machines("ghost").await,
+        0,
+        "no machine: the page hides them"
+    );
+}
