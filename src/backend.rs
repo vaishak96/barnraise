@@ -23,6 +23,9 @@ pub struct LoadedModel {
     pub size: u64,
     #[serde(default)]
     pub size_vram: u64,
+    /// Requests running on it now (filled in by the agent, not by Ollama).
+    #[serde(default)]
+    pub in_flight: u32,
     #[serde(default)]
     pub context_length: Option<u32>,
     /// Seconds since the Unix epoch when the model unloads if nothing asks for it.
@@ -41,6 +44,7 @@ impl LoadedModel {
             name: m["name"].as_str()?.to_string(),
             size: m["size"].as_u64().unwrap_or(0),
             size_vram: m["size_vram"].as_u64().unwrap_or(0),
+            in_flight: 0,
             context_length: m["context_length"]
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok()),

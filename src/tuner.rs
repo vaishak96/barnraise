@@ -281,6 +281,11 @@ impl<P: Ps> Tuner<P> {
         self.st().log.iter().rev().cloned().collect()
     }
 
+    /// Requests running now for `model`.
+    pub fn in_flight_of(&self, model: &str) -> u32 {
+        self.st().in_flight.get(model).copied().unwrap_or(0)
+    }
+
     /// Everything My machine shows, taken at once.
     pub fn snapshot(&self) -> Snapshot {
         let st = self.st();

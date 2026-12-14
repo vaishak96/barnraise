@@ -167,6 +167,7 @@ fn resident(name: &str) -> LoadedModel {
         name: name.into(),
         size: 4 * GIB,
         size_vram: 4 * GIB,
+        in_flight: 0,
         context_length: Some(4096),
         expires_at: None,
     }
@@ -492,6 +493,214 @@ async fn hide_24h() {
             .iter()
             .any(|x| x["id"] == "unload:m1"),
         "back after a day"
+    );
+    c.close().await;
+}
+
+// ---- tuner-08: the pool's hints -----------------------------------------------------------
+
+const FAR: f64 = 4_000_000_000.0;
+
+async fn send_hint(c: &Cluster, who: &str, kind: &str, model: &str) -> u16 {
+    let m = &c.members[who];
+    let body = json!({"hints": [{"model": model, "kind": kind, "until": now_ts() + 60.0}]});
+    raw(
+        m.port,
+        "POST",
+        "/barnraise/tune",
+        Some(&body),
+        &auth(&m.token()),
+    )
+    .await
+    .0
+}
+
+/// A cluster with one agent `a` in `mode` that has served m1 once, with room to spare.
+async fn served_cluster(mode: Mode, has: Vec<&'static str>) -> Cluster {
+    use_ports(8750);
+    let mut c = Cluster::new().await;
+    c.add_with(
+        "a",
+        AddOpts {
+            backend: BackendOpts {
+                has,
+                loaded: vec!["m1"],
+                ps: Some(vec![json!({"name": "m1", "size": 1_000_000_000u64, "size_vram": 1_000_000_000u64, "context_length": 4096})]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    c.refresh().await;
+    assert_eq!(c.chat().await.0, 200);
+    // the mode is set after the pool's first look, so no hint of its own is waiting
+    c.members["a"].agent.update_cfg(|cfg| cfg.tuner_mode = mode);
+    c
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hint_refused_in_off() {
+    let mut c = served_cluster(Mode::Off, vec!["m1"]).await;
+    assert_eq!(send_hint(&c, "a", "keep_hot", "m1").await, 403);
+    assert!(c.members["a"].agent.live_hints(now_ts()).is_empty());
+    c.members["a"].agent.tuner_set_mode(Mode::Suggest);
+    assert_eq!(send_hint(&c, "a", "keep_hot", "m1").await, 204);
+    assert_eq!(send_hint(&c, "a", "shout", "m1").await, 422, "unknown kind");
+    assert_eq!(
+        send_hint(&c, "a", "release", "bad name!").await,
+        422,
+        "bad model name"
+    );
+    let m = &c.members["a"];
+    assert_eq!(
+        raw(
+            m.port,
+            "POST",
+            "/barnraise/tune",
+            Some(&json!({"hints": 3})),
+            &auth(&m.token())
+        )
+        .await
+        .0,
+        422
+    );
+    assert_eq!(
+        raw(
+            m.port,
+            "POST",
+            "/barnraise/tune",
+            Some(&json!({"hints": []})),
+            &auth("nope")
+        )
+        .await
+        .0,
+        401
+    );
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hint_applied_in_auto() {
+    let mut c = served_cluster(Mode::Auto, vec!["m1"]).await;
+    assert_eq!(send_hint(&c, "a", "keep_hot", "m1").await, 204);
+    let a = c.members["a"].agent.clone();
+    // memory is fine: a keep-hot hint holds m1 for at least 30 minutes
+    a.tuner.tick(&a.tuner_env().await).await;
+    let env_now = env(now_ts() + 1.0, Mode::Auto, 8 * GIB);
+    let mut e = env_now;
+    e.hints = a.live_hints(now_ts());
+    a.tuner.tick(&e).await;
+    assert_eq!(a.tuner.keep_alive_for("m1"), Some(1800));
+    assert_eq!(c.chat().await.0, 200);
+    wait_for(|| !generate_calls(&c).is_empty()).await;
+    assert_eq!(
+        generate_calls(&c),
+        vec![json!({"model": "m1", "prompt": "", "keep_alive": 1800})]
+    );
+    // a hint lives for a minute: later, nothing is held
+    assert!(a.live_hints(now_ts() + 61.0).is_empty());
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hint_advice_in_suggest() {
+    let mut c = served_cluster(Mode::Suggest, vec!["m1"]).await;
+    assert_eq!(send_hint(&c, "a", "keep_hot", "m1").await, 204);
+    let a = c.members["a"].agent.clone();
+    let mut e = env(now_ts() + 1.0, Mode::Suggest, 8 * GIB);
+    e.hints = a.live_hints(now_ts());
+    a.tuner.tick(&e).await;
+    let advice = a.tuner_view()["advice"].clone();
+    assert!(
+        advice.as_array().unwrap().iter().any(|x| x["text"]
+            .as_str()
+            .unwrap()
+            .contains("Keep m1 loaded for 30 min")
+            && x["can_do"] == true),
+        "{advice}"
+    );
+    assert!(
+        generate_calls(&c).is_empty(),
+        "Suggest changes nothing by itself"
+    );
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hint_preloads_an_installed_model_in_auto() {
+    use barnraise::tune::Installed;
+    let mut c = served_cluster(Mode::Auto, vec!["m1", "m2"]).await;
+    assert_eq!(send_hint(&c, "a", "keep_hot", "m2").await, 204);
+    let a = c.members["a"].agent.clone();
+    let mut e = env(now_ts() + 1.0, Mode::Auto, 8 * GIB);
+    e.installed = vec![
+        Installed {
+            name: "m2".into(),
+            size: 2 * GIB,
+        },
+        Installed {
+            name: "m9".into(),
+            size: GIB,
+        },
+    ];
+    e.hints = a.live_hints(now_ts());
+    a.tuner.tick(&e).await;
+    assert_eq!(
+        generate_calls(&c),
+        vec![json!({"model": "m2", "prompt": "", "keep_alive": 1800})]
+    );
+    // a model that is not installed is never loaded, whatever the pool says
+    assert_eq!(send_hint(&c, "a", "keep_hot", "m9").await, 204);
+    e.now += 120.0;
+    e.hints = a.live_hints(now_ts());
+    e.installed.retain(|m| m.name != "m9");
+    a.tuner.tick(&e).await;
+    assert_eq!(generate_calls(&c).len(), 1);
+    let _ = FAR;
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pool_sends_release_to_auto_machines_only() {
+    use_ports(8750);
+    let mut c = Cluster::new().await;
+    for (name, mode) in [
+        ("auto", Mode::Auto),
+        ("off", Mode::Off),
+        ("sug", Mode::Suggest),
+    ] {
+        c.add_with(
+            name,
+            AddOpts {
+                backend: BackendOpts {
+                    loaded: vec!["m1"],
+                    ps: Some(vec![json!({"name": "m1", "size": 1_000_000_000u64, "size_vram": 1_000_000_000u64})]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        c.members[name]
+            .agent
+            .update_cfg(|cfg| cfg.tuner_mode = mode);
+    }
+    c.refresh().await; // the first look learns each mode
+    c.refresh().await; // the second sends hints
+    let hints = |n: &str| c.members[n].agent.live_hints(now_ts());
+    assert_eq!(
+        hints("auto")
+            .iter()
+            .map(|h| (h.model.as_str(), h.kind))
+            .collect::<Vec<_>>(),
+        vec![("m1", barnraise::tune::HintKind::Release)],
+        "m1 was never asked for: give the memory back"
+    );
+    assert!(hints("off").is_empty(), "never to an Off machine");
+    assert!(
+        hints("sug").is_empty(),
+        "Release is for machines that act on their own"
     );
     c.close().await;
 }

@@ -1,6 +1,6 @@
 # tuner-08 Pool hints: keep hot, release cold
 
-Size M (2 d) | Depends on: tuner-04, tuner-07 | Status: todo
+Size M (2 d) | Depends on: tuner-04, tuner-07 | Status: done
 
 ## Why
 Keep popular models loaded on enough machines and give back memory held by rarely used ones, across the pool.

@@ -44,7 +44,7 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [tuner-05](tuner-05-effective-limit.md) | Effective parallel limit replaces max concurrent at admission | tuner-02, tuner-04 | S | done |
 | [tuner-06](tuner-06-mode-switch-ui.md) | My machine: tuner mode switch, advice cards, what the tuner did | tuner-04, tuner-05 | M | done |
 | [tuner-07](tuner-07-spare-routing.md) | Placement prefers spare capacity | tuner-05 | M | done |
-| [tuner-08](tuner-08-pool-hints.md) | Pool hints: keep hot, release cold | tuner-04, tuner-07 | M | todo |
+| [tuner-08](tuner-08-pool-hints.md) | Pool hints: keep hot, release cold | tuner-04, tuner-07 | M | done |
 | [tuner-09](tuner-09-owner-pool-view.md) | Owner Pool tab: tuner row per machine | tuner-06, tuner-08 | S | todo |
 | [tuner-10](tuner-10-tuner-metrics.md) | Tuner metrics | tuner-04, tuner-08 | S | todo |
 | [tuner-11](tuner-11-tuner-simulation.md) | Simulation: before and after numbers, golden file (tuner) | tuner-03, tuner-07, tuner-08 | M | todo |

@@ -249,6 +249,8 @@ pub struct Agent {
     pub identity: Identity,
     /// The machine tuner: what it learned from this machine's requests and what it did.
     pub tuner: Tuner<OllamaPs>,
+    /// What the pool would like: kept by (model, kind), each valid for at most a minute.
+    hints: Mutex<Vec<tune::Hint>>,
     in_flight: Mutex<usize>,
     pub registered: AtomicBool,
     pub tunnel_up: AtomicBool,
@@ -302,6 +304,7 @@ impl Agent {
             idle_fn,
             now_fn,
             tuner: Tuner::new(OllamaPs(backend.clone())),
+            hints: Mutex::default(),
             backend,
             identity,
             in_flight: Mutex::new(0),
@@ -486,7 +489,10 @@ impl Agent {
                 } else if self.tuner_mode() == Mode::Off {
                     (self.backend.loaded(&c.names).await, vec![])
                 } else {
-                    let d = self.backend.loaded_detail().await;
+                    let mut d = self.backend.loaded_detail().await;
+                    for m in &mut d {
+                        m.in_flight = self.tuner.in_flight_of(&m.name);
+                    }
                     (d.iter().map(|m| m.name.clone()).collect(), d)
                 };
                 (c.names, loaded, c.sizes, c.shapes, detail)
@@ -507,10 +513,10 @@ impl Agent {
         if !ok {
             self.shard.stop(); // a machine that is paused, busy or outside its schedule leaves any shard
         }
-        let limit = self.limit();
+        let (limit, tuner_mode) = (self.limit(), self.tuner_mode());
         let c = lock(&self.cfg);
         json!({"name": c.name, "version": VERSION, "backend": self.backend.kind(), "models": models,
-               "loaded": loaded, "loaded_detail": detail, "model_bytes": sizes, "model_shapes": shapes, "allow_pull": c.allow_pull, "pull": self.pull_status(), "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent, "limit": limit,
+               "loaded": loaded, "loaded_detail": detail, "tuner_mode": tuner_mode, "model_bytes": sizes, "model_shapes": shapes, "allow_pull": c.allow_pull, "pull": self.pull_status(), "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent, "limit": limit,
                "accepting": ok, "reason": reason, "profile": shared_profile(&c),
                "primary_down_s": lock(&self.primary_down).map(|t| t.elapsed().as_secs_f64()),
                "shard": {"allowed": c.allow_shard, "mem_mb": c.shard_mem, "active": self.shard.active()}})
@@ -977,6 +983,7 @@ type S = State<Arc<Agent>>;
 pub fn router(agent: Arc<Agent>) -> Router {
     Router::new()
         .route("/barnraise/info", get(info))
+        .route("/barnraise/tune", post(tune_post))
         .route(
             "/barnraise/pull",
             get(pull_get).post(pull_post).delete(pull_delete),
@@ -1008,6 +1015,19 @@ async fn info(State(a): S, h: HeaderMap) -> ApiResult {
         return Err(ApiError::new(401, "agent token required"));
     }
     Ok(json_response(200, &a.info().await))
+}
+
+async fn tune_post(State(a): S, req: Request) -> ApiResult {
+    let (parts, body) = req.into_parts();
+    if !authed(&a, &parts.headers) {
+        return Err(ApiError::new(401, "agent token required"));
+    }
+    let raw = read_body(&parts.headers, body, 64 * 1024).await?;
+    a.take_hints(&raw)?;
+    Response::builder()
+        .status(204)
+        .body(Body::empty())
+        .map_err(|e| ApiError::new(500, e.to_string()))
 }
 
 async fn pull_get(State(a): S, h: HeaderMap) -> ApiResult {
@@ -1261,9 +1281,57 @@ impl Agent {
         self.tuner.do_advice(id, env).await
     }
 
+    /// The pool's hints that are still valid.
+    pub fn live_hints(&self, now: f64) -> Vec<tune::Hint> {
+        let mut h = lock(&self.hints);
+        h.retain(|x| x.until > now);
+        h.clone()
+    }
+
+    /// `POST /barnraise/tune`: remember what the pool would like. Refused when the tuner is Off.
+    /// A hint never lasts more than a minute and a repeated one replaces the old; the machine's own
+    /// rules decide whether anything happens.
+    fn take_hints(&self, body: &[u8]) -> Result<(), ApiError> {
+        if self.tuner_mode() == Mode::Off {
+            return Err(ApiError::new(403, "the machine tuner is off here"));
+        }
+        let bad = || ApiError::new(422, "hints: [{model, kind: keep_hot|release, until}]");
+        let v: Value = serde_json::from_slice(body).map_err(|_| bad())?;
+        let list = v["hints"].as_array().ok_or_else(bad)?;
+        let (now, name) = (now_ts(), lock(&self.cfg).name.clone());
+        let mut parsed = vec![];
+        for h in list {
+            let kind = match h["kind"].as_str() {
+                Some("keep_hot") => tune::HintKind::KeepHot,
+                Some("release") => tune::HintKind::Release,
+                _ => return Err(bad()),
+            };
+            let model = h["model"]
+                .as_str()
+                .filter(|m| valid_model_name(m))
+                .ok_or_else(bad)?;
+            let until = h["until"].as_f64().ok_or_else(bad)?;
+            parsed.push(tune::Hint {
+                machine: name.clone(),
+                model: model.into(),
+                kind,
+                until: until.min(now + 60.0),
+            });
+        }
+        let mut cur = lock(&self.hints);
+        cur.retain(|x| {
+            x.until > now
+                && !parsed
+                    .iter()
+                    .any(|p| p.model == x.model && p.kind == x.kind)
+        });
+        cur.extend(parsed);
+        Ok(())
+    }
+
     /// What the tuner needs to know now that it cannot find out itself.
     pub async fn tuner_env(&self) -> Env {
-        let c = self.cfg();
+        let (c, now) = (self.cfg(), now_ts());
         let blocked = self.blocked();
         let installed = match self.catalogue().await {
             Some(cat) => cat,
@@ -1278,7 +1346,7 @@ impl Agent {
         let unified = p.unified_memory == Some(true);
         let discrete = p.gpu.is_some() && !unified && p.vram_gb.is_some();
         Env {
-            now: now_ts(),
+            now,
             mode: self.tuner_mode(),
             owner: tune::OwnerState {
                 paused: matches!(blocked, Some(Block::Paused | Block::Left)),
@@ -1304,7 +1372,7 @@ impl Agent {
                 })
                 .collect(),
             shapes: installed.shapes,
-            hints: vec![],
+            hints: self.live_hints(now),
             os: match std::env::consts::OS {
                 "macos" => tune::Os::Mac,
                 "linux" => tune::Os::Linux,

@@ -114,6 +114,12 @@ pub struct Info {
     pub allow_pull: bool,
     #[serde(default)]
     pub pull: crate::agent::PullStatus,
+    /// What the machine has loaded, in detail; only from an agent whose tuner is not Off.
+    #[serde(default)]
+    pub loaded_detail: Vec<crate::backend::LoadedModel>,
+    /// The agent's tuner mode; absent from agents that predate the tuner (read as Off).
+    #[serde(default)]
+    pub tuner_mode: Option<crate::tune::Mode>,
 }
 
 /// In-memory, per-member dynamic state. Membership itself lives in SQLite.
@@ -129,6 +135,8 @@ pub struct MemberState {
     /// Smoothed generation speed, tokens per second.
     pub tps: Option<f64>,
     pub last_used: f64,
+    /// Pool clock of the last answer per model.
+    pub last_by_model: HashMap<String, f64>,
     pub last_error: String,
     /// Pool clock of the last good health check.
     pub last_seen: Option<f64>,
@@ -179,6 +187,8 @@ pub struct Pool {
     stop: Notify,
     pub announcement: Mutex<Option<discover::Announcement>>,
     pub(crate) pod: crate::pod_service::PodService,
+    /// What is asked for, and the hints the tuner sends to machines.
+    pub(crate) tuner: crate::tuner_service::TunerService,
     points: Points<PointsDb>,
     points_stats: PointsStats,
     /// The UTC day of the last points sweep.
@@ -293,13 +303,42 @@ pub struct Ranked {
     pub hold: bool,
 }
 
+/// The models a machine has loaded, in the detail its agent reported (names only from an older agent).
+fn loaded_facts(s: &MemberState) -> Vec<crate::balance::LoadedFact> {
+    let fact = |name: &str, size: u64, in_flight: u32| crate::balance::LoadedFact {
+        name: name.into(),
+        size,
+        in_flight,
+        last_request: s.last_by_model.get(name).copied(),
+    };
+    if s.info.loaded_detail.is_empty() {
+        s.info.loaded.iter().map(|n| fact(n, 0, 0)).collect()
+    } else {
+        s.info
+            .loaded_detail
+            .iter()
+            .map(|m| fact(&m.name, m.size, m.in_flight))
+            .collect()
+    }
+}
+
 /// The balance module's view of one machine for placing `model`, from what its agent reported.
 fn view_of(s: &MemberState, model: &str, busy: usize) -> crate::balance::MachineView {
+    machine_view("", s, Some(model), busy)
+}
+
+/// A machine as `balance` sees it: all its listed models, or only `only`.
+fn machine_view(
+    name: &str,
+    s: &MemberState,
+    only: Option<&str>,
+    busy: usize,
+) -> crate::balance::MachineView {
     let p = s.info.profile.as_ref();
     let bytes = |gb: Option<f64>| gb.map(|g| (g * GIB) as u64);
     crate::balance::MachineView {
-        name: String::new(),
-        mode: crate::tune::Mode::Suggest,
+        name: name.into(),
+        mode: s.info.tuner_mode.unwrap_or(crate::tune::Mode::Off),
         limit: s.info.limit().max(1),
         in_flight: busy as u32,
         mem: crate::tune::MemFacts {
@@ -308,12 +347,18 @@ fn view_of(s: &MemberState, model: &str, busy: usize) -> crate::balance::Machine
             unified: p.is_some_and(|p| p.unified_memory == Some(true)),
             discrete_gpu: p.is_some_and(|p| p.vram_gb.is_some()),
         },
-        loaded: s.info.loaded.clone(),
-        models: vec![crate::balance::ModelFact {
-            name: model.into(),
-            bytes: s.info.model_bytes.get(model).copied(),
-            shape: s.info.model_shapes.get(model).copied(),
-        }],
+        loaded: loaded_facts(s),
+        models: s
+            .info
+            .models
+            .iter()
+            .filter(|m| only.is_none_or(|o| o == m.as_str()))
+            .map(|m| crate::balance::ModelFact {
+                name: m.clone(),
+                bytes: s.info.model_bytes.get(m).copied(),
+                shape: s.info.model_shapes.get(m).copied(),
+            })
+            .collect(),
     }
 }
 
@@ -709,6 +754,7 @@ impl Pool {
             Arc::new(crate::pod_service::SystemClock),
         );
         Arc::new(Pool {
+            tuner: Default::default(),
             db,
             identity,
             guard: Guard::new(limits),
@@ -1009,7 +1055,35 @@ impl Pool {
             i.tunnels.retain(|k, _| names.contains(k.as_str()));
         }
         self.shard_health().await;
+        self.send_hints().await;
         self.dispatch(); // a member that came back may have room
+    }
+
+    /// Tell the machines what the pool would like them to keep or give back (the machine decides).
+    async fn send_hints(&self) {
+        let views: Vec<crate::balance::MachineView> = {
+            let inner = lock(&self.inner);
+            let mut v: Vec<_> = inner
+                .state
+                .iter()
+                .filter(|(_, s)| s.healthy)
+                .map(|(n, s)| machine_view(n, s, None, s.in_flight.max(s.info.in_flight)))
+                .collect();
+            v.sort_by(|a, b| a.name.cmp(&b.name));
+            v
+        };
+        if views.iter().all(|v| v.mode == crate::tune::Mode::Off) {
+            return;
+        }
+        let waiting: HashSet<String> = self
+            .queued_waits()
+            .into_iter()
+            .chain(self.pod.waits())
+            .map(|w| w.model)
+            .collect();
+        self.tuner
+            .run(&views, &waiting, &PoolSink(self), self.clock())
+            .await;
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -1270,6 +1344,11 @@ impl Pool {
 
     /// Generation speed: `tokens` produced in `secs`. Very short answers are too noisy to count.
     pub(crate) fn observe_tps(&self, name: &str, model: &str, tokens: i64, secs: f64) {
+        let now = self.clock();
+        self.with_state(name, |s| {
+            s.last_by_model.insert(model.to_string(), now);
+        });
+        self.tuner.record(now, model, secs);
         // an answer under 50 ms cannot be timed more finely: count it as 50 ms rather than not at all
         if tokens >= 8 && secs > 0.0 {
             let t = tokens as f64 / secs.max(0.05);
@@ -2531,6 +2610,38 @@ pub fn serve_api(
         Arc::new(PoolGate(pool.clone())),
         opts,
     ))
+}
+
+/// Production hint sink: `POST /barnraise/tune` over the pool's link to the agent.
+struct PoolSink<'a>(&'a Pool);
+
+impl crate::tuner_service::HintSink for PoolSink<'_> {
+    async fn send(&self, machine: &str, hints: &[crate::tune::Hint]) -> Result<(), String> {
+        let m = self.0.db.member(machine).ok_or("machine gone")?;
+        // hints carry pool-clock expiry; the agent gets "until" on the epoch clock
+        let (pool_now, epoch) = (self.0.clock(), now_ts());
+        let list: Vec<serde_json::Value> = hints
+            .iter()
+            .map(|h| {
+                serde_json::json!({"model": h.model, "kind": crate::tuner_service::kind_name(h.kind),
+                                   "until": epoch + (h.until - pool_now)})
+            })
+            .collect();
+        let body = serde_json::json!({"hints": list}).to_string();
+        let r = self
+            .0
+            .call(
+                &m,
+                hyper::Method::POST,
+                "/barnraise/tune",
+                link::full(body.into()),
+            )
+            .await?;
+        match r.status() {
+            204 => Ok(()),
+            code => Err(format!("the machine answered {code}")),
+        }
+    }
 }
 
 #[cfg(test)]

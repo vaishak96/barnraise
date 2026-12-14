@@ -32,4 +32,5 @@ pub mod standby;
 pub mod tls;
 pub mod tune;
 pub mod tuner;
+pub mod tuner_service;
 pub mod util;
