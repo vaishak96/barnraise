@@ -417,6 +417,13 @@ impl<P: Ps> Tuner<P> {
         if !o.models.iter().any(|x| x == "*" || *x == model) {
             return Err("That model is not in your shared list.".into());
         }
+        if let Act::KeepAlive(..) = act
+            && !self.st().loaded_view.iter().any(|m| m.name == model)
+        {
+            return Err(format!(
+                "{model} is not loaded, so there is nothing to keep; the tuner never loads a model for a keep-alive."
+            ));
+        }
         let (kind, text, run) = match &act {
             Act::Unload(m) => (
                 ActionKind::Unload,

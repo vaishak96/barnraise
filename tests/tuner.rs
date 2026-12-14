@@ -3,7 +3,7 @@
 mod common;
 
 use barnraise::backend::{Backend, LoadedModel};
-use barnraise::tune::{GIB, MemFacts, Mode, Os, OwnerState};
+use barnraise::tune::{GIB, MemFacts, Mode, Os, OwnerState, Sample};
 use barnraise::tuner::{ActionKind, Env, MemPs, PsCall, Tuner};
 use barnraise::util::{http_client, now_ts};
 use common::*;
@@ -259,6 +259,39 @@ async fn gated_limit_is_the_ceiling() {
             .await;
         assert_eq!(t.limit(4), 1);
     }
+}
+
+fn sample(model: &str, at: f64) -> Sample {
+    Sample {
+        model: model.into(),
+        at,
+        ctx_tokens: 100,
+        ttfb: 0.5,
+        tps: 20.0,
+        in_flight: 1,
+        wait_s: 0.0,
+    }
+}
+
+/// "Do it" on a keep-alive card sets the value on a loaded model, and never loads one that is not loaded.
+#[tokio::test]
+async fn keep_alive_do_never_loads() {
+    let t = Tuner::new(MemPs::with_loaded(vec![resident("a")]));
+    for m in ["a", "b"] {
+        t.begin(m, 50.0);
+        t.end(m, 51.0);
+        t.record(sample(m, 50.0));
+    }
+    let e = env(100.0, Mode::Suggest, TIGHT);
+    t.tick(&e).await;
+    let ids: Vec<_> = t.plan().advise.into_iter().map(|a| a.id).collect();
+    assert!(ids.contains(&"keep-alive:a:120".to_string()), "{ids:?}");
+    assert!(ids.contains(&"keep-alive:b:120".to_string()), "{ids:?}");
+    let err = t.do_advice("keep-alive:b:120", &e).await.unwrap_err();
+    assert!(err.contains("not loaded"), "{err}");
+    assert!(t.ps().calls().is_empty(), "{:?}", t.ps().calls());
+    t.do_advice("keep-alive:a:120", &e).await.unwrap();
+    assert_eq!(t.ps().calls(), vec![PsCall::Preload("a".into(), 120)]);
 }
 
 #[tokio::test]
