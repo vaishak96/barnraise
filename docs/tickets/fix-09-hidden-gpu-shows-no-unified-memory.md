@@ -1,6 +1,6 @@
 # fix-09 A hidden GPU hides unified memory as no value
 
-Size S (0.5 d) | Depends on: pod-02 | Status: todo
+Size S (0.5 d) | Depends on: pod-02 | Status: done
 
 ## Why
 Source: simulation report, bug 9 (first item). With the GPU switch off, My machine shows `unified_memory: false`, a value, where every other hidden fact is empty. The other two items of that bug (people rows that stay after an unused invite expires, and an own invite with a member name that creates an own machine for a non-owner) need a product decision and are not part of this ticket.

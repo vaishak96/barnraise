@@ -184,3 +184,4 @@ Sharded or split inference (spec 09 is unchanged); an "auto" model; automatic lo
 - Requests still waiting in the queue count as waits above the trigger, so a card can appear while the person is still waiting.
 - Load it also adds the model to the machine's own shared list when that list is explicit (not all models); `allow_pull` is the consent (fix-01). Without this a machine downloaded a model it never served.
 - A suggestion that was shown keeps its machine in later views as long as that machine can still take the model; the ranking by free memory and load only picks the first time (fix-06).
+- A hidden GPU also leaves `unified_memory` empty (it was `false`, which looked like a fact); a member that still sends a plain bool is read as before (fix-09). Not done, needs a decision: the people rows that stay after an unused invite expires, and an own invite that names a member other than the owner.

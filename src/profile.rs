@@ -25,7 +25,7 @@ pub struct Profile {
     pub vram_gb: Option<f64>,
     /// Apple Silicon: the GPU shares the machine's memory.
     #[serde(default)]
-    pub unified_memory: bool,
+    pub unified_memory: Option<bool>,
     /// `Some(true)` on mains power, `Some(false)` on battery, `None` when unknown (a desktop).
     #[serde(default)]
     pub on_ac: Option<bool>,
@@ -187,7 +187,7 @@ fn read_static() -> Profile {
         if let Some(brand) = run("sysctl", &["-n", "machdep.cpu.brand_string"]) {
             if brand.contains("Apple") {
                 p.gpu = Some(format!("{brand} (built-in)"));
-                p.unified_memory = true;
+                p.unified_memory = Some(true);
             }
             p.chip = Some(brand);
         }

@@ -215,7 +215,7 @@ pub fn shared_profile_of(
         p.free_gb = None;
     }
     if !sh.gpu {
-        (p.gpu, p.vram_gb, p.unified_memory) = (None, None, false);
+        (p.gpu, p.vram_gb, p.unified_memory) = (None, None, None);
     }
     if !sh.power {
         (p.on_ac, p.battery_pct) = (None, None);
@@ -1284,7 +1284,7 @@ mod tests {
             ram_gb: Some(32.0),
             gpu: Some("Apple M2 Pro (built-in)".into()),
             vram_gb: Some(16.0),
-            unified_memory: true,
+            unified_memory: Some(true),
             on_ac: Some(true),
             battery_pct: Some(80),
             free_gb: Some(20.0),
@@ -1296,6 +1296,18 @@ mod tests {
     #[test]
     fn a_config_without_a_share_block_shares_everything() {
         assert_eq!(shared_profile_of(&cfg(json!({})), full()), Some(full()));
+    }
+
+    #[test]
+    fn a_hidden_gpu_leaves_unified_memory_empty_not_false() {
+        let mut c = cfg(json!({}));
+        c.share.gpu = false;
+        let v = serde_json::to_value(shared_profile_of(&c, full())).unwrap();
+        assert!(v["unified_memory"].is_null(), "{v}");
+        assert!(v["gpu"].is_null() && v["vram_gb"].is_null());
+        // shown, it is the value
+        let v = serde_json::to_value(shared_profile_of(&cfg(json!({})), full())).unwrap();
+        assert_eq!(v["unified_memory"], true);
     }
 
     #[test]
@@ -1334,7 +1346,7 @@ mod tests {
                 Profile {
                     gpu: None,
                     vram_gb: None,
-                    unified_memory: false,
+                    unified_memory: None,
                     ..full()
                 },
             ),

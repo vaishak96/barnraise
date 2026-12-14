@@ -34,7 +34,7 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [fix-06](fix-06-suggestion-target-is-stable.md) | A shown suggestion keeps its machine | pod-04 | S | done |
 | [fix-07](fix-07-second-key-for-a-person.md) | A second Create key for gives a plain message | points-06 | S | done |
 | [fix-08](fix-08-refunds-in-the-audit-table.md) | Refunds are written to points_event | points-07 | S | done |
-| [fix-09](fix-09-hidden-gpu-shows-no-unified-memory.md) | A hidden GPU hides unified memory as no value | pod-02 | S | todo |
+| [fix-09](fix-09-hidden-gpu-shows-no-unified-memory.md) | A hidden GPU hides unified memory as no value | pod-02 | S | done |
 
 Total: pod 13.5 d, points 13.5 d, 27 d. The fix tickets (2026-12-14, from the end-to-end simulation report) add 4.5 d.
 
