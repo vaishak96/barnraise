@@ -276,9 +276,9 @@ function poolView(v) {
     models.textContent = '';
     models.append(Object.keys(by).length ? table(['model', 'machines that have it', 'ready to answer now'], Object.keys(by).sort().map(k => [k, by[k].n, by[k].w])) : h('div', { class: 'dim' }, 'No models yet. They appear when a machine joins and shares one.'));
     keys.textContent = '';
-    const free = (p.people || []).filter(x => !x.owner && !p.keys.some(k => !k.revoked && k.linked_to === x.name));
+    const free = (p.people || []).filter(x => !x.owner && x.machines > 0 && !p.keys.some(k => !k.revoked && k.linked_to === x.name));
     const who = k => k.owner ? 'Owner' : k.linked_to ? h('span', {}, k.linked_to, ' ', btn('Unlink', () => call('key-unlink', { key_id: k.id }))) : k.revoked ? '' : h('details', {}, h('summary', {}, 'Guest. Link to member'),
-      free.length ? free.map(x => btn(x.name, () => call('key-link', { key_id: k.id, person: x.name }))) : h('span', { class: 'dim' }, 'Every member already has a key.'));
+      free.length ? free.map(x => btn(x.name, () => call('key-link', { key_id: k.id, person: x.name }))) : h('span', { class: 'dim' }, 'Every member who has joined already has a key.'));
     const pts = k => k.points ? `${k.points.balance}` + (k.points.enabled ? '' : ' (off)') : '-';
     const row = k => [k.name, who(k), pts(k), k.tokens_today, k.requests_today,
       (k.daily_tokens ? k.daily_tokens + ' tokens' : 'no token limit') + ', ' + (k.daily_requests ? k.daily_requests + ' requests' : 'no request limit'),

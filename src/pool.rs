@@ -1173,7 +1173,17 @@ impl Pool {
             .collect();
         drop(inner);
         let (depths, total) = self.queue_view();
-        let people = serde_json::to_value(self.db.people()).unwrap_or(json!([]));
+        let counts = self.db.people_machines();
+        let people: Vec<Value> = self
+            .db
+            .people()
+            .into_iter()
+            .map(|p| {
+                let n = counts.get(&p.id).copied().unwrap_or(0);
+                json!({"id": p.id, "name": p.name, "owner": p.owner, "machines": n})
+            })
+            .collect();
+        let people = json!(people);
         let mut keys = serde_json::to_value(self.db.keys_with_usage()).unwrap_or(json!([]));
         for k in keys.as_array_mut().into_iter().flatten() {
             let d = depths.iter().find(|d| Some(d.key) == k["id"].as_i64());

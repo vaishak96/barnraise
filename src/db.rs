@@ -757,6 +757,19 @@ impl Db {
         .unwrap_or_default()
     }
 
+    /// How many machines each person has.
+    pub fn people_machines(&self) -> std::collections::HashMap<PersonId, i64> {
+        let c = self.c();
+        let Ok(mut st) = c.prepare(
+            "SELECT person_id, COUNT(*) FROM members WHERE person_id IS NOT NULL GROUP BY person_id",
+        ) else {
+            return Default::default();
+        };
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
     pub fn person_of_member(&self, machine: &str) -> Option<PersonId> {
         self.c()
             .query_row(
@@ -804,6 +817,11 @@ impl Db {
         own: bool,
         person: Option<&str>,
     ) -> R<String> {
+        if own && person.is_some() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "an own machine belongs to the owner: leave out the member name".into(),
+            ));
+        }
         let secret = new_secret("bri_");
         let now = now_ts();
         let c = self.c();
