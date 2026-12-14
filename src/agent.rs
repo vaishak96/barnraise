@@ -514,9 +514,11 @@ impl Agent {
             self.shard.stop(); // a machine that is paused, busy or outside its schedule leaves any shard
         }
         let (limit, tuner_mode) = (self.limit(), self.tuner_mode());
+        let tuner_stats =
+            (tuner_mode != Mode::Off).then(|| self.tuner.stats(self.cfg().max_concurrent.max(1)));
         let c = lock(&self.cfg);
         json!({"name": c.name, "version": VERSION, "backend": self.backend.kind(), "models": models,
-               "loaded": loaded, "loaded_detail": detail, "tuner_mode": tuner_mode, "model_bytes": sizes, "model_shapes": shapes, "allow_pull": c.allow_pull, "pull": self.pull_status(), "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent, "limit": limit,
+               "loaded": loaded, "loaded_detail": detail, "tuner_mode": tuner_mode, "tuner_stats": tuner_stats, "model_bytes": sizes, "model_shapes": shapes, "allow_pull": c.allow_pull, "pull": self.pull_status(), "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent, "limit": limit,
                "accepting": ok, "reason": reason, "profile": shared_profile(&c),
                "primary_down_s": lock(&self.primary_down).map(|t| t.elapsed().as_secs_f64()),
                "shard": {"allowed": c.allow_shard, "mem_mb": c.shard_mem, "active": self.shard.active()}})
@@ -1270,6 +1272,7 @@ impl Agent {
 
     /// "Not now": hide this advice for 24 hours (kept in the config, so a restart keeps it hidden).
     pub fn tuner_hide(&self, id: &str, now: f64) {
+        self.tuner.count_hidden(id);
         self.update_cfg(|c| {
             c.tuner_hidden.retain(|_, until| *until > now);
             c.tuner_hidden.insert(id.to_string(), now + 24.0 * 3600.0);

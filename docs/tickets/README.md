@@ -46,7 +46,7 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [tuner-07](tuner-07-spare-routing.md) | Placement prefers spare capacity | tuner-05 | M | done |
 | [tuner-08](tuner-08-pool-hints.md) | Pool hints: keep hot, release cold | tuner-04, tuner-07 | M | done |
 | [tuner-09](tuner-09-owner-pool-view.md) | Owner Pool tab: tuner row per machine | tuner-06, tuner-08 | S | done |
-| [tuner-10](tuner-10-tuner-metrics.md) | Tuner metrics | tuner-04, tuner-08 | S | todo |
+| [tuner-10](tuner-10-tuner-metrics.md) | Tuner metrics | tuner-04, tuner-08 | S | done |
 | [tuner-11](tuner-11-tuner-simulation.md) | Simulation: before and after numbers, golden file (tuner) | tuner-03, tuner-07, tuner-08 | M | todo |
 | [tuner-12](tuner-12-tuner-e2e-real.md) | E2E on fake backends, then one real-hardware run | tuner-09, tuner-10, tuner-11 | M | todo |
 | [tuner-13](tuner-13-tuner-docs.md) | Docs, glossary check, release note (tuner) | tuner-12 | S | todo |

@@ -704,3 +704,51 @@ async fn the_pool_sends_release_to_auto_machines_only() {
     );
     c.close().await;
 }
+
+// ---- tuner-10: metrics ------------------------------------------------------------
+
+fn count(t: &Tuner<MemPs>, kind: &str, label: &str) -> u64 {
+    t.stats(4)
+        .actions
+        .iter()
+        .find(|c| c.kind == kind && c.label == label)
+        .map_or(0, |c| c.n)
+}
+
+#[tokio::test]
+async fn tuner_actions_counted() {
+    let t = tuner_with_two_idle(MemPs::with_loaded(vec![resident("a"), resident("b")]));
+    t.tick(&env(100.0, Mode::Auto, TIGHT)).await;
+    assert_eq!(count(&t, "unload", "auto"), 1);
+    t.tick(&env(105.0, Mode::Auto, TIGHT)).await; // too soon: nothing new
+    assert_eq!(count(&t, "unload", "auto"), 1, "one action, one count");
+    assert_eq!(count(&t, "unload", "suggest"), 0);
+    assert!(t.stats(4).tight);
+    // a note is not an action
+    let all: u64 = t.stats(4).actions.iter().map(|c| c.n).sum();
+    assert_eq!(
+        all,
+        t.log()
+            .iter()
+            .filter(|a| a.kind != ActionKind::Note)
+            .count() as u64
+    );
+}
+
+#[tokio::test]
+async fn reload_counted() {
+    let t = tuner_with_two_idle(MemPs::with_loaded(vec![resident("a"), resident("b")]));
+    t.tick(&env(100.0, Mode::Auto, TIGHT)).await; // unloads a
+    t.begin("b", 150.0); // b was never unloaded
+    t.end("b", 151.0);
+    assert_eq!(t.stats(4).reloads, 0, "only the tuner's own unloads count");
+    t.begin("a", 400.0);
+    assert_eq!(t.stats(4).reloads, 1, "a was unloaded 300 s ago");
+    t.end("a", 401.0);
+    t.begin("a", 500.0);
+    assert_eq!(t.stats(4).reloads, 1, "counted once per unload");
+    // an unload long ago is not a wrong unload
+    t.tick(&env(131.0, Mode::Auto, TIGHT)).await; // unloads b
+    t.begin("b", 131.0 + 700.0);
+    assert_eq!(t.stats(4).reloads, 1, "after 10 min it was a fair call");
+}

@@ -120,6 +120,9 @@ pub struct Info {
     /// The agent's tuner mode; absent from agents that predate the tuner (read as Off).
     #[serde(default)]
     pub tuner_mode: Option<crate::tune::Mode>,
+    /// What the tuner has done, for metrics; absent when it is Off or the agent predates it.
+    #[serde(default)]
+    pub tuner_stats: Option<crate::tuner::TunerStats>,
 }
 
 /// In-memory, per-member dynamic state. Membership itself lives in SQLite.

@@ -9,7 +9,7 @@ use crate::tune::{
     Sample, TuneCfg, TuneInput, decide, gate,
 };
 use serde_json::json;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -205,7 +205,51 @@ pub struct Action {
     pub manual: bool,
 }
 
+/// A counter with its two labels (kind and mode, or advice kind and outcome).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Count {
+    pub kind: String,
+    pub label: String,
+    pub n: u64,
+}
+
+/// What the tuner did since the agent started, for the pool's metrics. Counts only, no model names.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TunerStats {
+    /// Actions by kind (limit, keep_alive, unload, preload) and the mode they ran in.
+    pub actions: Vec<Count>,
+    /// Advice cards by kind and outcome (shown, done, hidden).
+    pub advice: Vec<Count>,
+    /// Models requested again within 10 minutes of the tuner unloading them.
+    pub reloads: u64,
+    pub limit: usize,
+    pub tight: bool,
+}
+
+/// A model asked for this soon after the tuner unloaded it was a wrong unload.
+const RELOAD_WINDOW_S: f64 = 600.0;
+
+fn kind_label(k: ActionKind) -> Option<&'static str> {
+    match k {
+        ActionKind::Limit => Some("limit"),
+        ActionKind::KeepAlive => Some("keep_alive"),
+        ActionKind::Unload => Some("unload"),
+        ActionKind::Preload => Some("preload"),
+        ActionKind::Note => None,
+    }
+}
+
+/// "unload:a" is an `unload` card.
+fn card_kind(id: &str) -> &str {
+    id.split(':').next().unwrap_or(id)
+}
+
 struct State {
+    actions: BTreeMap<(&'static str, &'static str), u64>,
+    advice: BTreeMap<(String, &'static str), u64>,
+    seen_cards: HashSet<String>,
+    unloaded_at: HashMap<String, f64>,
+    reloads: u64,
     history: History,
     /// The limit the tuner would run: in force in Auto, only shown in Suggest.
     limit: usize,
@@ -245,6 +289,11 @@ impl<P: Ps> Tuner<P> {
             ps,
             cfg: TuneCfg::default(),
             st: Mutex::new(State {
+                actions: BTreeMap::new(),
+                advice: BTreeMap::new(),
+                seen_cards: HashSet::new(),
+                unloaded_at: HashMap::new(),
+                reloads: 0,
                 history: History::default(),
                 limit: usize::MAX,
                 tight: false,
@@ -284,6 +333,36 @@ impl<P: Ps> Tuner<P> {
     /// Requests running now for `model`.
     pub fn in_flight_of(&self, model: &str) -> u32 {
         self.st().in_flight.get(model).copied().unwrap_or(0)
+    }
+
+    /// The counters for the pool's metrics.
+    pub fn stats(&self, ceiling: usize) -> TunerStats {
+        let st = self.st();
+        let count = |k: &str, l: &str, n: &u64| Count {
+            kind: k.into(),
+            label: l.into(),
+            n: *n,
+        };
+        TunerStats {
+            actions: st
+                .actions
+                .iter()
+                .map(|((k, m), n)| count(k, m, n))
+                .collect(),
+            advice: st.advice.iter().map(|((k, o), n)| count(k, o, n)).collect(),
+            reloads: st.reloads,
+            limit: st.limit.min(ceiling).max(1),
+            tight: st.tight,
+        }
+    }
+
+    /// A person pressed "Not now" on a card.
+    pub fn count_hidden(&self, id: &str) {
+        *self
+            .st()
+            .advice
+            .entry((card_kind(id).into(), "hidden"))
+            .or_default() += 1;
     }
 
     /// Everything My machine shows, taken at once.
@@ -355,12 +434,18 @@ impl<P: Ps> Tuner<P> {
             },
         );
         st.plan.advise.retain(|a| a.id != id);
+        *st.advice.entry((card_kind(id).into(), "done")).or_default() += 1;
         Ok(())
     }
 
     /// A request for `model` starts.
     pub fn begin(&self, model: &str, now: f64) {
         let mut st = self.st();
+        if let Some(at) = st.unloaded_at.remove(model)
+            && now - at <= RELOAD_WINDOW_S
+        {
+            st.reloads += 1;
+        }
         *st.in_flight.entry(model.into()).or_default() += 1;
         st.served.insert(model.into(), now);
         st.last_used.insert(model.into(), now);
@@ -409,6 +494,14 @@ impl<P: Ps> Tuner<P> {
     }
 
     fn push(st: &mut State, a: Action) {
+        if let Some(k) = kind_label(a.kind) {
+            *st.actions.entry((k, a.mode.name())).or_default() += 1;
+            if a.kind == ActionKind::Unload
+                && let Some(m) = &a.model
+            {
+                st.unloaded_at.insert(m.clone(), a.at);
+            }
+        }
         if st.log.len() >= LOG_MAX {
             st.log.pop_front();
         }
@@ -486,7 +579,21 @@ impl<P: Ps> Tuner<P> {
                 },
             );
         }
+        Self::count_shown(&mut st, &plan);
         st.plan = plan;
+    }
+
+    /// Each card counts once as shown, however many ticks keep it up.
+    fn count_shown(st: &mut State, plan: &Plan) {
+        st.seen_cards
+            .retain(|id| plan.advise.iter().any(|a| &a.id == id));
+        for a in &plan.advise {
+            if st.seen_cards.insert(a.id.clone()) {
+                *st.advice
+                    .entry((card_kind(&a.id).into(), "shown"))
+                    .or_default() += 1;
+            }
+        }
     }
 
     /// The synchronous half of a tick: decide, gate, update the state, list what to send.

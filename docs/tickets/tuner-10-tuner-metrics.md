@@ -1,6 +1,6 @@
 # tuner-10 Tuner metrics
 
-Size S (1 d) | Depends on: tuner-04, tuner-08 | Status: todo
+Size S (1 d) | Depends on: tuner-04, tuner-08 | Status: done
 
 ## Why
 Show what the tuner did and whether it hurt (reloads).

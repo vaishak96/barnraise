@@ -310,3 +310,46 @@ async fn a_revoked_key_keeps_its_counters() {
     );
     c.close().await;
 }
+
+// ---- tuner-10 --------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gauge_removed_on_leave() {
+    use_ports(8750);
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    c.add("b").await;
+    c.refresh().await;
+    c.members["a"]
+        .agent
+        .tuner_hide("limit:2", barnraise::util::now_ts());
+    c.refresh().await;
+    *c.pool.metrics_token.lock().unwrap() = "bra_metrics_test".into();
+    let t = scrape(&c, Some("bra_metrics_test")).await.1;
+    assert_exposition(&t);
+    for m in ["a", "b"] {
+        assert_eq!(
+            metric(&t, &format!("barnraise_tuner_limit{{member=\"{m}\"}}")),
+            2.0,
+            "{t}"
+        );
+        assert_eq!(
+            metric(&t, &format!("barnraise_tuner_tight{{member=\"{m}\"}}")),
+            0.0
+        );
+    }
+    assert_eq!(
+        metric(
+            &t,
+            "barnraise_tuner_advice_total{kind=\"limit\",outcome=\"hidden\"}"
+        ),
+        1.0,
+        "{t}"
+    );
+    assert!(!t.contains("m1"), "no model name in tuner labels");
+    c.pool.db.remove_member("b");
+    let t = scrape(&c, Some("bra_metrics_test")).await.1;
+    assert!(!t.contains("barnraise_tuner_limit{member=\"b\"}"), "{t}");
+    assert!(t.contains("barnraise_tuner_limit{member=\"a\"}"));
+    c.close().await;
+}

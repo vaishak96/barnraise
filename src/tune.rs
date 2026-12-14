@@ -17,6 +17,16 @@ pub enum Mode {
     Auto,
 }
 
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Off => "off",
+            Mode::Suggest => "suggest",
+            Mode::Auto => "auto",
+        }
+    }
+}
+
 /// Memory of the place models live in: VRAM on a discrete GPU, else system memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MemFacts {
