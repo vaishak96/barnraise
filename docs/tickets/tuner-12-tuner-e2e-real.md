@@ -6,7 +6,7 @@ Size M (1.5 d) | Depends on: tuner-09, tuner-10, tuner-11 | Status: todo
 End-to-end behaviour on the wire, then confirmation on real Ollama (founder Q7).
 
 ## Scope
-- `tests/tuner.rs` (ports 8750-8759): pool, 4 agents, fake Ollama with detailed `/api/ps`, `keep_alive` recording, `/api/generate` unload; covers modes, ceiling, one unload under pressure, hints, no `options` on the wire.
+- `tests/tuner.rs` (ports 8750-8759): pool, 4 agents, fake Ollama with detailed `/api/ps`, `keep_alive` recording, `/api/generate` unload; covers modes, ceiling, one unload under pressure, one pre-load on a hint in Auto, hints, no `options` on the wire.
 - `#[ignore]` `BARNRAISE_E2E_OLLAMA=1` on this Mac (Ollama 0.34.0): a script of ~30 small requests twice (tuner Off, then Auto), prints wait, requests per minute, memory (`/api/ps` sizes); asserts nothing reloads that the tuner did not unload.
 
 ## Out of scope

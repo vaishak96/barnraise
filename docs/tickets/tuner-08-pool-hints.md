@@ -17,6 +17,7 @@ Loading a model nobody asked for; downloads.
 
 ## Acceptance criteria
 1. `copies_wanted = clamp(ceil(per_min x service_s / 60 / (0.7 x mean_limit)), 1, 3)`; fewer loaded copies gives `KeepHot` to holders.
+1b. If copies are still short, `KeepHot` also goes to Auto machines that list the model, have it unloaded and the most `spare`, one per poll (the agent decides whether it pre-loads; founder answer 1).
 2. A model with no request in 30 min and loaded on an Auto machine gets `Release`.
 3. A waiting model that is installed but does not fit on a machine gets `Release` for that machine's idle cold models when that makes it fit; never for one with in-flight work.
 4. No hint for Off machines, for models not listed there, or ever as a download.
@@ -30,4 +31,4 @@ Loading a model nobody asked for; downloads.
 tuner-04, tuner-07. Spec: [16 machine tuner](../specs/16-machine-tuner.md).
 
 ## Risks
-- Open question 1 (no pre-loading) limits criterion 1 to extending keep-alive; check in tuner-11 that this is enough.
+- Pre-loading is allowed (founder answer 1) but only through `decide`: a wrong hint costs a load, so tuner-11 counts pre-loads and reloads.

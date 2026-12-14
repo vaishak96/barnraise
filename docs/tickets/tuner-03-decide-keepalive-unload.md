@@ -6,11 +6,11 @@ Size M (1.5 d) | Depends on: tuner-02 | Status: todo
 Keep popular models loaded and free memory from idle ones, without any model option.
 
 ## Scope
-- Extend `tune::decide`: keep-alive per model, unload choice, advice for tight memory with nothing to unload and for KV/flash attention/context settings.
+- Extend `tune::decide`: keep-alive per model, unload choice, pre-load choice (founder answer 1), advice for tight memory with nothing to unload and for KV/flash attention/context settings.
 - `History` ring type (200 entries, 60 min).
 
 ## Out of scope
-Applying the plan (tuner-04); pool hints beyond reading them from `TuneInput.hints` (tuner-08 produces them).
+Applying the plan and sending the pre-load request (tuner-04); pool hints beyond reading them from `TuneInput.hints` (tuner-08 produces them).
 
 ## Interface
 As spec 16 module 1; `KeepAlive::{Default, Secs(u32)}`.
@@ -21,10 +21,11 @@ As spec 16 module 1; `KeepAlive::{Default, Secs(u32)}`.
 3. Unload only when tight; candidate is idle, unused 60 s or more, served by barnraise in 24 h, in the owner's list; least recently used, ties largest; at most one; none with in-flight work.
 4. A model outside barnraise's use is never in the output.
 5. Nothing to unload while tight gives the "other programs use memory" advice.
-6. Same input and now give the same output on repeated calls and shuffled inputs.
+6. Pre-load: only the model of a `KeepHot` hint that is installed, in the owner's list, not loaded, not tight, with `free - need >= reserve`; at most one; never when memory is hidden.
+7. Same input and now give the same output on repeated calls and shuffled inputs.
 
 ## Test plan (write first)
-`keepalive_from_gaps`, `keepalive_tight_and_hints`, `unload_choice_order`, `unload_never_in_flight`, `unload_never_foreign_model`, `tight_without_candidate_advises`, `deterministic_under_shuffle`; all in `src/tune.rs` tests.
+`keepalive_from_gaps`, `keepalive_tight_and_hints`, `unload_choice_order`, `unload_never_in_flight`, `unload_never_foreign_model`, `tight_without_candidate_advises`, `preload_rules`, `deterministic_under_shuffle`; all in `src/tune.rs` tests.
 
 ## Dependencies
 tuner-02. Spec: [16 machine tuner](../specs/16-machine-tuner.md).

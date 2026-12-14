@@ -19,7 +19,7 @@ Owner pool view (tuner-09).
 ## Acceptance criteria
 1. Default for a config without the field is Suggest; a non-Ollama backend shows Off with the reason.
 2. Changing mode writes `agent.json` and takes effect on the next tick.
-3. "Do it" runs only actions `gate` allows in Auto and logs them as manual.
+3. "Do it" (shown in Suggest, founder answer 2) runs only actions `gate` allows in Auto (limit, keep-alive, one unload, one pre-load) and logs them as manual.
 4. "Not now" hides that advice for 24 h across restarts.
 5. Texts use glossary words (no "max concurrent" in user-facing text).
 
