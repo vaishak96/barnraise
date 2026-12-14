@@ -1144,6 +1144,17 @@ impl Db {
             .unwrap_or((0, 0))
     }
 
+    /// Does `person` have a live key?
+    pub fn person_has_key(&self, person: PersonId) -> bool {
+        self.c()
+            .query_row(
+                "SELECT 1 FROM keys WHERE person_id=? AND revoked=0",
+                [person],
+                |_| Ok(()),
+            )
+            .is_ok()
+    }
+
     /// Who a key belongs to: `(person, owner's key)`; `None` when there is no such key.
     pub fn key_party(&self, key: KeyId) -> Option<(Option<PersonId>, bool)> {
         self.c()

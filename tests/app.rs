@@ -1576,14 +1576,24 @@ async fn the_owner_creates_a_key_for_a_person_and_sees_the_secret_once() {
         "the new key is a member's key"
     );
     assert!(!st.to_string().contains(&secret), "only the hash is kept");
-    assert_eq!(
-        a.act("key-create-for", json!({"person": "cleo"})).await.0,
-        400,
-        "a person has one key"
+    let (status, body) = a.act("key-create-for", json!({"person": "cleo"})).await;
+    assert_eq!(status, 400, "a person has one key");
+    assert!(
+        body.to_string().contains("cleo already has a key") && !body.to_string().contains("UNIQUE"),
+        "a plain sentence, not the SQL error: {body}"
     );
     assert_eq!(
         a.act("key-create-for", json!({"person": "nobody"})).await.0,
         400
+    );
+    // a key that already has the name the new one would get
+    a.ok("invite", json!({"person": "dora"})).await;
+    a.ok("key-create", json!({"name": "dora-key"})).await;
+    let (status, body) = a.act("key-create-for", json!({"person": "dora"})).await;
+    assert_eq!(status, 400);
+    assert!(
+        body.to_string().contains("already exists") && !body.to_string().contains("UNIQUE"),
+        "{body}"
     );
 }
 

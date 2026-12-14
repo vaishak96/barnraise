@@ -1,6 +1,6 @@
 # fix-07 A second "Create key for" gives a plain message
 
-Size S (0.5 d) | Depends on: points-06 | Status: todo
+Size S (0.5 d) | Depends on: points-06 | Status: done
 
 ## Why
 Source: simulation report, bug 7. Pressing "Create key for bob" twice answers `cannot create key: UNIQUE constraint failed: keys.name`.
