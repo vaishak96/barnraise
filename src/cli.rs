@@ -479,9 +479,12 @@ pub fn make_invite(
     if !(hours > 0.0 && uses > 0) {
         return Err("--hours and --uses must be positive".into());
     }
-    let secret = db
-        .create_invite(uses, hours, own, person)
-        .map_err(|e| e.to_string())?;
+    let secret = db.create_invite(uses, hours, own, person).map_err(|e| {
+        let e = e.to_string();
+        e.strip_prefix("Invalid parameter name: ")
+            .unwrap_or(&e)
+            .to_string()
+    })?;
     let backup = db.standbys().into_iter().next().map(|(fp, url)| Backup {
         urls: vec![url],
         fp,

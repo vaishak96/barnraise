@@ -1773,3 +1773,29 @@ async fn a_member_who_never_joined_is_not_offered_in_the_link_menu() {
         "no machine: the page hides them"
     );
 }
+
+#[tokio::test]
+async fn an_own_invite_for_a_member_is_refused() {
+    let _g = serial();
+    let a = AppProc::start(free_port()).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": free_port()}),
+    )
+    .await;
+    let (status, body) = a.act("invite", json!({"own": true, "person": "ann"})).await;
+    assert_eq!(status, 400);
+    assert!(body.to_string().contains("belongs to the owner"), "{body}");
+    assert!(!body.to_string().contains("parameter"), "plain text");
+    let people = a.state().await["pool"]["people"].clone();
+    assert!(
+        !people
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "ann"),
+        "no person row is made"
+    );
+    a.ok("invite", json!({"own": true})).await;
+    a.ok("invite", json!({"person": "ann"})).await;
+}

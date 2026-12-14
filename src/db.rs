@@ -817,6 +817,11 @@ impl Db {
         own: bool,
         person: Option<&str>,
     ) -> R<String> {
+        if own && person.is_some() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "an own machine belongs to the owner: leave out the member name".into(),
+            ));
+        }
         let secret = new_secret("bri_");
         let now = now_ts();
         let c = self.c();
