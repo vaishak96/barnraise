@@ -1,6 +1,6 @@
 # fix-04 Lockout spares loopback, Retry-After tells the real wait
 
-Size S (0.5 d) | Depends on: none | Status: todo
+Size S (0.5 d) | Depends on: none | Status: done
 
 ## Why
 Source: simulation report, bug 4. Failed TLS handshakes from 127.0.0.1 (a client with TLS below 1.3) counted as failed authentications and locked the owner's own address out for 267 s; connections were dropped at the handshake. Separately every refusal of the per-address guard answers `429` with `Retry-After: 60`, though the rate limit window is one second.

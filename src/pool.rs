@@ -1531,7 +1531,11 @@ impl Gate for PoolGate {
         self.0.guard.is_locked(ip)
     }
     fn tls_failed(&self, ip: std::net::IpAddr) {
-        self.0.guard.fail(ip);
+        // the owner's own tools on this machine must not lock themselves out (a client with an old
+        // TLS version fails every handshake); wrong keys from loopback still count
+        if !ip.is_loopback() {
+            self.0.guard.fail(ip);
+        }
     }
     fn tunnel(&self, io: TlsStream<TcpStream>, peer: SocketAddr, peer_fp: Option<String>) {
         tokio::spawn(self.0.clone().accept_tunnel(io, peer, peer_fp));
@@ -1616,7 +1620,7 @@ async fn guard_mw(
         return Response::builder()
             .status(429)
             .header("content-type", "application/json")
-            .header("retry-after", "60")
+            .header("retry-after", p.guard.retry_after(ip).to_string())
             .body(Body::from(
                 json!({"error": {"message": "too many requests"}}).to_string(),
             ))
