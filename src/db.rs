@@ -1609,7 +1609,7 @@ impl Db {
             "SELECT k.name, COALESCE(SUM(u.status=200),0), COALESCE(SUM(u.status<>200),0), \
              COALESCE(SUM(CASE WHEN u.status=200 THEN u.prompt_tokens END),0), \
              COALESCE(SUM(CASE WHEN u.status=200 THEN u.completion_tokens END),0) \
-             FROM keys k LEFT JOIN usage u ON u.key_id=k.id WHERE k.revoked=0 GROUP BY k.id ORDER BY k.id",
+             FROM keys k LEFT JOIN usage u ON u.key_id=k.id GROUP BY k.id ORDER BY k.id",
         ) else {
             return vec![];
         };

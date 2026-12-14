@@ -1,6 +1,6 @@
 # fix-05 Metrics: points burned, revoked keys
 
-Size S (0.5 d) | Depends on: points-07 | Status: todo
+Size S (0.5 d) | Depends on: points-07 | Status: done
 
 ## Why
 Source: simulation report, bug 5. Spec 15 lists `barnraise_points_burned_total`; `/metrics` has none. A revoked key (3 requests) is missing from `barnraise_key_requests_total`, so a counter that Prometheus had seen disappears. Third item of the report, the failed mid-stream answer that is in the ledger but not in the counters, is by design (the counters say "answered successfully") and is only noted in the metrics help text.

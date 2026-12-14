@@ -425,6 +425,18 @@ async fn a_priority_request_that_times_out_in_the_queue_gets_its_points_back() {
         10,
         "the two points burned for the wait came back"
     );
+    // /metrics tells both: 2 burned and 2 given back
+    *c.pool.metrics_token.lock().unwrap() = "bra_q".into();
+    let (_, text) = raw(c.port, "GET", "/metrics", None, &auth("bra_q")).await;
+    let text = String::from_utf8_lossy(&text).to_string();
+    assert!(
+        text.contains("\nbarnraise_points_burned_total 2\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nbarnraise_points_refunded_total 2\n"),
+        "{text}"
+    );
     running.await.unwrap();
     c.close().await;
 }

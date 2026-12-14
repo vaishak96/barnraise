@@ -181,6 +181,8 @@ pub type PointsDb = Arc<dyn PointsStore + Send + Sync>;
 #[derive(Default)]
 struct PointsStats {
     earned: AtomicU64,
+    burned: AtomicU64,
+    refunded: AtomicU64,
     skipped: [AtomicU64; Skip::ALL.len()],
     store_errors: AtomicU64,
 }
@@ -188,6 +190,9 @@ struct PointsStats {
 /// A reading of [`PointsStats`]: points earned, answers skipped per reason, failed store writes.
 pub struct PointsCounts {
     pub earned: u64,
+    /// Points burned for priority waits, and the part of them given back.
+    pub burned: u64,
+    pub refunded: u64,
     pub skipped: Vec<(&'static str, u64)>,
     pub store_errors: u64,
 }
@@ -710,6 +715,8 @@ impl Pool {
         let s = &self.points_stats;
         PointsCounts {
             earned: s.earned.load(Ordering::Relaxed),
+            burned: s.burned.load(Ordering::Relaxed),
+            refunded: s.refunded.load(Ordering::Relaxed),
             skipped: Skip::ALL
                 .iter()
                 .zip(&s.skipped)
@@ -1315,7 +1322,11 @@ impl Pool {
             .apply(Cmd::Priority { key: ctx.key.id }, now_ts())
         {
             Ok(Outcome::Tier(t)) => (t, vec![]),
-            Ok(Outcome::Burned(b)) => (Tier::Priority, b),
+            Ok(Outcome::Burned(b)) => {
+                let n: u64 = b.iter().map(|x| x.amount).sum();
+                self.points_stats.burned.fetch_add(n, Ordering::Relaxed);
+                (Tier::Priority, b)
+            }
             _ => (Tier::Normal, vec![]),
         };
         if ctx.want_priority {
@@ -1335,7 +1346,14 @@ impl Pool {
     /// client goes away.
     fn refund(&self, key: KeyId, burned: Vec<Burn>) {
         if !burned.is_empty() {
-            let _ = self.points.apply(Cmd::Refund { key, burned }, now_ts());
+            let n: u64 = burned.iter().map(|b| b.amount).sum();
+            if self
+                .points
+                .apply(Cmd::Refund { key, burned }, now_ts())
+                .is_ok()
+            {
+                self.points_stats.refunded.fetch_add(n, Ordering::Relaxed);
+            }
         }
     }
 
