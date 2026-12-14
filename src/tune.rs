@@ -549,7 +549,7 @@ fn tight_advice(i: &TuneInput, slot_ctx: u32, has_candidate: bool) -> Vec<Advice
 fn hidden_memory_advice() -> Advice {
     advice(
         "memory-hidden".into(),
-        "Your free memory is hidden, so I can only tune keep-alive (memory is hidden: no parallel limit, unloading or loading).".into(),
+        "Your free memory is hidden or unreadable, so the tuner does nothing (memory is hidden: no parallel limit, keep-alive, unloading or loading).".into(),
         None,
     )
 }
@@ -561,7 +561,7 @@ pub fn decide(i: &TuneInput, now: f64) -> Decision {
     let Some(free) = i.mem.free else {
         return Decision {
             limit: current,
-            keep_alive: keep_alives(i, &recent, now, false, &[]),
+            keep_alive: vec![],
             unload: vec![],
             preload: vec![],
             advice: vec![hidden_memory_advice()],
@@ -1027,6 +1027,31 @@ mod tests {
             d.advice[0].text
         );
         assert_eq!(d.advice[0].action, None);
+    }
+
+    #[test]
+    fn hidden_memory_no_keep_alive_either() {
+        let mut r = Rig::new(0);
+        r.mem.free = None;
+        for k in 0..4 {
+            r.history.push(
+                Sample {
+                    model: "m".into(),
+                    at: 100.0 + 400.0 * f64::from(k),
+                    ctx_tokens: 100,
+                    ttfb: 0.5,
+                    tps: 20.0,
+                    in_flight: 1,
+                    wait_s: 0.0,
+                },
+                1000.0,
+            );
+        }
+        assert!(
+            r.decide().keep_alive.is_empty(),
+            "the tuner does nothing on memory it cannot see: {:?}",
+            r.decide().keep_alive
+        );
     }
 
     #[test]
