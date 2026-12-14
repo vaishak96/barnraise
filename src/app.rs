@@ -1110,6 +1110,7 @@ async fn join(rt: &mut Rt, v: &Value) -> Result<Value, String> {
         m => Some(m as u64),
     };
     let args = JoinArgs {
+        tuner: "suggest".into(),
         code: match rt.pending.take() {
             Some(p) if text(v, "invite").is_empty() => p,
             _ => invite_code(text(v, "invite")).to_string(),

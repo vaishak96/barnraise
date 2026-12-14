@@ -1,0 +1,516 @@
+//! The machine tuner's shell (spec 16, module 3): every few seconds read what Ollama has loaded,
+//! ask `tune::decide` and `tune::gate` what may happen, and do it. Everything it changes is
+//! undone by time alone (keep-alive never exceeds an hour), so switching it off needs no cleanup.
+
+use crate::backend::{Backend, LoadedModel};
+use crate::fit::KvShape;
+use crate::tune::{
+    Hint, History, Installed, KeepAlive, Loaded, MemFacts, Mode, Os, OwnerState, Plan, Sample,
+    TuneCfg, TuneInput, decide, gate,
+};
+use serde_json::json;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// How many actions the log keeps.
+pub const LOG_MAX: usize = 50;
+/// Seconds a model counts as served by barnraise after its last request.
+const SERVED_SECS: f64 = 24.0 * 3600.0;
+/// Pre-loaded models stay this long when the decision names no value.
+const PRELOAD_DEFAULT_S: u32 = 1800;
+const LIMIT_EVERY_S: f64 = 60.0;
+const UNLOAD_EVERY_S: f64 = 30.0;
+const PRELOAD_EVERY_S: f64 = 60.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PsError(pub String);
+
+impl std::fmt::Display for PsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What the tuner needs from Ollama: read what is loaded, unload a model, load one or set its keep-alive.
+/// Adapters: `OllamaPs` over HTTP and `MemPs` in memory.
+#[allow(async_fn_in_trait)]
+pub trait Ps: Send + Sync {
+    async fn loaded_detail(&self) -> Result<Vec<LoadedModel>, PsError>;
+    /// Unload now (`keep_alive` 0 on an empty prompt).
+    async fn unload(&self, model: &str) -> Result<(), PsError>;
+    /// An empty prompt with `keep_alive`: loads the model when it is not loaded, and sets how
+    /// long it stays when it is.
+    async fn preload(&self, model: &str, keep_alive_s: u32) -> Result<(), PsError>;
+}
+
+/// Ollama over HTTP, on the native endpoints (the OpenAI-compatible route ignores `keep_alive`).
+pub struct OllamaPs(pub Arc<Backend>);
+
+impl OllamaPs {
+    async fn generate(&self, body: serde_json::Value, secs: u64) -> Result<(), PsError> {
+        let r = self
+            .0
+            .request(reqwest::Method::POST, "/api/generate")
+            .timeout(Duration::from_secs(secs))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| PsError(e.to_string()))?;
+        if r.status().is_success() {
+            Ok(())
+        } else {
+            Err(PsError(format!("Ollama answered {}", r.status())))
+        }
+    }
+}
+
+impl Ps for OllamaPs {
+    async fn loaded_detail(&self) -> Result<Vec<LoadedModel>, PsError> {
+        let d = self
+            .0
+            .get_json("/api/ps")
+            .await
+            .ok_or_else(|| PsError("/api/ps did not answer".into()))?;
+        Ok(d["models"]
+            .as_array()
+            .map(|a| a.iter().filter_map(LoadedModel::from_ps).collect())
+            .unwrap_or_default())
+    }
+    async fn unload(&self, model: &str) -> Result<(), PsError> {
+        self.generate(json!({"model": model, "prompt": "", "keep_alive": 0}), 10)
+            .await
+    }
+    async fn preload(&self, model: &str, keep_alive_s: u32) -> Result<(), PsError> {
+        self.generate(
+            json!({"model": model, "prompt": "", "keep_alive": keep_alive_s}),
+            120,
+        )
+        .await
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PsCall {
+    Unload(String),
+    Preload(String, u32),
+}
+
+/// An in-memory Ollama for tests: it lists what it is given and records what it is asked.
+#[derive(Default)]
+pub struct MemPs {
+    loaded: Mutex<Vec<LoadedModel>>,
+    calls: Mutex<Vec<PsCall>>,
+    failing: std::sync::atomic::AtomicBool,
+}
+
+impl MemPs {
+    pub fn with_loaded(loaded: Vec<LoadedModel>) -> Self {
+        Self {
+            loaded: Mutex::new(loaded),
+            ..Self::default()
+        }
+    }
+    pub fn calls(&self) -> Vec<PsCall> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    /// Make every call fail, like an Ollama that stopped answering.
+    pub fn fail(&self, on: bool) {
+        self.failing.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn check(&self) -> Result<(), PsError> {
+        if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(PsError("ollama is down".into()))
+        } else {
+            Ok(())
+        }
+    }
+    fn record(&self, c: PsCall) {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).push(c);
+    }
+}
+
+impl Ps for MemPs {
+    async fn loaded_detail(&self) -> Result<Vec<LoadedModel>, PsError> {
+        self.check()?;
+        Ok(self
+            .loaded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
+    }
+    async fn unload(&self, model: &str) -> Result<(), PsError> {
+        self.check()?;
+        self.record(PsCall::Unload(model.into()));
+        self.loaded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.name != model);
+        Ok(())
+    }
+    async fn preload(&self, model: &str, keep_alive_s: u32) -> Result<(), PsError> {
+        self.check()?;
+        self.record(PsCall::Preload(model.into(), keep_alive_s));
+        Ok(())
+    }
+}
+
+/// What the agent knows at a tick and the tuner cannot find out itself.
+#[derive(Debug, Clone)]
+pub struct Env {
+    pub now: f64,
+    pub mode: Mode,
+    pub owner: OwnerState,
+    pub mem: MemFacts,
+    pub shapes: HashMap<String, KvShape>,
+    /// Models installed here and shared with the pool.
+    pub installed: Vec<Installed>,
+    pub hints: Vec<Hint>,
+    pub os: Os,
+}
+
+/// A call to Ollama a tick decided on.
+enum Todo {
+    Unload(String),
+    Preload(String, u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    Limit,
+    KeepAlive,
+    Unload,
+    Preload,
+    /// Something the tuner could not do or did not do, and said so.
+    Note,
+}
+
+/// One line of "What the tuner did".
+#[derive(Debug, Clone, PartialEq)]
+pub struct Action {
+    pub at: f64,
+    pub kind: ActionKind,
+    pub mode: Mode,
+    pub model: Option<String>,
+    pub text: String,
+    /// Done by a person pressing "Do it".
+    pub manual: bool,
+}
+
+struct State {
+    history: History,
+    /// The limit the tuner would run: in force in Auto, only shown in Suggest.
+    limit: usize,
+    tight: bool,
+    last_limit_change: f64,
+    last_unload: f64,
+    last_preload: f64,
+    in_flight: HashMap<String, u32>,
+    last_used: HashMap<String, f64>,
+    served: HashMap<String, f64>,
+    /// Keep-alive seconds to set after a request, per model (Auto only).
+    kept: HashMap<String, u32>,
+    plan: Plan,
+    log: VecDeque<Action>,
+    /// Last note, so the same problem is logged once.
+    last_note: String,
+}
+
+pub struct Tuner<P: Ps> {
+    ps: P,
+    cfg: TuneCfg,
+    st: Mutex<State>,
+}
+
+fn secs(k: KeepAlive) -> Option<u32> {
+    match k {
+        KeepAlive::Secs(s) => Some(s),
+        KeepAlive::Default => None,
+    }
+}
+
+impl<P: Ps> Tuner<P> {
+    pub fn new(ps: P) -> Self {
+        Self {
+            ps,
+            cfg: TuneCfg::default(),
+            st: Mutex::new(State {
+                history: History::default(),
+                limit: usize::MAX,
+                tight: false,
+                last_limit_change: f64::NEG_INFINITY,
+                last_unload: f64::NEG_INFINITY,
+                last_preload: f64::NEG_INFINITY,
+                in_flight: HashMap::new(),
+                last_used: HashMap::new(),
+                served: HashMap::new(),
+                kept: HashMap::new(),
+                plan: Plan::none(1),
+                log: VecDeque::new(),
+                last_note: String::new(),
+            }),
+        }
+    }
+
+    pub fn ps(&self) -> &P {
+        &self.ps
+    }
+
+    fn st(&self) -> std::sync::MutexGuard<'_, State> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The plan of the last tick.
+    pub fn plan(&self) -> Plan {
+        self.st().plan.clone()
+    }
+
+    /// Newest first.
+    pub fn log(&self) -> Vec<Action> {
+        self.st().log.iter().rev().cloned().collect()
+    }
+
+    /// A request for `model` starts.
+    pub fn begin(&self, model: &str, now: f64) {
+        let mut st = self.st();
+        *st.in_flight.entry(model.into()).or_default() += 1;
+        st.served.insert(model.into(), now);
+        st.last_used.insert(model.into(), now);
+    }
+
+    /// A request for `model` ended (served or not).
+    pub fn end(&self, model: &str, now: f64) {
+        let mut st = self.st();
+        if let Some(n) = st.in_flight.get_mut(model) {
+            *n = n.saturating_sub(1);
+        }
+        st.last_used.insert(model.into(), now);
+    }
+
+    /// A request finished and answered: what the tuner learns from.
+    pub fn record(&self, s: Sample) {
+        let now = s.at;
+        self.st().history.push(s, now);
+    }
+
+    /// Seconds to hold `model` after a request, when the tuner has a value for it.
+    pub fn keep_alive_for(&self, model: &str) -> Option<u32> {
+        self.st().kept.get(model).copied()
+    }
+
+    /// The parallel limit the tuner would run (never above the ceiling it was given).
+    pub fn limit(&self, ceiling: usize) -> usize {
+        self.st().limit.min(ceiling).max(1)
+    }
+
+    fn note(st: &mut State, at: f64, mode: Mode, text: &str) {
+        if st.last_note != text {
+            st.last_note = text.into();
+            Self::push(
+                st,
+                Action {
+                    at,
+                    kind: ActionKind::Note,
+                    mode,
+                    model: None,
+                    text: text.into(),
+                    manual: false,
+                },
+            );
+        }
+    }
+
+    fn push(st: &mut State, a: Action) {
+        if st.log.len() >= LOG_MAX {
+            st.log.pop_front();
+        }
+        st.log.push_back(a);
+    }
+
+    /// One pass: read, decide, gate, apply.
+    pub async fn tick(&self, env: &Env) {
+        let ceiling = env.owner.ceiling.max(1);
+        if env.mode == Mode::Off {
+            let mut st = self.st();
+            (st.limit, st.tight, st.plan) = (ceiling, false, Plan::none(ceiling));
+            st.kept.clear();
+            return;
+        }
+        let detail = match self.ps.loaded_detail().await {
+            Ok(d) => d,
+            Err(e) => {
+                let mut st = self.st();
+                st.plan = Plan::none(ceiling);
+                st.kept.clear();
+                Self::note(
+                    &mut st,
+                    env.now,
+                    env.mode,
+                    &format!(
+                        "Could not read the loaded models from Ollama ({e}); the tuner does nothing."
+                    ),
+                );
+                return;
+            }
+        };
+        let (plan, todo) = self.plan_tick(env, detail);
+        let mut done = vec![];
+        for act in todo {
+            let r = match &act {
+                Todo::Unload(m) => self.ps.unload(m).await,
+                Todo::Preload(m, s) => self.ps.preload(m, *s).await,
+            };
+            done.push((act, r));
+        }
+        let mut st = self.st();
+        for (act, r) in done {
+            let (kind, model, text) = match (&act, &r) {
+                (Todo::Unload(m), Ok(())) => (
+                    ActionKind::Unload,
+                    m,
+                    format!(
+                        "Unloaded {m}: memory was short, unused for {} min.",
+                        unused_min(&st, m, env.now)
+                    ),
+                ),
+                (Todo::Preload(m, s), Ok(())) => (
+                    ActionKind::Preload,
+                    m,
+                    format!(
+                        "Loaded {m} and set it to stay {} min: the pool wants it ready here.",
+                        s.div_ceil(60)
+                    ),
+                ),
+                (Todo::Unload(m) | Todo::Preload(m, _), Err(e)) => {
+                    (ActionKind::Note, m, format!("Could not change {m}: {e}."))
+                }
+            };
+            Self::push(
+                &mut st,
+                Action {
+                    at: env.now,
+                    kind,
+                    mode: env.mode,
+                    model: Some(model.clone()),
+                    text,
+                    manual: false,
+                },
+            );
+        }
+        st.plan = plan;
+    }
+
+    /// The synchronous half of a tick: decide, gate, update the state, list what to send.
+    fn plan_tick(&self, env: &Env, detail: Vec<LoadedModel>) -> (Plan, Vec<Todo>) {
+        let ceiling = env.owner.ceiling.max(1);
+        let mut st = self.st();
+        let now = env.now;
+        let loaded: Vec<Loaded> = detail
+            .into_iter()
+            .map(|m| Loaded {
+                in_flight: st.in_flight.get(&m.name).copied().unwrap_or(0),
+                last_used: st.last_used.get(&m.name).copied(),
+                served_by_barnraise: st
+                    .served
+                    .get(&m.name)
+                    .is_some_and(|t| now - t <= SERVED_SECS),
+                name: m.name,
+                size: m.size,
+                size_vram: m.size_vram,
+                context_length: m.context_length,
+                expires_at: m.expires_at,
+            })
+            .collect();
+        if st.limit == usize::MAX {
+            st.limit = ceiling;
+        }
+        let cfg = TuneCfg {
+            os: env.os,
+            ..self.cfg.clone()
+        };
+        let d = decide(
+            &TuneInput {
+                mem: env.mem,
+                loaded: &loaded,
+                installed: &env.installed,
+                shapes: &env.shapes,
+                history: &st.history,
+                ceiling,
+                current_limit: st.limit.min(ceiling),
+                was_tight: st.tight,
+                hints: &env.hints,
+                cfg: &cfg,
+            },
+            now,
+        );
+        st.tight = d.tight;
+        // the limit moves one step a minute, but down to 1 at once when memory is short
+        let mut todo = vec![];
+        if d.limit != st.limit && (d.tight || now - st.last_limit_change >= LIMIT_EVERY_S) {
+            let (from, to) = (st.limit, d.limit);
+            (st.limit, st.last_limit_change) = (to, now);
+            if env.mode == Mode::Auto {
+                let why = if d.tight {
+                    "memory is short"
+                } else {
+                    "memory and Ollama's speed allow it"
+                };
+                Self::push(
+                    &mut st,
+                    Action {
+                        at: now,
+                        kind: ActionKind::Limit,
+                        mode: env.mode,
+                        model: None,
+                        text: format!("Parallel limit {from} to {to}: {why}."),
+                        manual: false,
+                    },
+                );
+            }
+        }
+        let plan = gate(d, env.mode, &env.owner);
+        // keep-alive values ride on the follow-up of each request (Auto only)
+        let kept: HashMap<String, u32> = plan
+            .apply
+            .keep_alive
+            .iter()
+            .filter_map(|(m, k)| Some((m.clone(), secs(*k)?)))
+            .collect();
+        for (m, s) in &kept {
+            if st.kept.get(m) != Some(s) {
+                Self::push(
+                    &mut st,
+                    Action {
+                        at: now,
+                        kind: ActionKind::KeepAlive,
+                        mode: env.mode,
+                        model: Some(m.clone()),
+                        text: format!("Keep {m} loaded {} min after a request.", s.div_ceil(60)),
+                        manual: false,
+                    },
+                );
+            }
+        }
+        st.kept = kept;
+        if let Some(m) = plan.apply.unload.first()
+            && now - st.last_unload >= UNLOAD_EVERY_S
+        {
+            st.last_unload = now;
+            todo.push(Todo::Unload(m.clone()));
+        }
+        if let Some(m) = plan.apply.preload.first()
+            && now - st.last_preload >= PRELOAD_EVERY_S
+        {
+            st.last_preload = now;
+            let s = st.kept.get(m).copied().unwrap_or(PRELOAD_DEFAULT_S);
+            todo.push(Todo::Preload(m.clone(), s));
+        }
+        (plan, todo)
+    }
+}
+
+fn unused_min(st: &State, model: &str, now: f64) -> u64 {
+    st.last_used
+        .get(model)
+        .map_or(0, |t| ((now - t) / 60.0).max(0.0) as u64)
+}

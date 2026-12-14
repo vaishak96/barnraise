@@ -36,7 +36,7 @@ impl LoadedModel {
         self.size_vram < self.size
     }
 
-    fn from_ps(m: &Value) -> Option<Self> {
+    pub(crate) fn from_ps(m: &Value) -> Option<Self> {
         Some(Self {
             name: m["name"].as_str()?.to_string(),
             size: m["size"].as_u64().unwrap_or(0),

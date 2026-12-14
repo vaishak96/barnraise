@@ -243,11 +243,13 @@ pub struct Advice {
     pub action: Option<Act>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     pub apply: Decision,
     pub advise: Vec<Advice>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct OwnerState {
     pub paused: bool,
     pub idle_blocked: bool,
@@ -617,7 +619,7 @@ pub fn decide(i: &TuneInput, now: f64) -> Decision {
     }
 }
 
-fn idle(ceiling: usize, advice: Vec<Advice>) -> Decision {
+pub fn idle(ceiling: usize, advice: Vec<Advice>) -> Decision {
     Decision {
         limit: ceiling,
         keep_alive: vec![],
@@ -664,6 +666,16 @@ fn as_advice(d: &Decision, can_do: bool) -> Vec<Advice> {
         ));
     }
     out
+}
+
+impl Plan {
+    /// Nothing to apply, nothing to say: the limit is the ceiling.
+    pub fn none(ceiling: usize) -> Plan {
+        Plan {
+            apply: idle(ceiling.max(1), vec![]),
+            advise: vec![],
+        }
+    }
 }
 
 pub fn gate(d: Decision, mode: Mode, owner: &OwnerState) -> Plan {

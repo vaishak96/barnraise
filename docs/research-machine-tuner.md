@@ -101,3 +101,10 @@ The pod (suggestions for downloads) uses the same fit rule and ranks candidate m
 - The macOS GPU working-set share of unified memory (not in the sources read).
 - Whether `OLLAMA_NUM_PARALLEL` is auto-raised on CUDA in a particular release (FAQ says 1 on other backends; older releases defaulted to auto 4 or 1, unverified here).
 - Barnraise line numbers were read from `origin/main` at fetch time; a few ranges (e.g. src/pool.rs:510-530) were cited from grep output and a short read.
+
+## Live findings on Ollama 0.34.0 (2026-12-14, tuner-04)
+
+Checked on the dev Mac with the installed `gemma3:4b` (nothing pulled, Ollama's configuration untouched; unloaded again afterwards).
+- `/v1/chat/completions` ignores `keep_alive`: with `"keep_alive":"10m"` the model's `expires_at` was 5 minutes away (default); with `keep_alive: 0` the model stayed loaded.
+- Native `/api/generate` with `"prompt":""` and `"keep_alive":"10m"` sets `expires_at` 10 minutes ahead (also on an already loaded model); `"keep_alive":0` answers `done_reason: "unload"` and `/api/ps` is empty again.
+- `/api/ps` carries `size`, `size_vram`, `context_length` (4096 here) and `expires_at` as RFC 3339 with a UTC offset (`+05:30`).

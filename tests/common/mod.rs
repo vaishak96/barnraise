@@ -39,10 +39,18 @@ pub fn chat() -> Value {
     json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}]})
 }
 
-/// Bind one of the ports 8740-8749 (the only ports tests may use), waiting for a free one.
+static PORT_BASE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(8740);
+
+/// Use the ten ports from `base` on (8740 for the older tests, 8750 for the tuner's).
+pub fn use_ports(base: u16) {
+    PORT_BASE.store(base, Ordering::SeqCst);
+}
+
+/// Bind one of ten ports from 8740 (or the base set with `use_ports`), waiting for a free one.
 pub async fn bind_free() -> (tokio::net::TcpListener, u16) {
+    let base = PORT_BASE.load(Ordering::SeqCst);
     for _ in 0..250 {
-        for p in 8740..=8749u16 {
+        for p in base..base + 10 {
             if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", p)) {
                 l.set_nonblocking(true).unwrap();
                 return (tokio::net::TcpListener::from_std(l).unwrap(), p);
@@ -50,7 +58,7 @@ pub async fn bind_free() -> (tokio::net::TcpListener, u16) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("no free port in 8740-8749");
+    panic!("no free port in {base}..{}", base + 9);
 }
 
 /// A server task that can be stopped for real: listener and idle connections close.
@@ -533,6 +541,7 @@ impl Cluster {
             share_profile: true,
             share: o.share,
             allow_pull: o.allow_pull,
+            tuner_mode: Default::default(),
         };
         let (idle, now) = (o.idle.clone(), o.now.clone());
         let agent = Agent::new(

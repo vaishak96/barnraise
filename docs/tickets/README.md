@@ -40,7 +40,7 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [tuner-01](tuner-01-ps-facts.md) | Loaded model details from /api/ps | none | S | done |
 | [tuner-02](tuner-02-decide-limit.md) | Pure tune module: memory, parallel limit, mode gate | tuner-01 | M | done |
 | [tuner-03](tuner-03-decide-keepalive-unload.md) | Decide: keep-alive from request gaps, one unload when tight | tuner-02 | M | done |
-| [tuner-04](tuner-04-tuner-shell.md) | Tuner shell: tick loop, unload, keep_alive on requests | tuner-03 | M | todo |
+| [tuner-04](tuner-04-tuner-shell.md) | Tuner shell: tick loop, unload, keep_alive on requests | tuner-03 | M | done |
 | [tuner-05](tuner-05-effective-limit.md) | Effective parallel limit replaces max concurrent at admission | tuner-02, tuner-04 | S | todo |
 | [tuner-06](tuner-06-mode-switch-ui.md) | My machine: tuner mode switch, advice cards, what the tuner did | tuner-04, tuner-05 | M | todo |
 | [tuner-07](tuner-07-spare-routing.md) | Placement prefers spare capacity | tuner-05 | M | todo |

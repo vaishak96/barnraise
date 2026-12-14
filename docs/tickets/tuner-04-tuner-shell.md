@@ -1,6 +1,6 @@
 # tuner-04 Tuner shell: tick loop, unload, keep_alive on requests
 
-Size M (2 d) | Depends on: tuner-03 | Status: todo
+Size M (2 d) | Depends on: tuner-03 | Status: done
 
 ## Why
 Make decisions real on one machine, in Auto, with every action reversible within the hour.
@@ -23,9 +23,9 @@ impl Tuner { pub async fn tick(&self); pub fn plan(&self) -> Plan; pub fn log(&s
 ## Acceptance criteria
 1. In Auto under pressure exactly one idle model is unloaded per tick window and the log records why.
 2. In Suggest and Off nothing is sent to the backend (checked on the fake).
-3. A request body in Auto carries `keep_alive` and never `options`, `num_ctx`, `num_batch` or `num_gpu`.
+3. No body the agent sends carries `options`, `num_ctx`, `num_batch` or `num_gpu`. Ollama 0.34.0's OpenAI route ignores `keep_alive` (verified), so in Auto the keep-alive goes in one native empty-prompt call after the request; the chat body is untouched.
 4. `Ps` failure or unknown memory means no action and a log line.
-5. Switching Auto to Off stops `keep_alive` injection on the next request.
+5. Switching Auto to Off stops the keep-alive calls on the next request.
 6. Paused agent: no action.
 7. Auto pre-load sends an empty-prompt generate with `keep_alive` and no options; nothing in Suggest or Off.
 

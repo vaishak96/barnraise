@@ -62,7 +62,7 @@ pub struct ModelDemand { model, per_min_10: f64, mean_service_s: f64 }
 | Piece | What it does | Seam (adapters) |
 |---|---|---|
 | `Tuner` (agent) | Every 5 s: read `/api/ps`, build `TuneInput`, `decide`, `gate`, apply the plan, publish state in `/barnraise/info` | `trait Ps { loaded_detail(); unload(model); }`: Ollama over HTTP, in-memory fake |
-| request path in `agent.rs` | Injects `keep_alive` for the model of a request when the tuner has a value; admission uses the effective limit instead of `max_concurrent` | none (reads the tuner's current `Plan`) |
+| request path in `agent.rs` | After a request for a model the tuner has a keep-alive for, sets it with one native call (empty prompt, `keep_alive`; Ollama's OpenAI route ignores it, see Open questions); admission uses the effective limit instead of `max_concurrent` | none (reads the tuner's current `Plan`) |
 | `TunerService` (pool) | Collects `MachineView`s, calls `balance::plan`, sends hints with `POST /barnraise/tune`, builds the owner pool view | `trait HintSink { send(machine, hints) }`: mutual-TLS call (as `Puller`), in-memory |
 | `Clock` | existing | existing |
 
@@ -99,7 +99,7 @@ Per model on this machine, from the gaps `g` between its requests in the last 60
 - Otherwise `keep_alive = clamp(2 x p90(g), 300 s, 3600 s)`.
 - Tight: `min(that, 120 s)`. A pool `KeepHot` hint, when not tight: `max(that, 1800 s)`. A `Release` hint: `min(that, 120 s)`.
 - Never infinite (no -1): everything the tuner holds expires on its own, so switching the tuner off needs no cleanup.
-The value rides on each request for that model (module 3), and only when it differs from the default.
+The value is set by one native call after each request for that model (module 3), and only when it differs from the default.
 
 ### Unloading idle models
 Only when tight. Candidates: idle models (no request in flight, unused for 60 s or more) that barnraise served in the last 24 h and that are in the owner's model list. Choose the one least recently used; ties the largest. Unload at most one, then wait 30 s for memory to recover and decide again. A model the pool has marked sole loaded copy with at least 3 requests in 10 min is skipped (see Pool level). With tight memory and no candidate, advice: "Memory is short and nothing barnraise started can be unloaded; other programs use it."
@@ -168,6 +168,6 @@ llama.cpp (later; R§5 lists its equivalents); sending `num_ctx`, `num_batch`, `
 3. The owner does not see members' tuner logs, advice or last action; the Pool tab shows modes (with limit, spare capacity and loaded models, which the pool already uses for placement).
 4. Confirmed: spare-capacity routing applies in every mode; the tuner only unloads (and now pre-loads) models barnraise itself manages or serves.
 
-## Open questions
+## Verified facts
 
-1. Per-request `keep_alive` on Ollama's OpenAI-compatible `/v1/chat/completions` is unverified (R§1 covers the native endpoints). Tuner-04 begins with a check; if unsupported, the fallback is a follow-up native call after each request. Not a decision, but if both fail the keep-alive feature shrinks to unload only.
+1. Per-request `keep_alive` on Ollama's OpenAI-compatible `/v1/chat/completions` is ignored. Checked 2026-12-14 on Ollama 0.34.0 with `gemma3:4b`: a `/v1` request with `keep_alive: "10m"` left `expires_at` 5 minutes ahead (the default) and `keep_alive: 0` did not unload; a native `/api/generate` with an empty prompt and `keep_alive: "10m"` set `expires_at` 10 minutes ahead and `keep_alive: 0` unloaded. So the agent never changes a request body: after a request it makes one native empty-prompt call with the value (`ignored` test `real_ollama_keep_alive_on_v1` reproduces the check). `/api/ps` on 0.34.0 does carry `context_length` and `expires_at` (with a UTC offset).
