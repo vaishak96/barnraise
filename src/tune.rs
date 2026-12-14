@@ -76,6 +76,10 @@ pub struct Hint {
     pub until: f64,
 }
 
+/// Finished requests kept: the last 200 within the last 60 minutes.
+pub const HISTORY_MAX: usize = 200;
+pub const HISTORY_SECS: f64 = 3600.0;
+
 /// Recent finished requests, newest last.
 #[derive(Debug, Clone, Default)]
 pub struct History {
@@ -83,15 +87,38 @@ pub struct History {
 }
 
 impl History {
-    pub fn push(&mut self, s: Sample) {
+    /// Add a finished request; entries beyond 200 or older than 60 minutes drop out.
+    pub fn push(&mut self, s: Sample, now: f64) {
         self.samples.push_back(s);
+        while self.samples.len() > HISTORY_MAX
+            || self
+                .samples
+                .front()
+                .is_some_and(|f| f.at < now - HISTORY_SECS)
+        {
+            self.samples.pop_front();
+        }
     }
-    pub fn samples(&self) -> impl Iterator<Item = &Sample> {
-        self.samples.iter()
+    /// The requests of the last 60 minutes before `now`.
+    pub fn recent(&self, now: f64) -> Vec<&Sample> {
+        self.samples
+            .iter()
+            .filter(|s| s.at >= now - HISTORY_SECS)
+            .collect()
+    }
+    pub fn len(&self) -> usize {
+        self.samples.len()
     }
     pub fn is_empty(&self) -> bool {
         self.samples.is_empty()
     }
+}
+
+/// A model this machine shares and has installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    pub name: String,
+    pub size: u64,
 }
 
 /// Which OS the advice commands are written for.
@@ -120,6 +147,14 @@ pub struct TuneCfg {
     pub slot_wait_advice_s: f64,
     pub slot_wait_window_s: f64,
     pub parallel_advice_max: usize,
+    pub keep_alive_min_s: f64,
+    pub keep_alive_max_s: f64,
+    pub keep_alive_tight_s: f64,
+    pub keep_hot_s: f64,
+    pub keep_alive_min_requests: usize,
+    pub idle_unload_s: f64,
+    pub ctx_advice_above: u32,
+    pub ctx_advice_ratio: f64,
     pub os: Os,
 }
 
@@ -140,6 +175,14 @@ impl Default for TuneCfg {
             slot_wait_advice_s: 5.0,
             slot_wait_window_s: 600.0,
             parallel_advice_max: 4,
+            keep_alive_min_s: 300.0,
+            keep_alive_max_s: 3600.0,
+            keep_alive_tight_s: 120.0,
+            keep_hot_s: 1800.0,
+            keep_alive_min_requests: 3,
+            idle_unload_s: 60.0,
+            ctx_advice_above: 4096,
+            ctx_advice_ratio: 1.5,
             os: Os::default(),
         }
     }
@@ -148,6 +191,8 @@ impl Default for TuneCfg {
 pub struct TuneInput<'a> {
     pub mem: MemFacts,
     pub loaded: &'a [Loaded],
+    /// Models installed here and shared (in the owner's list): the only ones that may be pre-loaded.
+    pub installed: &'a [Installed],
     pub shapes: &'a HashMap<String, KvShape>,
     pub history: &'a History,
     /// The owner's most requests at once.
@@ -257,9 +302,9 @@ fn is_tight(i: &TuneInput, free: u64, reserve: u64) -> bool {
 
 /// The largest number of requests at once that did not queue inside Ollama, if the history shows
 /// where they started to (`None`: no evidence, so the ceiling stands).
-fn p_eff(h: &History, cfg: &TuneCfg) -> Option<usize> {
+fn p_eff(h: &[&Sample], cfg: &TuneCfg) -> Option<usize> {
     let ttfb_at = |n: u32| -> Vec<f64> {
-        h.samples()
+        h.iter()
             .filter(|s| s.in_flight == n)
             .map(|s| s.ttfb)
             .collect()
@@ -269,7 +314,7 @@ fn p_eff(h: &History, cfg: &TuneCfg) -> Option<usize> {
         return None;
     }
     let limit = median(&mut alone) * cfg.peff_ratio + cfg.peff_slack_s;
-    let top = h.samples().map(|s| s.in_flight).max().unwrap_or(1);
+    let top = h.iter().map(|s| s.in_flight).max().unwrap_or(1);
     let mut found = None;
     for n in 2..=top {
         let mut at = ttfb_at(n);
@@ -284,8 +329,8 @@ fn p_eff(h: &History, cfg: &TuneCfg) -> Option<usize> {
     found
 }
 
-fn slot_ctx(i: &TuneInput) -> u32 {
-    let mut ctx: Vec<u32> = i.history.samples().map(|s| s.ctx_tokens).collect();
+fn slot_ctx(i: &TuneInput, recent: &[&Sample]) -> u32 {
+    let mut ctx: Vec<u32> = recent.iter().map(|s| s.ctx_tokens).collect();
     let want = if ctx.len() < i.cfg.slot_ctx_min_samples {
         i.cfg.default_slot_ctx
     } else {
@@ -298,39 +343,210 @@ fn slot_ctx(i: &TuneInput) -> u32 {
     .max(1)
 }
 
-fn parallel_command(os: Os, n: usize) -> String {
+/// The command that sets Ollama server variables on this OS (they need a restart of Ollama).
+fn env_command(os: Os, vars: &[(&str, String)]) -> String {
     match os {
         Os::Mac => {
-            format!("launchctl setenv OLLAMA_NUM_PARALLEL {n}   (then quit and reopen Ollama)")
+            let set: Vec<String> = vars
+                .iter()
+                .map(|(k, v)| format!("launchctl setenv {k} {v}"))
+                .collect();
+            format!("{}   (then quit and reopen Ollama)", set.join("; "))
         }
-        Os::Linux => format!(
-            "sudo systemctl edit ollama.service   (add Environment=\"OLLAMA_NUM_PARALLEL={n}\")  then  sudo systemctl restart ollama"
-        ),
-        Os::Other => format!("OLLAMA_NUM_PARALLEL={n} ollama serve"),
+        Os::Linux => {
+            let lines: Vec<String> = vars
+                .iter()
+                .map(|(k, v)| format!("Environment=\"{k}={v}\""))
+                .collect();
+            format!(
+                "sudo systemctl edit ollama.service   (add {})  then  sudo systemctl restart ollama",
+                lines.join(" ")
+            )
+        }
+        Os::Other => {
+            let set: Vec<String> = vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            format!("{} ollama serve", set.join(" "))
+        }
     }
 }
 
-fn hidden_memory(limit: usize) -> Decision {
-    Decision {
-        limit,
-        keep_alive: vec![],
-        unload: vec![],
-        preload: vec![],
-        advice: vec![Advice {
-            id: "memory-hidden".into(),
-            text: "Your free memory is hidden, so the tuner cannot size the parallel limit or unload models.".into(),
-            command: None,
-            action: None,
-        }],
-        tight: false,
+fn advice(id: String, text: String, command: Option<String>) -> Advice {
+    Advice {
+        id,
+        text,
+        command,
+        action: None,
     }
+}
+
+/// Keep-alive in seconds from the gaps between a model's requests: 2 x p90, 300 to 3600 s.
+/// `None` under 3 requests (Ollama's own default applies).
+fn keep_alive_from_gaps(at: &mut [f64], cfg: &TuneCfg) -> Option<f64> {
+    if at.len() < cfg.keep_alive_min_requests {
+        return None;
+    }
+    at.sort_by(f64::total_cmp);
+    let mut gaps: Vec<f64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+    gaps.sort_by(f64::total_cmp);
+    let p90 = gaps[(gaps.len() * 9).div_ceil(10).max(1) - 1];
+    Some((2.0 * p90).clamp(cfg.keep_alive_min_s, cfg.keep_alive_max_s))
+}
+
+/// Per-request keep-alive for each model barnraise serves: from its gaps, shorter when memory is
+/// tight or the pool wants the memory back, longer when the pool wants it kept hot.
+fn keep_alives(
+    i: &TuneInput,
+    recent: &[&Sample],
+    now: f64,
+    tight: bool,
+    preload: &[String],
+) -> Vec<(String, KeepAlive)> {
+    let cfg = i.cfg;
+    let hinted = |m: &str, kind| {
+        i.hints
+            .iter()
+            .any(|h| h.model == m && h.kind == kind && h.until > now)
+    };
+    let mut models: Vec<&str> = recent.iter().map(|s| s.model.as_str()).collect();
+    models.extend(
+        i.loaded
+            .iter()
+            .filter(|m| m.served_by_barnraise)
+            .map(|m| m.name.as_str()),
+    );
+    models.extend(preload.iter().map(String::as_str));
+    models.sort_unstable();
+    models.dedup();
+    let mut out = vec![];
+    for m in models {
+        let mut at: Vec<f64> = recent
+            .iter()
+            .filter(|s| s.model == m)
+            .map(|s| s.at)
+            .collect();
+        let mut v = keep_alive_from_gaps(&mut at, cfg).unwrap_or(cfg.keep_alive_min_s);
+        if tight || hinted(m, HintKind::Release) {
+            v = v.min(cfg.keep_alive_tight_s);
+        } else if hinted(m, HintKind::KeepHot) {
+            v = v.max(cfg.keep_hot_s);
+        }
+        let v = v.min(cfg.keep_alive_max_s);
+        if (v - cfg.keep_alive_min_s).abs() > f64::EPSILON {
+            out.push((m.to_string(), KeepAlive::Secs(v.round() as u32)));
+        }
+    }
+    out
+}
+
+/// The one idle model to unload when memory is tight: least recently used, then the largest.
+fn unload_choice(i: &TuneInput, now: f64) -> Option<String> {
+    let kept = |m: &str| {
+        i.hints
+            .iter()
+            .any(|h| h.model == m && h.kind == HintKind::KeepHot && h.until > now)
+    };
+    i.loaded
+        .iter()
+        .filter(|m| m.in_flight == 0 && m.served_by_barnraise && !kept(&m.name))
+        .filter_map(|m| Some((m, m.last_used?)))
+        .filter(|(_, used)| now - used >= i.cfg.idle_unload_s)
+        .min_by(|(a, ua), (b, ub)| {
+            ua.total_cmp(ub)
+                .then(b.size.cmp(&a.size))
+                .then(a.name.cmp(&b.name))
+        })
+        .map(|(m, _)| m.name.clone())
+}
+
+/// One installed model the pool wants hot but that is not loaded, when it fits with the reserve to spare.
+fn preload_choice(
+    i: &TuneInput,
+    now: f64,
+    free: u64,
+    reserve: u64,
+    slot_ctx: u32,
+) -> Option<String> {
+    i.installed
+        .iter()
+        .filter(|m| {
+            i.hints
+                .iter()
+                .any(|h| h.model == m.name && h.kind == HintKind::KeepHot && h.until > now)
+                && !i.loaded.iter().any(|l| l.name == m.name)
+        })
+        .filter(|m| {
+            let kv =
+                kv_per_token(i.shapes.get(&m.name).copied()).saturating_mul(u64::from(slot_ctx));
+            free.saturating_sub(m.size.saturating_add(kv)) >= reserve
+                && free > m.size.saturating_add(kv)
+        })
+        .map(|m| m.name.clone())
+        .min()
+}
+
+fn tight_advice(i: &TuneInput, slot_ctx: u32, has_candidate: bool) -> Vec<Advice> {
+    let mut out = vec![];
+    if !has_candidate {
+        out.push(advice(
+            "tight-nothing-to-unload".into(),
+            "Memory is short and nothing barnraise started can be unloaded; other programs use it."
+                .into(),
+            None,
+        ));
+    }
+    let loaded_ctx = i
+        .loaded
+        .iter()
+        .filter_map(|m| m.context_length)
+        .max()
+        .unwrap_or(0);
+    if loaded_ctx > i.cfg.ctx_advice_above {
+        out.push(advice(
+            "ollama-kv-q8".into(),
+            "Memory is short and the context is large. Turn on flash attention and an 8-bit cache (about half the cache memory), then restart Ollama.".into(),
+            Some(env_command(
+                i.cfg.os,
+                &[
+                    ("OLLAMA_FLASH_ATTENTION", "1".into()),
+                    ("OLLAMA_KV_CACHE_TYPE", "q8_0".into()),
+                ],
+            )),
+        ));
+    }
+    if f64::from(loaded_ctx) > f64::from(slot_ctx) * i.cfg.ctx_advice_ratio {
+        let n = slot_ctx.div_ceil(1024) * 1024;
+        out.push(advice(
+            format!("ollama-context-{n}"),
+            format!(
+                "Requests need about {slot_ctx} tokens but the loaded context is {loaded_ctx}. Set OLLAMA_CONTEXT_LENGTH={n} and restart Ollama."
+            ),
+            Some(env_command(i.cfg.os, &[("OLLAMA_CONTEXT_LENGTH", n.to_string())])),
+        ));
+    }
+    out
+}
+
+fn hidden_memory_advice() -> Advice {
+    advice(
+        "memory-hidden".into(),
+        "Your free memory is hidden, so I can only tune keep-alive (memory is hidden: no parallel limit, unloading or loading).".into(),
+        None,
+    )
 }
 
 pub fn decide(i: &TuneInput, now: f64) -> Decision {
     let ceiling = i.ceiling.max(1);
     let current = i.current_limit.clamp(1, ceiling);
+    let recent = i.history.recent(now);
     let Some(free) = i.mem.free else {
-        return hidden_memory(current);
+        return Decision {
+            limit: current,
+            keep_alive: keep_alives(i, &recent, now, false, &[]),
+            unload: vec![],
+            preload: vec![],
+            advice: vec![hidden_memory_advice()],
+            tight: false,
+        };
     };
     let reserve = reserve(&i.mem, i.cfg);
     let tight = is_tight(i, free, reserve);
@@ -341,13 +557,14 @@ pub fn decide(i: &TuneInput, now: f64) -> Decision {
         .map(|m| kv_per_token(i.shapes.get(&m.name).copied()))
         .max()
         .unwrap_or(KV_BYTES_PER_TOKEN);
-    let slot_kv = per_token.saturating_mul(u64::from(slot_ctx(i))).max(1);
+    let slot_ctx = slot_ctx(i, &recent);
+    let slot_kv = per_token.saturating_mul(u64::from(slot_ctx)).max(1);
     let mem_slots = 1 + (free.saturating_sub(reserve) / slot_kv) as usize;
-    let evidence = p_eff(i.history, i.cfg);
+    let evidence = p_eff(&recent, i.cfg);
 
     let limit = if tight {
         1
-    } else if i.history.is_empty() {
+    } else if recent.is_empty() {
         current
     } else {
         let want = mem_slots.min(evidence.unwrap_or(ceiling)).clamp(1, ceiling);
@@ -358,30 +575,44 @@ pub fn decide(i: &TuneInput, now: f64) -> Decision {
         }
     };
 
-    let mut advice = vec![];
+    let mut notes = vec![];
     if let Some(p) = evidence {
-        let waited = i
-            .history
-            .samples()
+        let waited = recent
+            .iter()
             .any(|s| s.at >= now - i.cfg.slot_wait_window_s && s.wait_s > i.cfg.slot_wait_advice_s);
         let n = mem_slots.min(i.cfg.parallel_advice_max);
         if n > p && waited {
-            advice.push(Advice {
-                id: format!("ollama-parallel-{n}"),
-                text: format!(
+            notes.push(advice(
+                format!("ollama-parallel-{n}"),
+                format!(
                     "Memory allows {n} requests at once but Ollama runs only {p}. Set OLLAMA_NUM_PARALLEL={n} and restart Ollama."
                 ),
-                command: Some(parallel_command(i.cfg.os, n)),
-                action: None,
-            });
+                Some(env_command(i.cfg.os, &[("OLLAMA_NUM_PARALLEL", n.to_string())])),
+            ));
         }
     }
+
+    let unload: Vec<String> = if tight {
+        unload_choice(i, now).into_iter().collect()
+    } else {
+        vec![]
+    };
+    if tight {
+        notes.extend(tight_advice(i, slot_ctx, !unload.is_empty()));
+    }
+    let preload: Vec<String> = if tight {
+        vec![]
+    } else {
+        preload_choice(i, now, free, reserve, slot_ctx)
+            .into_iter()
+            .collect()
+    };
     Decision {
         limit,
-        keep_alive: vec![],
-        unload: vec![],
-        preload: vec![],
-        advice,
+        keep_alive: keep_alives(i, &recent, now, tight, &preload),
+        unload,
+        preload,
+        advice: notes,
         tight,
     }
 }
@@ -481,6 +712,8 @@ mod tests {
     struct Rig {
         mem: MemFacts,
         loaded: Vec<Loaded>,
+        installed: Vec<Installed>,
+        hints: Vec<Hint>,
         shapes: HashMap<String, KvShape>,
         history: History,
         ceiling: usize,
@@ -500,6 +733,8 @@ mod tests {
                     discrete_gpu: false,
                 },
                 loaded: vec![],
+                installed: vec![],
+                hints: vec![],
                 shapes: HashMap::new(),
                 history: History::default(),
                 ceiling: 8,
@@ -513,31 +748,38 @@ mod tests {
         /// `n` requests that ran with `inflight` at once, with this time to first token.
         fn samples(&mut self, inflight: u32, n: usize, ttfb: f64, wait_s: f64) {
             for k in 0..n {
-                self.history.push(Sample {
-                    model: "m".into(),
-                    at: 900.0 + k as f64,
-                    ctx_tokens: 1000,
-                    ttfb,
-                    tps: 20.0,
-                    in_flight: inflight,
-                    wait_s,
-                });
+                self.history.push(
+                    Sample {
+                        model: "m".into(),
+                        at: 900.0 + k as f64,
+                        ctx_tokens: 1000,
+                        ttfb,
+                        tps: 20.0,
+                        in_flight: inflight,
+                        wait_s,
+                    },
+                    1000.0,
+                );
             }
         }
         fn decide(&self) -> Decision {
+            self.decide_at(1000.0)
+        }
+        fn decide_at(&self, now: f64) -> Decision {
             decide(
                 &TuneInput {
                     mem: self.mem,
                     loaded: &self.loaded,
+                    installed: &self.installed,
                     shapes: &self.shapes,
                     history: &self.history,
                     ceiling: self.ceiling,
                     current_limit: self.current,
                     was_tight: self.was_tight,
-                    hints: &[],
+                    hints: &self.hints,
                     cfg: &self.cfg,
                 },
-                1000.0,
+                now,
             )
         }
     }
@@ -746,15 +988,18 @@ mod tests {
         let mut old = Rig::new(reserve + 8 * GIB);
         old.samples(2, 5, 0.9, 0.0);
         old.samples(3, 5, 1.4, 0.0);
-        old.history.push(Sample {
-            model: "m".into(),
-            at: 100.0,
-            ctx_tokens: 1000,
-            ttfb: 0.9,
-            tps: 20.0,
-            in_flight: 2,
-            wait_s: 9.0,
-        });
+        old.history.push(
+            Sample {
+                model: "m".into(),
+                at: 100.0,
+                ctx_tokens: 1000,
+                ttfb: 0.9,
+                tps: 20.0,
+                in_flight: 2,
+                wait_s: 9.0,
+            },
+            1000.0,
+        );
         assert!(old.decide().advice.is_empty());
         // memory that allows no more than Ollama runs: nothing to advise
         let mut tight_mem = Rig::new(reserve + GIB / 2); // mem_slots = 2
@@ -877,5 +1122,370 @@ mod tests {
         } = gate(sample_decision(), Mode::Auto, &owner());
         let _ = KV_BYTES_PER_TOKEN;
         let _ = kv_per_token(None);
+    }
+
+    // ---- tuner-03: keep-alive, unload, pre-load --------------------------------------
+
+    fn req(model: &str, at: f64) -> Sample {
+        Sample {
+            model: model.into(),
+            at,
+            ctx_tokens: 1000,
+            ttfb: 0.5,
+            tps: 20.0,
+            in_flight: 1,
+            wait_s: 0.0,
+        }
+    }
+
+    fn loaded(name: &str, size: u64, last_used: f64, in_flight: u32, served: bool) -> Loaded {
+        Loaded {
+            name: name.into(),
+            size,
+            size_vram: size,
+            context_length: None,
+            expires_at: None,
+            in_flight,
+            last_used: Some(last_used),
+            served_by_barnraise: served,
+        }
+    }
+
+    fn hint(model: &str, kind: HintKind) -> Hint {
+        Hint {
+            machine: "me".into(),
+            model: model.into(),
+            kind,
+            until: 5000.0,
+        }
+    }
+
+    /// A rig with an empty history for one model "a" asked at these times.
+    fn rig_with(free: u64, model: &str, at: &[f64]) -> Rig {
+        let mut r = Rig::new(free);
+        r.history = History::default();
+        for t in at {
+            r.history.push(req(model, *t), 1000.0);
+        }
+        r
+    }
+
+    fn keep(d: &Decision, m: &str) -> Option<KeepAlive> {
+        d.keep_alive.iter().find(|(n, _)| n == m).map(|(_, k)| *k)
+    }
+
+    #[test]
+    fn keepalive_from_gaps() {
+        let ample = 12 * GIB;
+        // fewer than 3 requests: Default (nothing to say)
+        assert_eq!(
+            keep(&rig_with(ample, "a", &[100.0, 700.0]).decide(), "a"),
+            None
+        );
+        // four requests with gaps of 600 s: 2 x p90 = 1200 s
+        let mut r = rig_with(ample, "a", &[]);
+        for k in 0..4 {
+            r.history.push(req("a", 600.0 * f64::from(k)), 1800.0);
+        }
+        assert_eq!(keep(&r.decide_at(1900.0), "a"), Some(KeepAlive::Secs(1200)));
+        // short gaps: 2 x 10 s is under 300 s, which is the default, so no entry
+        let mut busy = rig_with(ample, "a", &[]);
+        for k in 0..5 {
+            busy.history
+                .push(req("a", 1800.0 + 10.0 * k as f64), 1850.0);
+        }
+        assert_eq!(keep(&busy.decide_at(1900.0), "a"), None);
+        // a long gap clamps at 3600 s (gaps 300 and 2200: 2 x 2200 is over an hour)
+        let mut slow = rig_with(ample, "a", &[]);
+        for t in [3000.0, 3300.0, 5500.0] {
+            slow.history.push(req("a", t), 5500.0);
+        }
+        assert_eq!(
+            slow.decide_at(6000.0).keep_alive,
+            vec![("a".to_string(), KeepAlive::Secs(3600))]
+        );
+        // requests older than 60 minutes do not count
+        assert_eq!(keep(&r.decide_at(1800.0 + 3601.0), "a"), None);
+    }
+
+    #[test]
+    fn keepalive_tight_and_hints() {
+        let reserve = (MEM16 as f64 * 0.15) as u64;
+        let mk = |free: u64| {
+            let mut r = Rig::new(free);
+            r.history = History::default();
+            for k in 0..4 {
+                r.history.push(req("a", 100.0 + 600.0 * k as f64), 1900.0);
+            }
+            r.history.push(req("zzz", 1900.0), 1900.0);
+            r
+        };
+        let run = |r: &Rig| r.decide_at(1950.0);
+        let base = mk(reserve + 8 * GIB);
+        assert_eq!(keep(&run(&base), "a"), Some(KeepAlive::Secs(1200)));
+        // tight caps at 120 s
+        let tight = mk(reserve - 1);
+        assert_eq!(keep(&run(&tight), "a"), Some(KeepAlive::Secs(120)));
+        // KeepHot raises to at least 1800 s when not tight
+        let mut hot = mk(reserve + 8 * GIB);
+        hot.hints = vec![hint("a", HintKind::KeepHot)];
+        assert_eq!(keep(&run(&hot), "a"), Some(KeepAlive::Secs(1800)));
+        // ... but not when tight
+        let mut hot_tight = mk(reserve - 1);
+        hot_tight.hints = vec![hint("a", HintKind::KeepHot)];
+        assert_eq!(keep(&run(&hot_tight), "a"), Some(KeepAlive::Secs(120)));
+        // Release caps at 120 s, also for a model with a long keep-alive
+        let mut rel = mk(reserve + 8 * GIB);
+        rel.hints = vec![hint("a", HintKind::Release)];
+        assert_eq!(keep(&run(&rel), "a"), Some(KeepAlive::Secs(120)));
+        // an expired hint is ignored
+        let mut old = mk(reserve + 8 * GIB);
+        old.hints = vec![Hint {
+            until: 1900.0,
+            ..hint("a", HintKind::Release)
+        }];
+        assert_eq!(keep(&run(&old), "a"), Some(KeepAlive::Secs(1200)));
+        // never above 3600
+        let mut cap = mk(reserve + 8 * GIB);
+        cap.hints = vec![hint("a", HintKind::KeepHot)];
+        for d in [run(&cap), run(&base), run(&tight)] {
+            assert!(
+                d.keep_alive
+                    .iter()
+                    .all(|(_, k)| matches!(k, KeepAlive::Secs(s) if *s <= 3600))
+            );
+        }
+    }
+
+    #[test]
+    fn unload_choice_order() {
+        let reserve = (MEM16 as f64 * 0.15) as u64;
+        let mut r = Rig::new(reserve - 1);
+        r.loaded = vec![
+            loaded("recent", 4 * GIB, 990.0, 0, true), // used 10 s ago: too fresh
+            loaded("old-small", 2 * GIB, 100.0, 0, true),
+            loaded("old-big", 6 * GIB, 100.0, 0, true), // ties on use: the largest
+            loaded("older", GIB, 50.0, 0, true),        // least recently used wins over size
+        ];
+        assert_eq!(r.decide().unload, vec!["older".to_string()]);
+        r.loaded.retain(|m| m.name != "older");
+        assert_eq!(
+            r.decide().unload,
+            vec!["old-big".to_string()],
+            "tie on last use: largest"
+        );
+        r.loaded.retain(|m| m.name != "old-big");
+        assert_eq!(r.decide().unload, vec!["old-small".to_string()]);
+        // one at most, and none while memory is fine
+        let mut ok = Rig::new(reserve + 4 * GIB);
+        ok.loaded = vec![loaded("old", 4 * GIB, 100.0, 0, true)];
+        assert!(ok.decide().unload.is_empty(), "only when tight");
+        // the pool wants it hot: skipped
+        let mut hot = Rig::new(reserve - 1);
+        hot.loaded = vec![
+            loaded("old", 4 * GIB, 100.0, 0, true),
+            loaded("also", 2 * GIB, 200.0, 0, true),
+        ];
+        hot.hints = vec![hint("old", HintKind::KeepHot)];
+        assert_eq!(hot.decide().unload, vec!["also".to_string()]);
+    }
+
+    #[test]
+    fn unload_never_in_flight() {
+        let reserve = (MEM16 as f64 * 0.15) as u64;
+        let mut r = Rig::new(reserve - 1);
+        r.loaded = vec![
+            loaded("busy", 4 * GIB, 100.0, 1, true),
+            loaded("fresh", GIB, 960.0, 0, true),
+        ];
+        let d = r.decide();
+        assert!(
+            d.unload.is_empty(),
+            "a busy model and a model used 40 s ago stay"
+        );
+        // 60 s exactly is old enough
+        r.loaded[1].last_used = Some(940.0);
+        assert_eq!(r.decide().unload, vec!["fresh".to_string()]);
+    }
+
+    #[test]
+    fn unload_never_foreign_model() {
+        let reserve = (MEM16 as f64 * 0.15) as u64;
+        let mut r = Rig::new(reserve - 1);
+        r.loaded = vec![loaded("mine-outside", 8 * GIB, 0.0, 0, false)];
+        let d = r.decide();
+        assert!(d.unload.is_empty());
+        assert!(d.keep_alive.iter().all(|(m, _)| m != "mine-outside"));
+        assert!(d.preload.is_empty());
+        // keep-alive hints for a model barnraise never served change nothing either
+        r.hints = vec![hint("mine-outside", HintKind::Release)];
+        assert!(
+            r.decide()
+                .keep_alive
+                .iter()
+                .all(|(m, _)| m != "mine-outside")
+        );
+    }
+
+    #[test]
+    fn tight_without_candidate_advises() {
+        let reserve = (MEM16 as f64 * 0.15) as u64;
+        let mut r = Rig::new(reserve - 1);
+        r.loaded = vec![loaded("other-app", 8 * GIB, 0.0, 0, false)];
+        let d = r.decide();
+        let a = d
+            .advice
+            .iter()
+            .find(|a| a.id == "tight-nothing-to-unload")
+            .expect("advice");
+        assert!(a.text.contains("other programs"), "{}", a.text);
+        // with a candidate there is no such advice
+        r.loaded.push(loaded("mine", 2 * GIB, 0.0, 0, true));
+        assert!(
+            r.decide()
+                .advice
+                .iter()
+                .all(|a| a.id != "tight-nothing-to-unload")
+        );
+        // a large context while tight: flash attention + q8_0 KV cache, and a lower context length
+        let mut big = Rig::new(reserve - 1);
+        big.loaded = vec![Loaded {
+            context_length: Some(32768),
+            ..loaded("mine", 2 * GIB, 0.0, 0, true)
+        }];
+        let d = big.decide();
+        let kv = d
+            .advice
+            .iter()
+            .find(|a| a.id == "ollama-kv-q8")
+            .expect("kv advice");
+        assert!(
+            kv.command
+                .as_deref()
+                .unwrap()
+                .contains("OLLAMA_KV_CACHE_TYPE"),
+            "{kv:?}"
+        );
+        assert!(kv.action.is_none());
+        let ctx = d
+            .advice
+            .iter()
+            .find(|a| a.id.starts_with("ollama-context-"))
+            .expect("ctx advice");
+        assert!(ctx.text.contains("OLLAMA_CONTEXT_LENGTH"), "{}", ctx.text);
+        // not tight: neither
+        let ok = Rig::new(reserve + 8 * GIB);
+        assert!(
+            ok.decide()
+                .advice
+                .iter()
+                .all(|a| !a.id.starts_with("ollama-"))
+        );
+    }
+
+    #[test]
+    fn preload_rules() {
+        let reserve = (MEM16 as f64 * 0.15) as u64;
+        let inst = |n: &str, size| Installed {
+            name: n.into(),
+            size,
+        };
+        let mut r = Rig::new(reserve + 6 * GIB);
+        r.installed = vec![inst("warm", 3 * GIB), inst("big", 20 * GIB)];
+        r.hints = vec![hint("warm", HintKind::KeepHot)];
+        // need = 3 GiB + 512 MiB of context; free - need >= reserve
+        let d = r.decide();
+        assert_eq!(d.preload, vec!["warm".to_string()]);
+        assert_eq!(
+            keep(&d, "warm"),
+            Some(KeepAlive::Secs(1800)),
+            "pre-loaded models stay 30 min"
+        );
+        // not installed here: no
+        let mut gone = Rig::new(reserve + 6 * GIB);
+        gone.hints = vec![hint("warm", HintKind::KeepHot)];
+        assert!(gone.decide().preload.is_empty());
+        // already loaded: no
+        let mut have = Rig::new(reserve + 6 * GIB);
+        have.installed = vec![inst("warm", 3 * GIB)];
+        have.loaded = vec![loaded("warm", 3 * GIB, 900.0, 0, true)];
+        have.hints = vec![hint("warm", HintKind::KeepHot)];
+        assert!(have.decide().preload.is_empty());
+        // memory would be tight afterwards: no
+        let mut small = Rig::new(reserve + 3 * GIB);
+        small.installed = vec![inst("warm", 3 * GIB)];
+        small.hints = vec![hint("warm", HintKind::KeepHot)];
+        assert!(small.decide().preload.is_empty());
+        // tight now: no
+        let mut tight = Rig::new(reserve - 1);
+        tight.installed = vec![inst("warm", GIB / 4)];
+        tight.hints = vec![hint("warm", HintKind::KeepHot)];
+        assert!(tight.decide().preload.is_empty());
+        // hidden memory: no
+        let mut hidden = Rig::new(reserve + 6 * GIB);
+        hidden.mem.free = None;
+        hidden.installed = vec![inst("warm", GIB)];
+        hidden.hints = vec![hint("warm", HintKind::KeepHot)];
+        assert!(hidden.decide().preload.is_empty());
+        // Release is not a reason to load; neither is a missing hint
+        let mut rel = Rig::new(reserve + 6 * GIB);
+        rel.installed = vec![inst("warm", GIB)];
+        rel.hints = vec![hint("warm", HintKind::Release)];
+        assert!(rel.decide().preload.is_empty());
+        rel.hints = vec![];
+        assert!(rel.decide().preload.is_empty());
+        // two hints: one pre-load, the first by name
+        let mut two = Rig::new(reserve + 6 * GIB);
+        two.installed = vec![inst("b", GIB), inst("a", GIB)];
+        two.hints = vec![hint("b", HintKind::KeepHot), hint("a", HintKind::KeepHot)];
+        assert_eq!(two.decide().preload, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn deterministic_under_shuffle() {
+        let reserve = (MEM16 as f64 * 0.15) as u64;
+        let mut r = Rig::new(reserve - 1);
+        r.history = History::default();
+        for (k, m) in ["a", "b", "a", "b", "a", "b", "a"].iter().enumerate() {
+            r.history.push(req(m, 100.0 + 400.0 * k as f64), 2900.0);
+        }
+        r.loaded = vec![
+            loaded("x", 2 * GIB, 100.0, 0, true),
+            loaded("y", 2 * GIB, 100.0, 0, true),
+            loaded("z", 3 * GIB, 100.0, 0, true),
+        ];
+        r.hints = vec![hint("a", HintKind::Release), hint("b", HintKind::KeepHot)];
+        let first = r.decide();
+        assert_eq!(first, r.decide(), "same input, same output");
+        let mut shuffled = Rig::new(reserve - 1);
+        shuffled.history = History::default();
+        for (k, m) in ["a", "b", "a", "b", "a", "b", "a"].iter().enumerate().rev() {
+            shuffled
+                .history
+                .push(req(m, 100.0 + 400.0 * k as f64), 2900.0);
+        }
+        shuffled.loaded = r.loaded.iter().rev().cloned().collect();
+        shuffled.hints = r.hints.iter().rev().cloned().collect();
+        assert_eq!(first, shuffled.decide(), "input order does not matter");
+        assert_eq!(first.unload, vec!["z".to_string()], "largest of the ties");
+    }
+
+    #[test]
+    fn history_is_a_ring() {
+        let mut h = History::default();
+        for k in 0..250 {
+            h.push(req("a", f64::from(k)), f64::from(k));
+        }
+        assert_eq!(h.len(), HISTORY_MAX, "200 entries");
+        assert_eq!(h.recent(249.0).len(), 200);
+        // entries older than 60 minutes drop on the next push
+        h.push(req("a", 5000.0), 5000.0);
+        assert_eq!(h.len(), 1);
+        // recent() applies the window to a later `now` without a push
+        let mut g = History::default();
+        g.push(req("a", 0.0), 0.0);
+        g.push(req("a", 3000.0), 3000.0);
+        assert_eq!(g.recent(3500.0).len(), 2);
+        assert_eq!(g.recent(3700.0).len(), 1);
     }
 }

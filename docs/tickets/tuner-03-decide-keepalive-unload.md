@@ -1,6 +1,6 @@
 # tuner-03 Decide: keep-alive from request gaps, one unload when tight
 
-Size M (1.5 d) | Depends on: tuner-02 | Status: todo
+Size M (1.5 d) | Depends on: tuner-02 | Status: done
 
 ## Why
 Keep popular models loaded and free memory from idle ones, without any model option.
