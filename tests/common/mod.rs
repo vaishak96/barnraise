@@ -105,6 +105,10 @@ pub struct Fb {
     pub pull_steps: u32,
     pub pull_step_ms: u64,
     pub pull_error: bool,
+    /// What `/api/ps` answers in full (name, size, size_vram, context_length, expires_at); `None` lists `loaded` by name.
+    pub ps: Mutex<Option<Vec<Value>>>,
+    /// Every POST the backend got: path and JSON body (tuner tests read what is on the wire).
+    pub calls: Mutex<Vec<(String, Value)>>,
 }
 
 #[derive(Clone)]
@@ -125,6 +129,7 @@ pub struct BackendOpts {
     pub pull_step_ms: u64,
     /// `/api/pull` answers with an error line instead of downloading.
     pub pull_error: bool,
+    pub ps: Option<Vec<Value>>,
 }
 
 impl Default for BackendOpts {
@@ -141,6 +146,7 @@ impl Default for BackendOpts {
             pull_steps: 2,
             pull_step_ms: 0,
             pull_error: false,
+            ps: None,
         }
     }
 }
@@ -173,7 +179,13 @@ async fn fb_handler(State(fb): State<Arc<Fb>>, req: Request) -> Response {
         let models = fb.models.lock().unwrap().clone();
         return match path.as_str() {
             "/api/tags" if fb.ollama => json_resp(200, &json!({"models": tagged(&models)})),
-            "/api/ps" if fb.ollama => json_resp(200, &json!({"models": names(&fb.loaded)})),
+            "/api/ps" if fb.ollama => {
+                let full = fb.ps.lock().unwrap().clone();
+                json_resp(
+                    200,
+                    &json!({"models": full.unwrap_or_else(|| names(&fb.loaded).as_array().unwrap().clone())}),
+                )
+            }
             "/v1/models" => json_resp(
                 200,
                 &json!({"data": models.iter().map(|m| json!({"id": m})).collect::<Vec<_>>()}),
@@ -185,6 +197,7 @@ async fn fb_handler(State(fb): State<Arc<Fb>>, req: Request) -> Response {
         .await
         .unwrap();
     let r: Value = serde_json::from_slice(&body).unwrap();
+    fb.calls.lock().unwrap().push((path.clone(), r.clone()));
     if path == "/api/pull" && fb.ollama {
         return fb_pull(&fb, r["model"].as_str().unwrap_or("").to_string());
     }
@@ -312,6 +325,8 @@ impl FakeBackend {
             pull_steps: o.pull_steps,
             pull_step_ms: o.pull_step_ms,
             pull_error: o.pull_error,
+            ps: Mutex::new(o.ps.clone()),
+            calls: Mutex::default(),
         });
         let (l, port) = bind_free().await;
         let app = Router::new().fallback(fb_handler).with_state(fb.clone());

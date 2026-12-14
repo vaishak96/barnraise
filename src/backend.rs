@@ -15,6 +15,48 @@ pub struct Listed {
     pub digest: Option<String>,
 }
 
+/// One loaded model with what `/api/ps` says about it. Unknown optional fields stay `None`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LoadedModel {
+    pub name: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub size_vram: u64,
+    #[serde(default)]
+    pub context_length: Option<u32>,
+    /// Seconds since the Unix epoch when the model unloads if nothing asks for it.
+    #[serde(default)]
+    pub expires_at: Option<f64>,
+}
+
+impl LoadedModel {
+    /// Part of the model runs on the CPU.
+    pub fn spills(&self) -> bool {
+        self.size_vram < self.size
+    }
+
+    fn from_ps(m: &Value) -> Option<Self> {
+        Some(Self {
+            name: m["name"].as_str()?.to_string(),
+            size: m["size"].as_u64().unwrap_or(0),
+            size_vram: m["size_vram"].as_u64().unwrap_or(0),
+            context_length: m["context_length"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok()),
+            expires_at: m["expires_at"]
+                .as_str()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| t.timestamp() as f64),
+        })
+    }
+
+    /// The `loaded_detail` of an agent's `/barnraise/info`; an agent that predates it gives none.
+    pub fn from_info(info: &Value) -> Vec<Self> {
+        serde_json::from_value(info["loaded_detail"].clone()).unwrap_or_default()
+    }
+}
+
 pub struct Backend {
     pub url: String,
     kind: Mutex<String>,
@@ -124,18 +166,26 @@ impl Backend {
     /// Models already in memory. llama-server serves one model, always loaded.
     pub async fn loaded(&self, installed: &[String]) -> Vec<String> {
         if self.kind() == "ollama" {
-            let d = self.get_json("/api/ps").await.unwrap_or(Value::Null);
-            d["models"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|m| m["name"].as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default()
+            self.loaded_detail()
+                .await
+                .into_iter()
+                .map(|m| m.name)
+                .collect()
         } else {
             installed.to_vec()
         }
+    }
+
+    /// Loaded models with size, memory on the GPU, context and unload time (Ollama only; llama-server gives none).
+    pub async fn loaded_detail(&self) -> Vec<LoadedModel> {
+        if self.kind() != "ollama" {
+            return vec![];
+        }
+        let d = self.get_json("/api/ps").await.unwrap_or(Value::Null);
+        d["models"]
+            .as_array()
+            .map(|a| a.iter().filter_map(LoadedModel::from_ps).collect())
+            .unwrap_or_default()
     }
 
     /// Cache shape of an Ollama model from `/api/show`, asked once per digest.

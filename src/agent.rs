@@ -411,7 +411,7 @@ impl Agent {
 
     pub async fn info(&self) -> Value {
         let (mut ok, mut reason) = self.evaluate();
-        let (models, loaded, sizes, shapes) = match self.backend.listing().await {
+        let (models, loaded, sizes, shapes, detail) = match self.backend.listing().await {
             Some(i) => {
                 let sizes: std::collections::HashMap<String, u64> = i
                     .iter()
@@ -432,18 +432,29 @@ impl Agent {
                         }
                     }
                 }
-                let loaded = self.backend.loaded(&names).await;
+                let detail = self.backend.loaded_detail().await;
+                let loaded = if self.backend.kind() == "ollama" {
+                    detail.iter().map(|m| m.name.clone()).collect()
+                } else {
+                    names.clone()
+                };
                 let sizes: std::collections::HashMap<String, u64> = names
                     .iter()
                     .filter_map(|n| Some((n.clone(), *sizes.get(n)?)))
                     .collect();
-                (names, loaded, sizes, shapes)
+                (names, loaded, sizes, shapes, detail)
             }
             None => {
                 if ok {
                     (ok, reason) = (false, "backend unreachable".into());
                 }
-                (vec![], vec![], Default::default(), Default::default())
+                (
+                    vec![],
+                    vec![],
+                    Default::default(),
+                    Default::default(),
+                    vec![],
+                )
             }
         };
         if !ok {
@@ -451,7 +462,7 @@ impl Agent {
         }
         let c = lock(&self.cfg);
         json!({"name": c.name, "version": VERSION, "backend": self.backend.kind(), "models": models,
-               "loaded": loaded, "model_bytes": sizes, "model_shapes": shapes, "allow_pull": c.allow_pull, "pull": self.pull_status(), "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent,
+               "loaded": loaded, "loaded_detail": detail, "model_bytes": sizes, "model_shapes": shapes, "allow_pull": c.allow_pull, "pull": self.pull_status(), "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent,
                "accepting": ok, "reason": reason, "profile": shared_profile(&c),
                "primary_down_s": lock(&self.primary_down).map(|t| t.elapsed().as_secs_f64()),
                "shard": {"allowed": c.allow_shard, "mem_mb": c.shard_mem, "active": self.shard.active()}})

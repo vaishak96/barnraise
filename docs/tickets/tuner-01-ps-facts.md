@@ -1,6 +1,6 @@
 # tuner-01 Loaded model details from /api/ps
 
-Size S (1 d) | Depends on: none | Status: todo
+Size S (1 d) | Depends on: none | Status: done
 
 ## Why
 The tuner and the pool cannot see CPU spill, loaded context or when a model will unload, because only names are read (research gap 3).
