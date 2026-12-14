@@ -1,6 +1,6 @@
 # fix-03 The owner key cannot be linked to a member
 
-Size S (0.5 d) | Depends on: points-02 | Status: todo
+Size S (0.5 d) | Depends on: points-02 | Status: done
 
 ## Why
 Source: simulation report, bug 3. The owner's key is never a member's key and must never hold points (spec 15, People). `key-link` with the owner key and a member returned 200; the key then carried a points object and the member could no longer get a key of their own. Founder decision (2026-12-14): block it, with a clear refusal.

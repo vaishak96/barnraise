@@ -1677,3 +1677,43 @@ async fn the_owner_grants_points_and_turns_them_off_and_the_keys_table_shows_the
     assert_eq!(r.status(), 403);
     assert_eq!(a.state().await["pool"]["points"]["enabled"], true);
 }
+
+#[tokio::test]
+async fn the_owner_key_cannot_be_linked_to_a_member() {
+    let _g = serial();
+    let a = AppProc::start(free_port()).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": free_port()}),
+    )
+    .await;
+    a.ok("invite", json!({"person": "ann"})).await;
+    let st = a.state().await;
+    let own = st["pool"]["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["name"] == "app")
+        .expect("the owner's key is listed")
+        .clone();
+    let (status, body) = a
+        .act("key-link", json!({"key_id": own["id"], "person": "ann"}))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string().contains("owner's key cannot be linked"),
+        "{body}"
+    );
+    let st = a.state().await;
+    let own = st["pool"]["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["name"] == "app")
+        .unwrap()
+        .clone();
+    assert_eq!(own["linked_to"], Value::Null, "{own}");
+    assert!(!own.to_string().contains("\"points\":{"), "{own}");
+    // ann can still get a key of her own
+    a.ok("key-create-for", json!({"person": "ann"})).await;
+}

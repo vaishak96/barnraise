@@ -485,7 +485,11 @@ mod tests {
             asked.push(j.model().to_string());
             (asked.len() > 1).then_some(0)
         });
-        assert_eq!(asked, ["m", "other"], "the second job of model m is not tried");
+        assert_eq!(
+            asked,
+            ["m", "other"],
+            "the second job of model m is not tried"
+        );
         assert_eq!(got.unwrap().0.key, 3);
     }
 }

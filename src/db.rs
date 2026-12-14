@@ -98,6 +98,8 @@ pub enum LinkError {
     PersonHasKey,
     KeyAlreadyLinked,
     OwnerPerson,
+    /// The owner's own key never belongs to a member.
+    OwnerKey,
     /// Unlinking a key that holds points would move them to another person.
     HasPoints,
 }
@@ -111,6 +113,7 @@ impl std::fmt::Display for LinkError {
             LinkError::PersonHasKey => "that member already has a key",
             LinkError::KeyAlreadyLinked => "that key already belongs to a member",
             LinkError::OwnerPerson => "the owner has no key to link",
+            LinkError::OwnerKey => "the owner's key cannot be linked to a member",
             LinkError::HasPoints => "that key holds points and cannot change member",
         })
     }
@@ -899,17 +902,26 @@ impl Db {
         let db_err = |_| LinkError::NoSuchKey;
         let mut c = self.c();
         let tx = c.transaction().map_err(db_err)?;
-        let k: Option<(bool, Option<PersonId>)> = tx
+        let k: Option<(bool, Option<PersonId>, bool)> = tx
             .query_row(
-                "SELECT revoked, person_id FROM keys WHERE id=?",
+                "SELECT revoked, person_id, owner FROM keys WHERE id=?",
                 [key],
-                |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? != 0,
+                        r.get(1)?,
+                        r.get::<_, i64>(2)? != 0,
+                    ))
+                },
             )
             .optional()
             .map_err(db_err)?;
-        let (revoked, linked) = k.ok_or(LinkError::NoSuchKey)?;
+        let (revoked, linked, owner_key) = k.ok_or(LinkError::NoSuchKey)?;
         if revoked {
             return Err(LinkError::Revoked);
+        }
+        if owner_key {
+            return Err(LinkError::OwnerKey);
         }
         let owner: Option<i64> = tx
             .query_row("SELECT owner FROM people WHERE id=?", [person], |r| {
@@ -1951,6 +1963,19 @@ CREATE TABLE usage(
         db.unlink_key(key).unwrap();
         assert_eq!(db.keys_with_usage()[0].linked_to, None);
         assert_eq!(db.keys_with_usage()[0].tokens_total, 11);
+    }
+
+    #[test]
+    fn the_owners_key_is_never_linked_to_a_member() {
+        let (_d, db) = db();
+        machine(&db, "ann");
+        db.reset_key("app", NewKey::default()).unwrap();
+        let app = key_id(&db, "app");
+        assert_eq!(
+            db.link_key(app, person(&db, "ann")),
+            Err(LinkError::OwnerKey)
+        );
+        assert_eq!(db.keys_with_usage()[0].linked_to, None);
     }
 
     #[test]
