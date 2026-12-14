@@ -712,7 +712,7 @@ impl Sim {
                     LoadedModel {
                         name: MODELS[i].0.into(),
                         size: MODELS[i].1,
-                        size_vram: MODELS[i].1,
+                        size_vram: Some(MODELS[i].1),
                         in_flight: l.active,
                         context_length: Some(4096),
                         expires_at: Some(T0 + l.expires_at),

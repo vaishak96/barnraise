@@ -21,8 +21,9 @@ pub struct LoadedModel {
     pub name: String,
     #[serde(default)]
     pub size: u64,
+    /// Bytes in GPU memory; `None` when Ollama did not say.
     #[serde(default)]
-    pub size_vram: u64,
+    pub size_vram: Option<u64>,
     /// Requests running on it now (filled in by the agent, not by Ollama).
     #[serde(default)]
     pub in_flight: u32,
@@ -34,16 +35,17 @@ pub struct LoadedModel {
 }
 
 impl LoadedModel {
-    /// Part of the model runs on the CPU.
+    /// Part of the model runs on the CPU: `size_vram` was reported and is under `size`. (Whether a
+    /// machine without a GPU counts is for the caller to say.)
     pub fn spills(&self) -> bool {
-        self.size_vram < self.size
+        self.size_vram.is_some_and(|v| v < self.size)
     }
 
     pub(crate) fn from_ps(m: &Value) -> Option<Self> {
         Some(Self {
             name: m["name"].as_str()?.to_string(),
             size: m["size"].as_u64().unwrap_or(0),
-            size_vram: m["size_vram"].as_u64().unwrap_or(0),
+            size_vram: m["size_vram"].as_u64(),
             in_flight: 0,
             context_length: m["context_length"]
                 .as_u64()

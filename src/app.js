@@ -403,7 +403,7 @@ function tunerBlock(t) {
   if (t.reason) out.append(h('div', { class: 'dim' }, t.reason));
   out.append(h('div', {}, `Running up to ${t.limit} request${t.limit === 1 ? '' : 's'} at once; your ceiling is ${t.ceiling}.`));
   (t.loaded || []).forEach(m => out.append(h('div', { class: 'dim' },
-    `${m.name}: ${(m.size / 1e9).toFixed(1)} GB${m.size_vram < m.size ? ', partly on the processor' : ''}${m.unloads_in_s != null ? `, unloads in ${Math.max(1, Math.round(m.unloads_in_s / 60))} min` : ''}`)));
+    `${m.name}: ${(m.size / 1e9).toFixed(1)} GB${m.size_vram != null && m.size_vram < m.size ? ', partly on the processor' : ''}${m.unloads_in_s != null ? `, unloads in ${Math.max(1, Math.round(m.unloads_in_s / 60))} min` : ''}`)));
   (t.advice || []).forEach(a => {
     const node = h('div', { class: 'warn pod-suggest' }, h('div', {}, a.text));
     if (a.command) { const c = h('span', { class: 'code' }, a.command); const cb = btn('Copy', () => copy(a.command, cb)); node.append(h('div', {}, c, ' ', cb)); }

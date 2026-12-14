@@ -39,7 +39,10 @@ async fn ps_detail_full() {
     let d = backend(&fb.url(), "ollama").loaded_detail().await;
     assert_eq!(d.len(), 1);
     assert_eq!(d[0].name, "m1");
-    assert_eq!((d[0].size, d[0].size_vram), (6_000_000_000, 4_000_000_000));
+    assert_eq!(
+        (d[0].size, d[0].size_vram),
+        (6_000_000_000, Some(4_000_000_000))
+    );
     assert!(d[0].spills());
     assert_eq!(d[0].context_length, Some(4096));
     assert_eq!(d[0].expires_at, Some(1_797_242_700.0));
@@ -166,7 +169,7 @@ fn resident(name: &str) -> LoadedModel {
     LoadedModel {
         name: name.into(),
         size: 4 * GIB,
-        size_vram: 4 * GIB,
+        size_vram: Some(4 * GIB),
         in_flight: 0,
         context_length: Some(4096),
         expires_at: None,

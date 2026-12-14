@@ -41,7 +41,8 @@ pub struct MemFacts {
 pub struct Loaded {
     pub name: String,
     pub size: u64,
-    pub size_vram: u64,
+    /// `None` when Ollama did not report it.
+    pub size_vram: Option<u64>,
     pub context_length: Option<u32>,
     pub expires_at: Option<f64>,
     pub in_flight: u32,
@@ -50,9 +51,13 @@ pub struct Loaded {
 }
 
 impl Loaded {
-    /// Part of the model runs on the CPU: under `frac` of it is in GPU memory.
-    fn spills(&self, frac: f64) -> bool {
-        (self.size_vram as f64) < self.size as f64 * frac
+    /// Part of the model runs on the CPU: under `frac` of it is in GPU memory. Only meaningful
+    /// on a machine with a GPU and when Ollama reported `size_vram`; otherwise nothing spills.
+    fn spills(&self, frac: f64, has_gpu: bool) -> bool {
+        has_gpu
+            && self
+                .size_vram
+                .is_some_and(|v| (v as f64) < self.size as f64 * frac)
     }
 }
 
@@ -304,7 +309,7 @@ fn is_tight(i: &TuneInput, free: u64, reserve: u64) -> bool {
         reserve
     };
     let spill = i.loaded.iter().any(|a| {
-        a.spills(i.cfg.spill_frac)
+        a.spills(i.cfg.spill_frac, i.mem.unified || i.mem.discrete_gpu)
             && i.loaded
                 .iter()
                 .any(|b| b.in_flight == 0 && b.name != a.name)
@@ -864,7 +869,7 @@ mod tests {
         let m = |n: &str, vram| Loaded {
             name: n.into(),
             size: 100,
-            size_vram: vram,
+            size_vram: Some(vram),
             context_length: None,
             expires_at: None,
             in_flight: 0,
@@ -875,6 +880,33 @@ mod tests {
         assert!(sp.decide().tight);
         sp.loaded = vec![m("a", 94)];
         assert!(!sp.decide().tight, "no other idle model, nothing to free");
+    }
+
+    #[test]
+    fn cpu_only_machine_is_not_spilling() {
+        let m = |n: &str, vram| Loaded {
+            name: n.into(),
+            size: 100,
+            size_vram: vram,
+            context_length: None,
+            expires_at: None,
+            in_flight: 0,
+            last_used: Some(0.0),
+            served_by_barnraise: true,
+        };
+        // no GPU at all: size_vram 0 is how Ollama reports a model that lives in system memory
+        let mut c = Rig::new(10 * GIB);
+        c.mem.unified = false;
+        c.loaded = vec![m("a", Some(0)), m("b", Some(0))];
+        assert!(!c.decide().tight, "CPU-only is not spilling");
+        // a GPU machine whose Ollama did not report size_vram: unknown is not a spill
+        let mut u = Rig::new(10 * GIB);
+        u.loaded = vec![m("a", None), m("b", None)];
+        assert!(!u.decide().tight, "unreported size_vram is not a spill");
+        // a GPU machine with a reported partial offload still is
+        let mut g = Rig::new(10 * GIB);
+        g.loaded = vec![m("a", Some(94)), m("b", Some(100))];
+        assert!(g.decide().tight);
     }
 
     #[test]
@@ -916,7 +948,7 @@ mod tests {
         r.loaded = vec![Loaded {
             name: "big".into(),
             size: GIB,
-            size_vram: GIB,
+            size_vram: Some(GIB),
             context_length: None,
             expires_at: None,
             in_flight: 1,
@@ -1181,7 +1213,7 @@ mod tests {
         Loaded {
             name: name.into(),
             size,
-            size_vram: size,
+            size_vram: Some(size),
             context_length: None,
             expires_at: None,
             in_flight,
