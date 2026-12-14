@@ -27,7 +27,7 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [points-10](points-10-points-simulation.md) | Simulation checks and golden file (points) | points-07, points-08, pod-08 | M | done |
 | [points-11](points-11-points-docs.md) | Docs, spec amendments, release notes (points) | points-09, points-10 | S | done |
 | [fix-01](fix-01-load-it-shares-the-model.md) | Load it makes the model servable | pod-05 | S | todo |
-| [fix-02](fix-02-priority-weight-under-load.md) | A weight 4 key gets 4 times the grants under load | points-07 | S | todo |
+| [fix-02](fix-02-priority-weight-under-load.md) | A weight 4 key gets 4 times the grants under load | points-07 | S | done |
 | [fix-03](fix-03-owner-key-cannot-be-linked.md) | The owner key cannot be linked to a member | points-02 | S | todo |
 | [fix-04](fix-04-lockout-loopback-and-retry-after.md) | Lockout spares loopback, Retry-After tells the real wait | none | S | todo |
 | [fix-05](fix-05-metrics-gaps.md) | Metrics: points burned, revoked keys | points-07 | S | todo |

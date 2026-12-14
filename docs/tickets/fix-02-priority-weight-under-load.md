@@ -1,6 +1,6 @@
 # fix-02 A weight 4 key gets 4 times the grants under load
 
-Size M (1.5 d) | Depends on: points-07 | Status: todo
+Size M (1.5 d) | Depends on: points-07 | Status: done
 
 ## Why
 Source: simulation report, bug 2. Spec 15: a backlogged key of weight 4 gets four times the grants of a key of weight 1. In a closed loop over the real pool (4 keys, 9 places) the weight 4 keys got 1.5 to 2.2 times as many answers. The queue unit tests use a static backlog and pass; the pool path was not tested under load. Diagnose first with a deterministic test, and if 4 times is not what the spec promises, fix the docs instead.
