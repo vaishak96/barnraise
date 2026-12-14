@@ -289,3 +289,24 @@ async fn points_counters_say_what_was_earned_and_why_not() {
     assert!(text.contains("# TYPE barnraise_points_earned_total counter"));
     c.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_key_keeps_its_counters() {
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    let token = "bra_metrics_test";
+    *c.pool.metrics_token.lock().unwrap() = token.into();
+    let gone =
+        c.db.create_key("gone", barnraise::db::NewKey::default())
+            .unwrap();
+    c.refresh().await;
+    assert_eq!(c.request(&chat(), Some(&gone), &[]).await.0, 200);
+    assert!(c.db.revoke_key("gone"));
+    let (_, text) = scrape(&c, Some(token)).await;
+    assert_eq!(
+        metric(&text, "barnraise_key_requests_total{key=\"gone\"}"),
+        1.0,
+        "a counter must not vanish when its key is revoked"
+    );
+    c.close().await;
+}

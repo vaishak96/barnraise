@@ -98,6 +98,8 @@ pub enum LinkError {
     PersonHasKey,
     KeyAlreadyLinked,
     OwnerPerson,
+    /// The owner's own key never belongs to a member.
+    OwnerKey,
     /// Unlinking a key that holds points would move them to another person.
     HasPoints,
 }
@@ -111,6 +113,7 @@ impl std::fmt::Display for LinkError {
             LinkError::PersonHasKey => "that member already has a key",
             LinkError::KeyAlreadyLinked => "that key already belongs to a member",
             LinkError::OwnerPerson => "the owner has no key to link",
+            LinkError::OwnerKey => "the owner's key cannot be linked to a member",
             LinkError::HasPoints => "that key holds points and cannot change member",
         })
     }
@@ -331,6 +334,7 @@ impl crate::points::PointsStore for Db {
                             .map_err(err)?;
                     }
                     match source {
+                        _ if e.is_refund() => log("refund", amount, None, None),
                         Source::Earn => Ok(()),
                         Source::Grant => log("grant", amount, None, note.as_deref()),
                         Source::Refund => log("refund", amount, None, None),
@@ -899,17 +903,26 @@ impl Db {
         let db_err = |_| LinkError::NoSuchKey;
         let mut c = self.c();
         let tx = c.transaction().map_err(db_err)?;
-        let k: Option<(bool, Option<PersonId>)> = tx
+        let k: Option<(bool, Option<PersonId>, bool)> = tx
             .query_row(
-                "SELECT revoked, person_id FROM keys WHERE id=?",
+                "SELECT revoked, person_id, owner FROM keys WHERE id=?",
                 [key],
-                |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? != 0,
+                        r.get(1)?,
+                        r.get::<_, i64>(2)? != 0,
+                    ))
+                },
             )
             .optional()
             .map_err(db_err)?;
-        let (revoked, linked) = k.ok_or(LinkError::NoSuchKey)?;
+        let (revoked, linked, owner_key) = k.ok_or(LinkError::NoSuchKey)?;
         if revoked {
             return Err(LinkError::Revoked);
+        }
+        if owner_key {
+            return Err(LinkError::OwnerKey);
         }
         let owner: Option<i64> = tx
             .query_row("SELECT owner FROM people WHERE id=?", [person], |r| {
@@ -1130,6 +1143,17 @@ impl Db {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap_or((0, 0))
+    }
+
+    /// Does `person` have a live key?
+    pub fn person_has_key(&self, person: PersonId) -> bool {
+        self.c()
+            .query_row(
+                "SELECT 1 FROM keys WHERE person_id=? AND revoked=0",
+                [person],
+                |_| Ok(()),
+            )
+            .is_ok()
     }
 
     /// Who a key belongs to: `(person, owner's key)`; `None` when there is no such key.
@@ -1597,7 +1621,7 @@ impl Db {
             "SELECT k.name, COALESCE(SUM(u.status=200),0), COALESCE(SUM(u.status<>200),0), \
              COALESCE(SUM(CASE WHEN u.status=200 THEN u.prompt_tokens END),0), \
              COALESCE(SUM(CASE WHEN u.status=200 THEN u.completion_tokens END),0) \
-             FROM keys k LEFT JOIN usage u ON u.key_id=k.id WHERE k.revoked=0 GROUP BY k.id ORDER BY k.id",
+             FROM keys k LEFT JOIN usage u ON u.key_id=k.id GROUP BY k.id ORDER BY k.id",
         ) else {
             return vec![];
         };
@@ -1951,6 +1975,19 @@ CREATE TABLE usage(
         db.unlink_key(key).unwrap();
         assert_eq!(db.keys_with_usage()[0].linked_to, None);
         assert_eq!(db.keys_with_usage()[0].tokens_total, 11);
+    }
+
+    #[test]
+    fn the_owners_key_is_never_linked_to_a_member() {
+        let (_d, db) = db();
+        machine(&db, "ann");
+        db.reset_key("app", NewKey::default()).unwrap();
+        let app = key_id(&db, "app");
+        assert_eq!(
+            db.link_key(app, person(&db, "ann")),
+            Err(LinkError::OwnerKey)
+        );
+        assert_eq!(db.keys_with_usage()[0].linked_to, None);
     }
 
     #[test]

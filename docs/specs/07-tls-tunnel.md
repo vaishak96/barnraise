@@ -36,6 +36,7 @@ on `/pool/*`; ordinary API clients just use a key. `serve` refuses `--plain-http
 Per-address rate limit (100 req/s, `--rate-limit`), lockout after 10 failures in 60 s for 300 s, connection cap
 (`--max-connections`, 512), 10 s header timeout, 5 s handshake timeout, 30 s body timeout, 8 MB body cap, generic error
 messages (no certificate or token detail), `#![forbid(unsafe_code)]`. Dashboard and app have their own limits.
+As built (fix-04): failed TLS handshakes from a loopback address do not count towards the lockout (wrong API keys from loopback still do), and a refused request carries `Retry-After` with the seconds that are really left (the rest of the one-second rate window, or of the lockout).
 
 ## Honest trade-offs
 - **No CA means no revocation list.** Trust is the fingerprint you were given. Compare it by another channel; the app and

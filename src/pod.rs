@@ -233,8 +233,17 @@ pub fn advise(input: &Input, now: f64) -> Vec<Suggestion> {
         else {
             continue;
         };
+        // a suggestion already shown keeps its machine, so a card does not flip between views
+        let shown_here = |m: &MachineFacts| {
+            input
+                .memory
+                .iter()
+                .any(|s| s.machine == m.name && s.model == model)
+        };
         let Some((m, needs_disk, needs_mem)) = machines
             .iter()
+            .filter(|m| shown_here(m))
+            .chain(machines.iter().filter(|m| !shown_here(m)))
             .filter(|m| !out.iter().any(|s| s.machine == m.name) && !held_back(&m.name, model))
             .find_map(|m| candidate(m, model, fact, cfg).map(|(d, n)| (m, d, n)))
         else {
@@ -491,6 +500,32 @@ mod tests {
         assert!(one_candidate(with_mem(Some(5_671_088_639))).is_empty());
         let hidden = one_candidate(with_mem(None));
         assert_eq!(hidden[0].needs_mem, Some(5_671_088_640));
+    }
+
+    #[test]
+    fn a_shown_suggestion_keeps_its_machine_while_the_ranking_moves() {
+        let ws = [wait("q:4b", 30.0)];
+        let mut ms = vec![
+            holder("big", "q:4b", FOUR_GB),
+            MachineFacts {
+                in_flight: 0,
+                ..machine("a")
+            },
+            MachineFacts {
+                in_flight: 1,
+                ..machine("b")
+            },
+        ];
+        let first = advise_with(&ms, &ws, &[]);
+        assert_eq!(pairs(&first), [("a", "q:4b")]);
+        let seen = [shown(&first[0], NOW - 5.0)];
+        // a gets busier and b freer: the ranking now prefers b, the card stays on a
+        (ms[1].in_flight, ms[2].in_flight) = (3, 0);
+        assert_eq!(pairs(&advise_with(&ms, &ws, &[])), [("b", "q:4b")]);
+        assert_eq!(pairs(&advise_with(&ms, &ws, &seen)), [("a", "q:4b")]);
+        // when a cannot take it any more the ranking decides again
+        ms[1].can_pull = false;
+        assert_eq!(pairs(&advise_with(&ms, &ws, &seen)), [("b", "q:4b")]);
     }
 
     #[test]

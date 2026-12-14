@@ -26,8 +26,17 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [points-09](points-09-points-e2e.md) | E2E: this Mac plus 4 simulated machines | points-07, points-08 | S | done |
 | [points-10](points-10-points-simulation.md) | Simulation checks and golden file (points) | points-07, points-08, pod-08 | M | done |
 | [points-11](points-11-points-docs.md) | Docs, spec amendments, release notes (points) | points-09, points-10 | S | done |
+| [fix-01](fix-01-load-it-shares-the-model.md) | Load it makes the model servable | pod-05 | S | done |
+| [fix-02](fix-02-priority-weight-under-load.md) | A weight 4 key gets 4 times the grants under load | points-07 | S | done |
+| [fix-03](fix-03-owner-key-cannot-be-linked.md) | The owner key cannot be linked to a member | points-02 | S | done |
+| [fix-04](fix-04-lockout-loopback-and-retry-after.md) | Lockout spares loopback, Retry-After tells the real wait | none | S | done |
+| [fix-05](fix-05-metrics-gaps.md) | Metrics: points burned, revoked keys | points-07 | S | done |
+| [fix-06](fix-06-suggestion-target-is-stable.md) | A shown suggestion keeps its machine | pod-04 | S | done |
+| [fix-07](fix-07-second-key-for-a-person.md) | A second Create key for gives a plain message | points-06 | S | done |
+| [fix-08](fix-08-refunds-in-the-audit-table.md) | Refunds are written to points_event | points-07 | S | done |
+| [fix-09](fix-09-hidden-gpu-shows-no-unified-memory.md) | A hidden GPU hides unified memory as no value | pod-02 | S | done |
 
-Total: pod 13.5 d, points 13.5 d, 27 d.
+Total: pod 13.5 d, points 13.5 d, 27 d. The fix tickets (2026-12-14, from the end-to-end simulation report) add 4.5 d.
 
 Founder decisions applied (final): Q29 no points when requester and serving machine belong to the same person, members earn from the owner's requests; Q30 `allow_pull` ("Allow the pool to download models here") on for new joins, off for older configs; Q31 owner key weight 4, free; Q32 hidden memory is treated like hidden disk.
 

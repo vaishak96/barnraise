@@ -43,6 +43,27 @@ impl Job {
         }
     }
 
+    /// What decides whether a place exists for the job: jobs of one class are placeable
+    /// together or not at all (which conversation a job belongs to only changes which place is
+    /// chosen, except that a job that has a machine of its own is never held back for a faster one).
+    fn class(&self) -> (String, bool, u32, u32, bool) {
+        match self {
+            Job::Chat {
+                model,
+                keep_local,
+                affinity,
+                out_tokens,
+                ctx_tokens,
+            } => (
+                model.clone(),
+                *keep_local,
+                *out_tokens,
+                *ctx_tokens,
+                affinity.is_some(),
+            ),
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Job::Chat { .. } => "chat",
@@ -179,7 +200,9 @@ impl<G> Queue<G> {
 
     /// Pick the next job to serve: the one with the smallest end tag (ties by arrival) that
     /// `grant` can place. `grant` returns what to hand over, or `None` when the job cannot be
-    /// placed right now; a job that cannot be placed loses nothing.
+    /// placed right now; a job that cannot be placed loses nothing. Once a job cannot be placed,
+    /// later jobs of its class are not tried: a place that frees up while the queue is scanned
+    /// must go to the earliest job, not to whichever job is looked at next.
     pub fn grant_next(
         &mut self,
         mut grant: impl FnMut(&Job) -> Option<G>,
@@ -187,9 +210,14 @@ impl<G> Queue<G> {
         let mut order: Vec<(u64, u64, i64)> =
             self.waiting().map(|w| (w.tag, w.id, w.key)).collect();
         order.sort_unstable();
+        let mut full = vec![];
         for (_, id, key) in order {
             let q = self.per_key.get_mut(&key)?;
             let i = q.iter().position(|w| w.id == id)?;
+            let class = q[i].job.class();
+            if full.contains(&class) {
+                continue;
+            }
             if let Some(g) = grant(&q[i].job) {
                 let w = q.remove(i)?;
                 if q.is_empty() {
@@ -199,6 +227,7 @@ impl<G> Queue<G> {
                 self.forget_tags();
                 return Some((w, g));
             }
+            full.push(class);
         }
         None
     }
@@ -441,5 +470,26 @@ mod tests {
         let (late, _) = q.push(2, chat("m"), 1, now, 5).unwrap();
         let (w, _) = q.grant_next(|_| Some(0)).unwrap();
         assert_eq!(w.id, late);
+    }
+
+    #[test]
+    fn a_place_that_frees_during_the_scan_does_not_go_to_a_later_job_of_the_same_kind() {
+        let mut q = Queue::<u32>::default();
+        let now = Instant::now();
+        q.push(1, chat("m"), 1, now, 10).unwrap();
+        q.push(2, chat("m"), 1, now, 10).unwrap();
+        q.push(3, chat("other"), 1, now, 10).unwrap();
+        // the first try finds no place; a place then frees up for whoever is asked next
+        let mut asked = vec![];
+        let got = q.grant_next(|j| {
+            asked.push(j.model().to_string());
+            (asked.len() > 1).then_some(0)
+        });
+        assert_eq!(
+            asked,
+            ["m", "other"],
+            "the second job of model m is not tried"
+        );
+        assert_eq!(got.unwrap().0.key, 3);
     }
 }

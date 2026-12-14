@@ -318,11 +318,13 @@ async fn a_404_leaves_a_no_machine_wait_whether_the_model_is_too_big_or_unknown(
 
 /// A member called `name` with a key and `points` points.
 fn member_with_points(c: &Cluster, name: &str, points: i64) -> String {
+    member_with_key(c, name, points, NewKey::default())
+}
+
+fn member_with_key(c: &Cluster, name: &str, points: i64, new: NewKey) -> String {
     use barnraise::points::Cmd;
     c.db.create_invite(1, 1.0, false, Some(name)).unwrap();
-    let key =
-        c.db.create_key(&format!("{name}-key"), NewKey::default())
-            .unwrap();
+    let key = c.db.create_key(&format!("{name}-key"), new).unwrap();
     let id = c.db.key_by_secret(&key).unwrap().id;
     let person =
         c.db.people()
@@ -423,6 +425,23 @@ async fn a_priority_request_that_times_out_in_the_queue_gets_its_points_back() {
         10,
         "the two points burned for the wait came back"
     );
+    // the audit table shows both, and they cancel out
+    let rows = c.db.export_replica(0, 100).points_event;
+    let rows: Vec<(&str, i64)> = rows.iter().map(|e| (e.kind.as_str(), e.delta)).collect();
+    assert!(rows.contains(&("burn", -2)), "{rows:?}");
+    assert!(rows.contains(&("refund", 2)), "{rows:?}");
+    // /metrics tells both: 2 burned and 2 given back
+    *c.pool.metrics_token.lock().unwrap() = "bra_q".into();
+    let (_, text) = raw(c.port, "GET", "/metrics", None, &auth("bra_q")).await;
+    let text = String::from_utf8_lossy(&text).to_string();
+    assert!(
+        text.contains("\nbarnraise_points_burned_total 2\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nbarnraise_points_refunded_total 2\n"),
+        "{text}"
+    );
     running.await.unwrap();
     c.close().await;
 }
@@ -507,5 +526,72 @@ async fn a_request_that_asks_for_priority_and_is_placed_at_once_says_unused_and_
         Some("unused")
     );
     assert_eq!(c.points_of(&rich), 10, "nothing was burned");
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backlogged_priority_key_gets_four_times_the_grants_in_a_closed_loop() {
+    let mut c = Cluster::new().await;
+    for n in ["a", "b", "c"] {
+        c.add_with(
+            n,
+            AddOpts {
+                max_concurrent: 3,
+                ..busy(0.2)
+            },
+        )
+        .await;
+    }
+    c.pool.set_queue(64, Duration::from_secs(30));
+    let many = || NewKey {
+        max_concurrent: 100,
+        ..NewKey::default()
+    };
+    let keys = [
+        (false, c.db.create_key("n1", many()).unwrap()),
+        (false, c.db.create_key("n2", many()).unwrap()),
+        (true, member_with_key(&c, "pat", 100_000, many())),
+        (true, member_with_key(&c, "quinn", 100_000, many())),
+    ];
+    c.refresh().await;
+    let api = Api::of(&c);
+    // the first seconds fill the queue (the first answers are placed at once); count after that
+    let warm = Instant::now() + Duration::from_secs(2);
+    let stop = warm + Duration::from_secs(6);
+    let mut tasks = vec![];
+    // twenty clients per key, each sending its next request as soon as the last answer ends
+    for (priority, key) in keys {
+        for _ in 0..20 {
+            let (api, key) = (api.clone(), key.clone());
+            tasks.push(tokio::spawn(async move {
+                let h: &[(&str, &str)] = if priority {
+                    &[("x-barnraise-priority", "1")]
+                } else {
+                    &[]
+                };
+                let mut served = 0u32;
+                while Instant::now() < stop {
+                    let ok = api.chat_with(Some(&key), h).await.0 == 200;
+                    // answers after the stop come while the queue drains, equal for all keys
+                    let now = Instant::now();
+                    if ok && now > warm && now < stop {
+                        served += 1;
+                    }
+                }
+                (priority, served)
+            }));
+        }
+    }
+    let (mut normal, mut prio) = (0, 0);
+    for t in tasks {
+        let (p, n) = t.await.unwrap();
+        *(if p { &mut prio } else { &mut normal }) += n;
+    }
+    eprintln!("normal {normal} priority {prio}");
+    let ratio = f64::from(prio) / f64::from(normal.max(1));
+    assert!(
+        (3.4..=4.6).contains(&ratio),
+        "weight 4 against weight 1 while both are backlogged: normal {normal}, priority {prio}"
+    );
     c.close().await;
 }

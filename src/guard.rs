@@ -58,6 +58,12 @@ impl Guard {
         self.check_at(ip, Instant::now())
     }
 
+    /// Seconds until `ip` is served again after a refusal: what is left of the lockout, or of
+    /// the one-second rate window; at least 1.
+    pub fn retry_after(&self, ip: IpAddr) -> u64 {
+        self.retry_after_at(ip, Instant::now())
+    }
+
     pub fn fail(&self, ip: IpAddr) {
         self.fail_at(ip, Instant::now());
     }
@@ -92,6 +98,16 @@ impl Guard {
             .get(&ip)
             .and_then(|s| s.locked_until)
             .is_some_and(|t| t > now)
+    }
+
+    pub fn retry_after_at(&self, ip: IpAddr, now: Instant) -> u64 {
+        let left = self.map().get(&ip).map_or(Duration::ZERO, |s| {
+            match s.locked_until.filter(|t| *t > now) {
+                Some(t) => t - now,
+                None => (s.win_start + Duration::from_secs(1)).saturating_duration_since(now),
+            }
+        });
+        left.as_secs_f64().ceil().max(1.0) as u64
     }
 
     pub fn check_at(&self, ip: IpAddr, now: Instant) -> Verdict {
@@ -157,6 +173,24 @@ mod tests {
             "other addresses are unaffected"
         );
         assert_eq!(g.check_at(ip(), t0 + Duration::from_secs(61)), Verdict::Ok);
+    }
+
+    #[test]
+    fn retry_after_is_the_rest_of_the_lockout_or_of_the_window() {
+        let g = Guard::new(Limits {
+            max_fails: 1,
+            rate_per_sec: 1,
+            lockout: Duration::from_secs(300),
+            ..Default::default()
+        });
+        let t0 = Instant::now();
+        let other: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(g.check_at(other, t0), Verdict::Ok);
+        assert_eq!(g.check_at(other, t0), Verdict::RateLimited);
+        assert_eq!(g.retry_after_at(other, t0 + Duration::from_millis(400)), 1);
+        g.fail_at(ip(), t0);
+        assert_eq!(g.retry_after_at(ip(), t0 + Duration::from_secs(100)), 200);
+        assert_eq!(g.retry_after_at(ip(), t0 + Duration::from_secs(400)), 1);
     }
 
     #[test]

@@ -271,6 +271,20 @@ pub fn render(p: &Pool) -> String {
     let _ = writeln!(o, "barnraise_points_earned_total {}", points.earned);
     family(
         &mut o,
+        "barnraise_points_burned_total",
+        "counter",
+        "Points burned for priority waits since the pool started.",
+    );
+    let _ = writeln!(o, "barnraise_points_burned_total {}", points.burned);
+    family(
+        &mut o,
+        "barnraise_points_refunded_total",
+        "counter",
+        "Points given back because the waiting request was not served, since the pool started.",
+    );
+    let _ = writeln!(o, "barnraise_points_refunded_total {}", points.refunded);
+    family(
+        &mut o,
         "barnraise_points_skipped_total",
         "counter",
         "Answers that earned nothing, by reason, since the pool started.",
@@ -296,7 +310,7 @@ pub fn render(p: &Pool) -> String {
         &mut o,
         "barnraise_key_requests_total",
         "counter",
-        "Requests answered per key.",
+        "Requests answered per key, revoked keys included (failed answers are not counted).",
     );
     let keys = p.db.totals_by_key();
     for (k, t) in &keys {

@@ -562,6 +562,70 @@ async fn guessing_api_keys_triggers_a_lockout() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn failed_tls_handshakes_from_loopback_do_not_lock_the_owner_out() {
+    let mut p = Pooled::start("127.0.0.1", false, Opts::default(), Limits::default()).await;
+    // a client that cannot speak TLS 1.3 (here: plain bytes) fails the handshake again and again
+    for _ in 0..25 {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", p.port))
+            .await
+            .unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut buf = vec![];
+        let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut buf)).await;
+    }
+    let lo = "127.0.0.1".parse::<IpAddr>().unwrap();
+    assert!(!p.pool.guard.is_locked(lo), "loopback was locked out");
+    let r = p
+        .client()
+        .get(format!("{}/v1/models", p.url()))
+        .bearer_auth(&p.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "the owner's own tools still connect");
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rate_limited_answer_says_when_to_come_back() {
+    let mut p = Pooled::start(
+        "127.0.0.1",
+        false,
+        Opts::default(),
+        Limits {
+            rate_per_sec: 3,
+            ..Limits::default()
+        },
+    )
+    .await;
+    let c = p.client();
+    let mut hint = None;
+    for _ in 0..12 {
+        let r = c
+            .get(format!("{}/v1/models", p.url()))
+            .bearer_auth(&p.key)
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 429 {
+            hint = r.headers().get("retry-after").cloned();
+            break;
+        }
+    }
+    let secs: u64 = hint
+        .expect("rate limited")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (1..=2).contains(&secs),
+        "the window is one second, not {secs}"
+    );
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn oversize_body_is_cut_off() {
     let mut p = Pooled::https().await;
     let big = vec![b'a'; 9 * 1024 * 1024];

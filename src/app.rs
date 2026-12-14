@@ -757,9 +757,19 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
             let who = text(v, "person");
             let person = person_named(db, who)?;
             let name = format!("{who}-key");
+            if db.person_has_key(person) {
+                return Err(format!("{who} already has a key"));
+            }
             let key = db
                 .create_key(&name, NewKey::default())
-                .map_err(|e| format!("cannot create key: {e}"))?;
+                .map_err(|e| match e {
+                    rusqlite::Error::SqliteFailure(f, _)
+                        if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+                    {
+                        format!("a key named {name:?} already exists")
+                    }
+                    e => format!("cannot create key: {e}"),
+                })?;
             if let Err(e) = db
                 .key_by_secret(&key)
                 .ok_or("key lost".to_string())

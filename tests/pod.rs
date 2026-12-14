@@ -187,6 +187,63 @@ async fn load_it_pulls_and_machine_lists_model() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn load_it_adds_the_model_to_a_machine_that_shares_an_explicit_list() {
+    let mut c = Cluster::new().await;
+    c.pool.set_queue(8, Duration::from_secs(10));
+    let slow = AddOpts {
+        max_concurrent: 1,
+        backend: BackendOpts {
+            delay: 0.2,
+            ..backend(&["m1", "m2"])
+        },
+        ..AddOpts::default()
+    };
+    c.add_with("slow", slow).await;
+    // b joined with a list of its own, and allows downloads
+    let b = AddOpts {
+        models: vec!["other"],
+        backend: BackendOpts {
+            pull_steps: 5,
+            pull_step_ms: 20,
+            ..backend(&["other"])
+        },
+        allow_pull: true,
+        ..AddOpts::default()
+    };
+    c.add_with("b", b).await;
+    c.pool.pod().set_cfg(Cfg {
+        wait_trigger_s: 0.3,
+        ..Cfg::default()
+    });
+    c.refresh().await;
+    wait(&c, "m1");
+    let s = c.pool.pod_view().suggestions.remove(0);
+    assert_eq!((s.machine.as_str(), s.model.as_str()), ("b", "m1"));
+    c.pool.pod_load(&s.id).await.unwrap();
+    until(20, "the machine lists the model", async || {
+        c.refresh().await;
+        c.pool
+            .pod_view()
+            .card
+            .models
+            .iter()
+            .any(|m| m.name == "m1" && m.machines == 2)
+    })
+    .await;
+    assert!(
+        c.members["b"]
+            .agent
+            .cfg
+            .lock()
+            .unwrap()
+            .models
+            .contains(&"m1".to_string()),
+        "the machine's own list now has the model"
+    );
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn not_now_hides_and_hourly_throttle() {
     // only b may download, so every suggestion is for b
     let mut c = cluster(0.0, &["c", "d"]).await;

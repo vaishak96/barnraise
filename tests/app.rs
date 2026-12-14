@@ -1576,14 +1576,24 @@ async fn the_owner_creates_a_key_for_a_person_and_sees_the_secret_once() {
         "the new key is a member's key"
     );
     assert!(!st.to_string().contains(&secret), "only the hash is kept");
-    assert_eq!(
-        a.act("key-create-for", json!({"person": "cleo"})).await.0,
-        400,
-        "a person has one key"
+    let (status, body) = a.act("key-create-for", json!({"person": "cleo"})).await;
+    assert_eq!(status, 400, "a person has one key");
+    assert!(
+        body.to_string().contains("cleo already has a key") && !body.to_string().contains("UNIQUE"),
+        "a plain sentence, not the SQL error: {body}"
     );
     assert_eq!(
         a.act("key-create-for", json!({"person": "nobody"})).await.0,
         400
+    );
+    // a key that already has the name the new one would get
+    a.ok("invite", json!({"person": "dora"})).await;
+    a.ok("key-create", json!({"name": "dora-key"})).await;
+    let (status, body) = a.act("key-create-for", json!({"person": "dora"})).await;
+    assert_eq!(status, 400);
+    assert!(
+        body.to_string().contains("already exists") && !body.to_string().contains("UNIQUE"),
+        "{body}"
     );
 }
 
@@ -1676,4 +1686,44 @@ async fn the_owner_grants_points_and_turns_them_off_and_the_keys_table_shows_the
             .unwrap();
     assert_eq!(r.status(), 403);
     assert_eq!(a.state().await["pool"]["points"]["enabled"], true);
+}
+
+#[tokio::test]
+async fn the_owner_key_cannot_be_linked_to_a_member() {
+    let _g = serial();
+    let a = AppProc::start(free_port()).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": free_port()}),
+    )
+    .await;
+    a.ok("invite", json!({"person": "ann"})).await;
+    let st = a.state().await;
+    let own = st["pool"]["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["name"] == "app")
+        .expect("the owner's key is listed")
+        .clone();
+    let (status, body) = a
+        .act("key-link", json!({"key_id": own["id"], "person": "ann"}))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string().contains("owner's key cannot be linked"),
+        "{body}"
+    );
+    let st = a.state().await;
+    let own = st["pool"]["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["name"] == "app")
+        .unwrap()
+        .clone();
+    assert_eq!(own["linked_to"], Value::Null, "{own}");
+    assert!(!own.to_string().contains("\"points\":{"), "{own}");
+    // ann can still get a key of her own
+    a.ok("key-create-for", json!({"person": "ann"})).await;
 }

@@ -115,7 +115,7 @@ Migration, run in `Db::open` like the existing `fp` column: (1) create tables; (
 - Invites carry an optional member name (`invite {person}`); a machine that joins with it belongs to that person, else to a new person named after the machine.
 - UI. Keys table: a guest key shows "Guest" and a **Link to member** menu listing members without a key; a linked key shows the member and its points. Pool tab: "Points are on / off" switch and a Grant box. Member view (`/pool/overview`): "Your points N, M expire on DATE, earned today". Ask: a "Priority" checkbox and a "Raise today's limit" button, both disabled with a reason when unavailable. New member join ends with "ask the owner for a key" or, for an owner-created invite, a key created for that member.
 - CLI: `barnraise keys link ID MEMBER`, `barnraise points [list|grant|on|off]`.
-- Metrics: `barnraise_points_earned_total`, `..._burned_total`, `..._skipped_total{reason}`, `..._store_errors_total`.
+- Metrics: `barnraise_points_earned_total`, `..._burned_total`, `..._refunded_total` (both only grow; net burn is the difference, fix-05), `..._skipped_total{reason}`, `..._store_errors_total`.
 
 ## How tests drive it
 
@@ -161,3 +161,8 @@ Cash value, transfers, cross-pool balances, requester debit, automatic purchases
 - A sharded model is answered by several machines at once, so nobody earns points for it. The founder decided to keep this rule.
 - The "Raise today's limit" button on the Ask tab buys 1000 tokens of limit (2 points) for each click. The founder decided to keep it. The route takes any whole number of tokens.
 - A named invite does not make a key. The owner clicks "Create key for NAME" in the Keys table; the key is linked to that member, its secret is shown once (only its hash is stored), and the owner sends it. The member view says "Ask the owner for a key" until the member has one.
+- The 4 times share holds while both keys are backlogged (always something waiting). A key that sends less than its share, or whose requests are placed at once, simply uses less; the surplus goes to the others. A place that frees up goes to the job with the smallest tag; the queue no longer tries later jobs of a kind that has just found no place (fix-02), which had let a place freed during the scan go to a lower-ranked job and cut the measured share to about 2 times.
+- The owner's key cannot be linked to a member (`key-link` answers 400, fix-03); it never holds points.
+- `/metrics` keeps the counters of revoked keys; a failed answer (for example one that broke mid-stream) is in the ledger but not in the request counters, which count answered requests (fix-05).
+- "Create key for NAME" on a member who already has a key answers "NAME already has a key"; a name clash says "a key named X already exists" (fix-07).
+- A refund is written to `points_event` as `refund` (it used to leave no row, or a `grant` row when the points came from a grant), so burns and refunds add up to the balance change (fix-08).

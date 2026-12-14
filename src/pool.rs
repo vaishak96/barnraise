@@ -181,6 +181,8 @@ pub type PointsDb = Arc<dyn PointsStore + Send + Sync>;
 #[derive(Default)]
 struct PointsStats {
     earned: AtomicU64,
+    burned: AtomicU64,
+    refunded: AtomicU64,
     skipped: [AtomicU64; Skip::ALL.len()],
     store_errors: AtomicU64,
 }
@@ -188,6 +190,9 @@ struct PointsStats {
 /// A reading of [`PointsStats`]: points earned, answers skipped per reason, failed store writes.
 pub struct PointsCounts {
     pub earned: u64,
+    /// Points burned for priority waits, and the part of them given back.
+    pub burned: u64,
+    pub refunded: u64,
     pub skipped: Vec<(&'static str, u64)>,
     pub store_errors: u64,
 }
@@ -710,6 +715,8 @@ impl Pool {
         let s = &self.points_stats;
         PointsCounts {
             earned: s.earned.load(Ordering::Relaxed),
+            burned: s.burned.load(Ordering::Relaxed),
+            refunded: s.refunded.load(Ordering::Relaxed),
             skipped: Skip::ALL
                 .iter()
                 .zip(&s.skipped)
@@ -1315,7 +1322,11 @@ impl Pool {
             .apply(Cmd::Priority { key: ctx.key.id }, now_ts())
         {
             Ok(Outcome::Tier(t)) => (t, vec![]),
-            Ok(Outcome::Burned(b)) => (Tier::Priority, b),
+            Ok(Outcome::Burned(b)) => {
+                let n: u64 = b.iter().map(|x| x.amount).sum();
+                self.points_stats.burned.fetch_add(n, Ordering::Relaxed);
+                (Tier::Priority, b)
+            }
             _ => (Tier::Normal, vec![]),
         };
         if ctx.want_priority {
@@ -1335,7 +1346,14 @@ impl Pool {
     /// client goes away.
     fn refund(&self, key: KeyId, burned: Vec<Burn>) {
         if !burned.is_empty() {
-            let _ = self.points.apply(Cmd::Refund { key, burned }, now_ts());
+            let n: u64 = burned.iter().map(|b| b.amount).sum();
+            if self
+                .points
+                .apply(Cmd::Refund { key, burned }, now_ts())
+                .is_ok()
+            {
+                self.points_stats.refunded.fetch_add(n, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1531,7 +1549,11 @@ impl Gate for PoolGate {
         self.0.guard.is_locked(ip)
     }
     fn tls_failed(&self, ip: std::net::IpAddr) {
-        self.0.guard.fail(ip);
+        // the owner's own tools on this machine must not lock themselves out (a client with an old
+        // TLS version fails every handshake); wrong keys from loopback still count
+        if !ip.is_loopback() {
+            self.0.guard.fail(ip);
+        }
     }
     fn tunnel(&self, io: TlsStream<TcpStream>, peer: SocketAddr, peer_fp: Option<String>) {
         tokio::spawn(self.0.clone().accept_tunnel(io, peer, peer_fp));
@@ -1616,7 +1638,7 @@ async fn guard_mw(
         return Response::builder()
             .status(429)
             .header("content-type", "application/json")
-            .header("retry-after", "60")
+            .header("retry-after", p.guard.retry_after(ip).to_string())
             .body(Body::from(
                 json!({"error": {"message": "too many requests"}}).to_string(),
             ))
