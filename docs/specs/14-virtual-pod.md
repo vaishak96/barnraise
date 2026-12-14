@@ -182,3 +182,4 @@ Sharded or split inference (spec 09 is unchanged); an "auto" model; automatic lo
 - The hourly gap counts from the last time the owner's Pool screen showed a suggestion for that machine (each view refreshes it), so a card the owner leaves open keeps the machine inside its gap until the card is answered. That time is kept in the database, so a restart does not reset it.
 - The card says "Needs about X GB of free memory" (the model file plus a typical prompt at the 80% rule) instead of a figure for the file alone.
 - Requests still waiting in the queue count as waits above the trigger, so a card can appear while the person is still waiting.
+- Load it also adds the model to the machine's own shared list when that list is explicit (not all models); `allow_pull` is the consent (fix-01). Without this a machine downloaded a model it never served.

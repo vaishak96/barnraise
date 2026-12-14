@@ -504,6 +504,18 @@ impl Agent {
             state: "pulling".into(),
             ..Default::default()
         };
+        // allow_pull is the owner's consent: a machine with a list of its own shares what it downloads
+        let added = {
+            let mut c = lock(&self.cfg);
+            let new = !c.models.iter().any(|m| m == "*" || m == model);
+            if new {
+                c.models.push(model.into());
+            }
+            new
+        };
+        if added {
+            self.persist();
+        }
         let (a, model) = (self.clone(), model.to_string());
         let task = tokio::spawn(async move {
             let res = a

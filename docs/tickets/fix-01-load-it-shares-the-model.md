@@ -1,6 +1,6 @@
 # fix-01 Load it makes the model servable
 
-Size S (0.5 d) | Depends on: pod-05 | Status: todo
+Size S (0.5 d) | Depends on: pod-05 | Status: done
 
 ## Why
 Source: simulation report of 2026-12-13, bug 1. "Load it" on a suggestion downloads the model on the member machine, but a machine that joined with an explicit model list never adds it to what it shares. The pool still shows the model on the same machines, the card shows the download as loading for ever, and requests for the model keep waiting. Only machines that share all models (`*`) benefit. Founder decision (2026-12-14): Load it also adds the model to that machine's shared list; `allow_pull` is the owner's consent for that.
