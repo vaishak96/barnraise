@@ -1,6 +1,6 @@
 # tuner-05 Effective parallel limit replaces max concurrent at admission
 
-Size S (1 d) | Depends on: tuner-02, tuner-04 | Status: todo
+Size S (1 d) | Depends on: tuner-02, tuner-04 | Status: done
 
 ## Why
 Barnraise admits as many requests as memory and Ollama's real parallelism allow, never more than the owner's ceiling.

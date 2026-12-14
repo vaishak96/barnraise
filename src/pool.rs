@@ -67,6 +67,13 @@ pub struct ShardInfo {
 }
 
 /// What a member's `/barnraise/info` reports.
+impl Info {
+    /// Requests at once this machine takes now: its limit, else its ceiling.
+    pub fn limit(&self) -> usize {
+        self.limit.unwrap_or(self.max_concurrent)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Info {
     #[serde(default)]
@@ -77,8 +84,12 @@ pub struct Info {
     pub accepting: bool,
     #[serde(default)]
     pub reason: String,
+    /// The owner ceiling.
     #[serde(default)]
     pub max_concurrent: usize,
+    /// Requests at once the machine runs now (the tuner's parallel limit); absent from agents that predate it.
+    #[serde(default)]
+    pub limit: Option<usize>,
     #[serde(default)]
     pub in_flight: usize,
     #[serde(default)]
@@ -349,7 +360,7 @@ pub fn rank_detail(
         if exclude.contains(&m.name) || now < s.quarantine_until || !s.info.accepting {
             continue;
         }
-        let cap = s.info.max_concurrent.max(1);
+        let cap = s.info.limit().max(1);
         let busy = s.in_flight.max(s.info.in_flight);
         if busy >= cap {
             full.push((i, s, busy, cap));
@@ -2546,6 +2557,27 @@ mod tests {
             (m("warm", false), st(&["m1"], &["m1"], 2, 0)),
         ];
         assert_eq!(rank(&ms, false, &[]).0, ["warm", "cold"]);
+    }
+
+    #[test]
+    fn slot_accounting_uses_the_limit_not_the_ceiling() {
+        // ceiling 4, limit 1, one request running: full, so the other machine is chosen
+        let mut tuned = st(&["m1"], &["m1"], 4, 1);
+        tuned.info.limit = Some(1);
+        let ms = [
+            (m("tuned", false), tuned),
+            (m("plain", false), st(&["m1"], &["m1"], 4, 1)),
+        ];
+        assert_eq!(rank(&ms, false, &[]).0, ["plain"]);
+        // an agent that sends no limit is counted at its ceiling
+        assert_eq!(
+            Info {
+                max_concurrent: 4,
+                ..Default::default()
+            }
+            .limit(),
+            4
+        );
     }
 
     #[test]

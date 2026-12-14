@@ -1116,3 +1116,165 @@ async fn delete_stops_a_pull_and_a_new_one_can_start() {
     pull(m, "DELETE", None).await;
     c.close().await;
 }
+
+// ---- tuner-05: the effective parallel limit ---------------------------------------
+
+mod tuner_limit {
+    use super::*;
+    use barnraise::tune::{GIB, MemFacts, Mode, Os, OwnerState};
+    use barnraise::tuner::{Env, MemPs, Tuner};
+
+    /// 16 GiB with this much free, ceiling `ceiling`.
+    fn env(mode: Mode, free: u64, ceiling: usize) -> Env {
+        Env {
+            now: barnraise::util::now_ts(),
+            mode,
+            owner: OwnerState {
+                paused: false,
+                idle_blocked: false,
+                off_schedule: false,
+                models: vec!["*".into()],
+                ceiling,
+            },
+            mem: MemFacts {
+                total: Some(16 * GIB),
+                free: Some(free),
+                unified: true,
+                discrete_gpu: false,
+            },
+            shapes: Default::default(),
+            installed: vec![],
+            hints: vec![],
+            os: Os::Mac,
+        }
+    }
+
+    async fn slow_agent(c: &mut Cluster, name: &str, mode: Mode) -> (u16, String) {
+        let m = c
+            .add_with(
+                name,
+                AddOpts {
+                    max_concurrent: 3,
+                    backend: bo(|b| b.delay = 0.8),
+                    ..Default::default()
+                },
+            )
+            .await;
+        m.agent.update_cfg(|cfg| cfg.tuner_mode = mode);
+        (m.port, m.token())
+    }
+
+    async fn two_at_once(port: u16, tok: &str) -> [u16; 2] {
+        let body = chat();
+        let one = || async {
+            raw(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                Some(&body),
+                &bearer(tok),
+            )
+            .await
+            .0
+        };
+        let first = one();
+        let second = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            one().await
+        };
+        let (a, b) = tokio::join!(first, second);
+        let mut out = [a, b];
+        out.sort();
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limit_below_ceiling_busy() {
+        let mut c = Cluster::new().await;
+        let (port, tok) = slow_agent(&mut c, "a", Mode::Auto).await;
+        // memory is short: the tuner drops the limit to 1 at once; the ceiling stays 3
+        c.members["a"]
+            .agent
+            .tuner
+            .tick(&env(Mode::Auto, GIB, 3))
+            .await;
+        assert_eq!(
+            two_at_once(port, &tok).await,
+            [200, 503],
+            "limit 1 of ceiling 3"
+        );
+        assert_eq!(c.members["a"].agent.info().await["max_concurrent"], 3);
+        assert_eq!(c.members["a"].agent.info().await["limit"], 1);
+        c.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn suggest_and_off_run_at_the_ceiling() {
+        for mode in [Mode::Suggest, Mode::Off] {
+            let mut c = Cluster::new().await;
+            let (port, tok) = slow_agent(&mut c, "a", mode).await;
+            c.members["a"].agent.tuner.tick(&env(mode, GIB, 3)).await;
+            assert_eq!(two_at_once(port, &tok).await, [200, 200], "{mode:?}");
+            assert_eq!(c.members["a"].agent.info().await["limit"], 3, "{mode:?}");
+            c.close().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pool_retries_when_the_agents_limit_is_lower_than_it_thinks() {
+        let mut c = Cluster::new().await;
+        let (pa, ta) = slow_agent(&mut c, "a", Mode::Auto).await;
+        let _ = (pa, ta);
+        slow_agent(&mut c, "b", Mode::Off).await;
+        c.refresh().await; // the pool believes a runs 3 at once
+        c.members["a"]
+            .agent
+            .tuner
+            .tick(&env(Mode::Auto, GIB, 3))
+            .await;
+        let (x, y) = tokio::join!(c.chat(), async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            c.chat().await
+        });
+        assert_eq!(
+            (x.0, y.0),
+            (200, 200),
+            "a 503 busy from the agent sends the request on"
+        );
+        c.close().await;
+    }
+
+    /// Fixed-seed walk over ceilings, memory and modes: the limit is never above the ceiling nor below 1.
+    #[tokio::test]
+    async fn limit_never_above_ceiling() {
+        for seed in 1..=5u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = move |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            let t = Tuner::new(MemPs::default());
+            let mut now = 1000.0;
+            for _ in 0..300 {
+                now += next(120) as f64;
+                let ceiling = 1 + next(8) as usize;
+                let mode = [Mode::Off, Mode::Suggest, Mode::Auto][next(3) as usize];
+                let free = next(14 * GIB / (1 << 20)) * (1 << 20);
+                if next(3) == 0 {
+                    t.begin("m", now);
+                    t.end("m", now + 1.0);
+                }
+                let mut e = env(mode, free, ceiling);
+                e.now = now;
+                t.tick(&e).await;
+                let limit = t.limit(ceiling);
+                assert!(
+                    (1..=ceiling).contains(&limit),
+                    "seed {seed}: limit {limit} ceiling {ceiling}"
+                );
+            }
+        }
+    }
+}

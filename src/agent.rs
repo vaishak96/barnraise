@@ -377,6 +377,15 @@ impl Agent {
         g.2 += tokens;
     }
 
+    /// The parallel limit in force: the tuner's in Auto, never above the owner ceiling; else the ceiling.
+    pub fn limit(&self) -> usize {
+        let ceiling = lock(&self.cfg).max_concurrent;
+        match self.tuner_mode() {
+            Mode::Auto => self.tuner.limit(ceiling),
+            _ => ceiling,
+        }
+    }
+
     pub fn in_flight(&self) -> usize {
         *lock(&self.in_flight)
     }
@@ -495,9 +504,10 @@ impl Agent {
         if !ok {
             self.shard.stop(); // a machine that is paused, busy or outside its schedule leaves any shard
         }
+        let limit = self.limit();
         let c = lock(&self.cfg);
         json!({"name": c.name, "version": VERSION, "backend": self.backend.kind(), "models": models,
-               "loaded": loaded, "loaded_detail": detail, "model_bytes": sizes, "model_shapes": shapes, "allow_pull": c.allow_pull, "pull": self.pull_status(), "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent,
+               "loaded": loaded, "loaded_detail": detail, "model_bytes": sizes, "model_shapes": shapes, "allow_pull": c.allow_pull, "pull": self.pull_status(), "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent, "limit": limit,
                "accepting": ok, "reason": reason, "profile": shared_profile(&c),
                "primary_down_s": lock(&self.primary_down).map(|t| t.elapsed().as_secs_f64()),
                "shard": {"allowed": c.allow_shard, "mem_mb": c.shard_mem, "active": self.shard.active()}})
@@ -585,7 +595,7 @@ impl Agent {
     }
 
     fn acquire(self: &Arc<Self>, model: &str) -> Result<Slot, ApiError> {
-        let max = lock(&self.cfg).max_concurrent;
+        let max = self.limit();
         let mut n = lock(&self.in_flight);
         if *n >= max {
             return Err(ApiError::new(
