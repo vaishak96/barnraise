@@ -41,7 +41,7 @@ pub enum KeepAlive { Default, Secs(u32) }      // Secs never above 3600
 pub struct Plan { pub apply: Decision, pub advise: Vec<Advice> }     // Off: both empty. Suggest: apply empty, actions become advice. Auto: apply as decided.
 pub struct OwnerState { pub paused: bool, pub idle_blocked: bool, pub off_schedule: bool, pub models: Vec<String> }
 ```
-Invariants: `limit` is between 1 and `ceiling`, and changes by at most 1 per call; `unload` and `keep_alive` name only models in `owner.models` that barnraise has served in the last 24 h (`served_by_barnraise`) or that the tuner itself pre-loaded; never unloads a model with `in_flight > 0` or one used less than 60 s ago; never more than one model in `unload`; `preload` names only models in `owner.models` that this machine lists as installed, never more than one, never when tight, and only when `free - need >= reserve` after the load (`need` from `fit`); no output ever carries a model option other than `keep_alive` (ADR 0003, checked by a test on the type: `Decision` has no field for it). When the owner is paused, idle-blocked or off schedule, `gate` returns no actions (advice only). Error modes: none; missing input (hidden memory, empty history) gives `limit = current_limit`, no actions, and an `Advice` saying what is hidden.
+Invariants: `limit` is between 1 and `ceiling`, and changes by at most 1 per call, except straight to 1 when memory is tight (the safer move); `unload` and `keep_alive` name only models in `owner.models` that barnraise has served in the last 24 h (`served_by_barnraise`) or that the tuner itself pre-loaded; never unloads a model with `in_flight > 0` or one used less than 60 s ago (the 60 s are waived while the machine swaps, over 97% of memory in use); never more than one model in `unload`; `preload` names only models in `owner.models` that this machine lists as installed, never more than one, never when tight, and only when `free - need >= reserve` after the load (`need` from `fit`); no output ever carries a model option other than `keep_alive` (ADR 0003, checked by a test on the type: `Decision` has no field for it). When the owner is paused, idle-blocked or off schedule, `gate` returns no actions (advice only). Error modes: none; missing input (hidden memory, empty history) gives `limit = current_limit`, no actions, and an `Advice` saying what is hidden.
 
 Depth: one function hides memory arithmetic, the concurrency-gain check, keep-alive statistics and the unload choice; the shell and the tests see a decision. Rules are in "Decisions" below. `gate` is separate from `decide` so a test of the rules does not depend on modes, and a test of the modes does not depend on the rules.
 
@@ -77,7 +77,7 @@ pub struct ModelDemand { model, per_min_10: f64, mean_service_s: f64 }
 | model KV shape | `/api/show`, cached (existing) | none |
 | waits, tokens per second, time to first token, in-flight | pool and agent measure these (`pool.rs:1216-1238`) | the agent keeps a ring of its own finished requests (last 60 min, 200 entries) |
 
-A hidden memory fact (owner switch) means the memory rules do not run (and nothing is pre-loaded); the tuner shows "memory is hidden, so I can only tune keep-alive". No other data is collected or sent.
+A hidden memory fact (owner switch) means the memory rules do not run (and nothing is pre-loaded); the tuner does nothing, not even keep-alive, and says "memory is hidden". The same holds when the memory facts cannot be read. No other data is collected or sent.
 
 ## Decisions and their rules
 
@@ -90,19 +90,19 @@ All numbers are defaults in `TuneCfg` and `BalanceCfg`; the simulation (tuner-11
 - `slot_kv = KV_per_token(shape or fit's constant) x slot_ctx`, `slot_ctx` = p95 of (prompt + output tokens) over the history, default 4096 with fewer than 10 samples, never above the loaded `context_length`.
 - `mem_slots = 1 + floor(max(0, free - reserve) / slot_kv)`.
 - Concurrency evidence: `P_eff` is the largest `n` for which at least 5 requests started with `n` in flight had median time to first token `<= 1.5 x` the median at 1 in flight `+ 0.5 s`. Above `P_eff` requests are queueing inside Ollama, not running (Ollama's parallel setting is smaller than barnraise's limit, R§6 gap 1), and they would be better off waiting in barnraise's queue where they can go to another machine.
-- `limit = clamp(min(mem_slots, P_eff_or_ceiling), 1, ceiling)`, where `P_eff_or_ceiling` is `ceiling` until there is evidence. Moves one step per 60 s; goes down at once to 1 when tight.
+- `limit = clamp(min(mem_slots, P_eff_or_ceiling), 1, ceiling)`, where `P_eff_or_ceiling` is `ceiling` until there is evidence. Moves one step per 60 s; goes down at once to 1 when tight (an explicit exception to the one-step rule).
 - **Advice**: if `mem_slots > P_eff` and requests waited more than 5 s for a slot in the last 10 min: "Memory allows N requests at once but Ollama runs only P. Set `OLLAMA_NUM_PARALLEL=N` and restart Ollama." The command is shown for this machine's OS. N is at most `mem_slots`, at most 4. Similar advice (once, text only): flash attention on and `OLLAMA_KV_CACHE_TYPE=q8_0` when tight with a context above 4096 (R§3: half the KV memory); a lower `OLLAMA_CONTEXT_LENGTH` when `context_length` is above `1.5 x slot_ctx` and tight.
 
 ### Keep-alive
 Per model on this machine, from the gaps `g` between its requests in the last 60 min:
 - Fewer than 3 requests: `Default` (Ollama's 5 minutes).
 - Otherwise `keep_alive = clamp(2 x p90(g), 300 s, 3600 s)`.
-- Tight: `min(that, 120 s)`. A pool `KeepHot` hint, when not tight: `max(that, 1800 s)`. A `Release` hint: `min(that, 120 s)`.
+- Tight, or more than 90% of memory in use: `min(that, 120 s)` (keep-alive is never lengthened on a busy machine). A pool `KeepHot` hint, when not tight: `max(that, 1800 s)`. A `Release` hint: `min(that, 120 s)`.
 - Never infinite (no -1): everything the tuner holds expires on its own, so switching the tuner off needs no cleanup.
 The value is set by one native call after each request for that model (module 3), and only when it differs from the default.
 
 ### Unloading idle models
-Only when tight. Candidates: idle models (no request in flight, unused for 60 s or more) that barnraise served in the last 24 h and that are in the owner's model list. Only a model whose memory brings free memory back to the reserve counts (a smaller one would only be reloaded for nothing: found in the simulation). Choose the one least recently used; ties the largest. Unload at most one, then wait 30 s for memory to recover and decide again. A model the pool has marked sole loaded copy with at least 3 requests in 10 min is skipped (see Pool level). With tight memory and no candidate, advice: "Memory is short and nothing barnraise started can be unloaded; other programs use it."
+Only when tight. Candidates: idle models (no request in flight, unused for 60 s or more; the 60 s do not apply while the machine swaps) that barnraise served in the last 24 h and that are in the owner's model list. Only a model whose memory brings free memory back to the reserve counts (a smaller one would only be reloaded for nothing: found in the simulation). Choose the one least recently used; ties the largest. Unload at most one, then wait 30 s for memory to recover and decide again. A model the pool has marked sole loaded copy with at least 3 requests in 10 min is skipped (see Pool level). With tight memory and no candidate, advice: "Memory is short and nothing barnraise started can be unloaded; other programs use it."
 Unload sends `keep_alive: 0` to Ollama's native generate endpoint with an empty prompt (R§2). Models the member loaded outside barnraise are never touched.
 
 ### Pre-loading (founder answer 1)
@@ -123,7 +123,7 @@ Only in Auto, only for a model that is in the owner's model list, installed on t
 | `keep_alive`, unload, pre-load | untouched | advice cards, each with "Do it" (one time) and "Not now" (hidden 24 h) | applied, listed in "What the tuner did" |
 | Server settings | nothing | advice with the exact command | same as Suggest |
 | Pool hints | not sent | shown as advice | applied |
-Switching to Off restores the ceiling at once and sends no more `keep_alive`; running models expire on their own within the hour. Mode and the owner switches are enforced by the agent, as in spec 04: the pool cannot raise a limit, load or unload anything on its own; it only sends hints the agent may ignore. Existing configs read as Suggest. A non-Ollama backend reads as Off.
+Switching to Off restores the ceiling at once and sends no more `keep_alive`; running models expire on their own within the hour. Mode and the owner switches are enforced by the agent, as in spec 04: the pool cannot raise a limit, load or unload anything on its own; it only sends hints the agent may ignore. `POST /barnraise/tune` is reachable only with the pool's (or its standby's) pinned client certificate and the agent's bearer token; the token is held by that agent and the pool, and the certificate only by the pool, so in practice the pool is the only sender. In Auto the agent applies a hint from whoever passes both, so these two secrets are what the rule rests on. Existing configs read as Suggest. A non-Ollama backend reads as Off.
 
 ## UI
 
@@ -135,7 +135,7 @@ Switching to Off restores the ceiling at once and sends no more `keep_alive`; ru
 
 1. The agent is the only place that applies anything; every action passes `gate` against the owner's state.
 2. Nothing the tuner holds can last longer than 60 min; Off needs no cleanup.
-3. Rate limits: limit changes 1 per 60 s, unloads 1 per 30 s, pre-loads 1 per 60 s, hints 1 per model per 60 s.
+3. Rate limits: limit changes 1 per 60 s, unloads 1 per 30 s, pre-loads 1 per 60 s, hints 1 per model per machine per 60 s (the pool throttles them), the keep-alive call after a request at most one in flight per model and the same value not resent within 60 s.
 4. No action while the machine is paused, idle-blocked or off schedule; no action on models outside the list or not served by barnraise.
 5. No model option except `keep_alive` is ever sent (ADR 0003).
 6. If `/api/ps` fails or memory is unknown, the tuner does nothing (never acts on a guess) and says so.
@@ -176,7 +176,12 @@ llama.cpp (later; R§5 lists its equivalents); sending `num_ctx`, `num_batch`, `
 
 - The agent sets keep-alive by one native call after each request, not in the request body (Verified facts 1).
 - `Decision` also carries `preload` and `tight`; `TuneInput` carries `installed`, `was_tight` and the pool's hints; `OwnerState` carries the ceiling; `History::push` takes the time.
-- Unknown or hidden memory still allows keep-alive (the tuner does not act on memory it cannot see, but keeps models as long as the request gaps say).
+- Unknown or hidden memory means no action at all, keep-alive included (spec rule 6).
+- Mode Off drops the plan, advice, loaded list and keep-alive values at once and "Do it" refuses; "Do it" and the tick ask again just before each call (in flight, used within a minute, tight, owner switches), a keep-alive "Do it" never loads a model, and the app does not hold its runtime lock while "Do it" waits on Ollama.
+- A paused, idle-only or off-schedule machine in Auto runs at the owner ceiling (the gated limit is the one stored).
+- A model counts as spilling to the CPU only on a machine with a GPU (unified or discrete) and when `size_vram` was reported (`Option`).
+- Over 90% of memory in use keep-alive is never lengthened, and while swapping (over 97%) an idle model may be unloaded without the 60 s wait. The simulation asserts the tuner adds no more than one tick of time past 97% of RAM in any seed (scenario A seed 1: 55 s down to 1 s).
+- The pool sends a hint for one model to one machine at most once a minute.
 - An unload is only chosen when the model's memory brings free memory over the reserve with the hysteresis margin; found in the simulation, where smaller models were unloaded and reloaded for nothing.
 - The agent's `wait_s` is approximated by the first-byte time when more than one request is in flight.
 - The owner's Pool tab shows mode, limit, ceiling, spare and loaded models (answer 3).
