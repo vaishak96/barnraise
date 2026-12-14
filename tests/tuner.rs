@@ -327,11 +327,9 @@ async fn unload_do_rechecks_in_flight() {
 async fn set_keep_alive_rules() {
     let ps = MemPs::with_loaded(vec![resident("a")]);
     let t = Tuner::new(ps);
-    for m in ["a"] {
-        t.begin(m, 50.0);
-        t.end(m, 51.0);
-        t.record(sample(m, 50.0));
-    }
+    t.begin("a", 50.0);
+    t.end("a", 51.0);
+    t.record(sample("a", 50.0));
     let e = env(100.0, Mode::Auto, TIGHT);
     t.tick(&e).await;
     assert_eq!(t.keep_alive_for("a"), Some(120));
