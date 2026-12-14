@@ -248,6 +248,19 @@ fn card_kind(id: &str) -> &str {
     id.split(':').next().unwrap_or(id)
 }
 
+impl Action {
+    fn new(at: f64, kind: ActionKind, mode: Mode, model: Option<String>, text: String) -> Self {
+        Self {
+            at,
+            kind,
+            mode,
+            model,
+            text,
+            manual: false,
+        }
+    }
+}
+
 struct State {
     actions: BTreeMap<(&'static str, &'static str), u64>,
     advice: BTreeMap<(String, &'static str), u64>,
@@ -429,12 +442,8 @@ impl<P: Ps> Tuner<P> {
         Self::push(
             &mut st,
             Action {
-                at: env.now,
-                kind,
-                mode: env.mode,
-                model: Some(model),
-                text,
                 manual: true,
+                ..Action::new(env.now, kind, env.mode, Some(model), text)
             },
         );
         st.plan.advise.retain(|a| a.id != id);
@@ -485,14 +494,7 @@ impl<P: Ps> Tuner<P> {
             st.last_note = text.into();
             Self::push(
                 st,
-                Action {
-                    at,
-                    kind: ActionKind::Note,
-                    mode,
-                    model: None,
-                    text: text.into(),
-                    manual: false,
-                },
+                Action::new(at, ActionKind::Note, mode, None, text.into()),
             );
         }
     }
@@ -573,14 +575,7 @@ impl<P: Ps> Tuner<P> {
             };
             Self::push(
                 &mut st,
-                Action {
-                    at: env.now,
-                    kind,
-                    mode: env.mode,
-                    model: Some(model.clone()),
-                    text,
-                    manual: false,
-                },
+                Action::new(env.now, kind, env.mode, Some(model.clone()), text),
             );
         }
         Self::count_shown(&mut st, &plan);
@@ -657,14 +652,13 @@ impl<P: Ps> Tuner<P> {
                 };
                 Self::push(
                     &mut st,
-                    Action {
-                        at: now,
-                        kind: ActionKind::Limit,
-                        mode: env.mode,
-                        model: None,
-                        text: format!("Parallel limit {from} to {to}: {why}."),
-                        manual: false,
-                    },
+                    Action::new(
+                        now,
+                        ActionKind::Limit,
+                        env.mode,
+                        None,
+                        format!("Parallel limit {from} to {to}: {why}."),
+                    ),
                 );
             }
         }
@@ -680,14 +674,13 @@ impl<P: Ps> Tuner<P> {
             if st.kept.get(m) != Some(s) {
                 Self::push(
                     &mut st,
-                    Action {
-                        at: now,
-                        kind: ActionKind::KeepAlive,
-                        mode: env.mode,
-                        model: Some(m.clone()),
-                        text: format!("Keep {m} loaded {} min after a request.", s.div_ceil(60)),
-                        manual: false,
-                    },
+                    Action::new(
+                        now,
+                        ActionKind::KeepAlive,
+                        env.mode,
+                        Some(m.clone()),
+                        format!("Keep {m} loaded {} min after a request.", s.div_ceil(60)),
+                    ),
                 );
             }
         }
