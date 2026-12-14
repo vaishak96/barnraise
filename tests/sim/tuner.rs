@@ -609,7 +609,6 @@ impl Sim {
             self.over_ceiling += 1;
         }
         let name = MODELS[model].0;
-        let now = self.now_s();
         self.machines[m].state.in_flight = self.in_flight(m) + 1;
         let epoch = self.epoch();
         self.machines[m].last_by_model.insert(name.into(), epoch);
@@ -629,7 +628,6 @@ impl Sim {
         };
         self.machines[m].waiting.push_back(req);
         self.admit(m);
-        let _ = now;
         self.reschedule(m);
     }
 
@@ -700,7 +698,6 @@ impl Sim {
     // ---- the pool's poll and the agents' ticks --------------------------------------------
 
     fn refresh_infos(&mut self) {
-        let epoch = self.epoch();
         for m in 0..self.machines.len() {
             let need = self.need(m);
             let ram = self.machines[m].ram;
@@ -754,7 +751,6 @@ impl Sim {
                 mach.tuner.ps().set_loaded(detail);
             }
         }
-        let _ = epoch;
     }
 
     fn env(&self, m: usize) -> Env {
@@ -910,7 +906,7 @@ impl Sim {
 
     fn measure(&mut self, to_ms: u64) {
         let dt = (to_ms - self.last_event_ms) as f64;
-        if dt > 0.0 && self.last_done_ms == 0 || self.requests_left() {
+        if self.requests_left() {
             let mem: u64 = (0..self.machines.len()).map(|m| self.models_mem(m)).sum();
             self.mem_ms_sum += mem as f64 * dt;
             if self.in_system > 0 {
