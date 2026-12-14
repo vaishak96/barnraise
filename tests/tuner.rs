@@ -237,6 +237,30 @@ async fn suggest_sends_nothing() {
     }
 }
 
+/// When the owner's switches stop the tuner (paused, idle-only, off schedule) the limit in force
+/// is the ceiling, not the last value the tuner wanted.
+#[tokio::test]
+async fn gated_limit_is_the_ceiling() {
+    let t = tuner_with_two_idle(MemPs::with_loaded(vec![resident("a"), resident("b")]));
+    t.tick(&env(100.0, Mode::Auto, TIGHT)).await;
+    assert_eq!(t.limit(4), 1, "tight: down to 1");
+    for block in 0..3 {
+        let mut e = env(200.0 + f64::from(block) * 100.0, Mode::Auto, TIGHT);
+        match block {
+            0 => e.owner.paused = true,
+            1 => e.owner.idle_blocked = true,
+            _ => e.owner.off_schedule = true,
+        }
+        t.tick(&e).await;
+        assert_eq!(t.limit(4), 4, "blocked case {block}: the ceiling stands");
+        assert_eq!(t.stats(4).limit, 4);
+        // and the tuner goes back to 1 when it may act again
+        t.tick(&env(250.0 + f64::from(block) * 100.0, Mode::Auto, TIGHT))
+            .await;
+        assert_eq!(t.limit(4), 1);
+    }
+}
+
 #[tokio::test]
 async fn ps_error_no_action() {
     let t = tuner_with_two_idle(MemPs::with_loaded(vec![resident("a"), resident("b")]));

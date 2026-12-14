@@ -650,12 +650,24 @@ impl<P: Ps> Tuner<P> {
             now,
         );
         st.tight = d.tight;
-        // the limit moves one step a minute, but down to 1 at once when memory is short
+        let plan = gate(d.clone(), env.mode, &env.owner);
+        // the limit moves one step a minute, but down to 1 at once when memory is short. In Auto
+        // the limit in force is the gated one (the ceiling while the owner's switches stop the
+        // tuner); in Suggest it is only what the tuner would run.
         let mut todo = vec![];
-        if d.limit != st.limit && (d.tight || now - st.last_limit_change >= LIMIT_EVERY_S) {
-            let (from, to) = (st.limit, d.limit);
-            (st.limit, st.last_limit_change) = (to, now);
-            if env.mode == Mode::Auto {
+        let blocked = env.owner.paused || env.owner.idle_blocked || env.owner.off_schedule;
+        let want = if env.mode == Mode::Auto {
+            plan.apply.limit
+        } else {
+            d.limit
+        };
+        if want != st.limit && (blocked || d.tight || now - st.last_limit_change >= LIMIT_EVERY_S) {
+            let (from, to) = (st.limit, want);
+            st.limit = to;
+            if !blocked {
+                st.last_limit_change = now;
+            }
+            if env.mode == Mode::Auto && !blocked {
                 let why = if d.tight {
                     "memory is short"
                 } else {
@@ -673,7 +685,6 @@ impl<P: Ps> Tuner<P> {
                 );
             }
         }
-        let plan = gate(d, env.mode, &env.owner);
         // keep-alive values ride on the follow-up of each request (Auto only)
         let kept: HashMap<String, u32> = plan
             .apply
