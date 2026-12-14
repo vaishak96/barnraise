@@ -21,6 +21,8 @@ const SERVED_SECS: f64 = 24.0 * 3600.0;
 const PRELOAD_DEFAULT_S: u32 = 1800;
 /// An idle model is only unloaded after this long without a request.
 const UNLOAD_IDLE_S: f64 = 60.0;
+/// The same keep-alive value is not sent again to a model within this long.
+const KEEP_ALIVE_RESEND_S: f64 = 60.0;
 const LIMIT_EVERY_S: f64 = 60.0;
 const UNLOAD_EVERY_S: f64 = 30.0;
 const PRELOAD_EVERY_S: f64 = 60.0;
@@ -155,6 +157,7 @@ impl Ps for MemPs {
         Ok(())
     }
     async fn preload(&self, model: &str, keep_alive_s: u32) -> Result<(), PsError> {
+        tokio::task::yield_now().await; // a real call takes time: let others run meanwhile
         self.check()?;
         self.record(PsCall::Preload(model.into(), keep_alive_s));
         Ok(())
@@ -281,6 +284,9 @@ struct State {
     served: HashMap<String, f64>,
     /// Keep-alive seconds to set after a request, per model (Auto only).
     kept: HashMap<String, u32>,
+    /// Models with a keep-alive call on its way, and the last value sent to each with its time.
+    ka_in_flight: HashSet<String>,
+    ka_sent: HashMap<String, (u32, f64)>,
     /// The tuner is on (not Off) as of the last tick or mode change.
     active: bool,
     plan: Plan,
@@ -325,6 +331,8 @@ impl<P: Ps> Tuner<P> {
                 last_used: HashMap::new(),
                 served: HashMap::new(),
                 kept: HashMap::new(),
+                ka_in_flight: HashSet::new(),
+                ka_sent: HashMap::new(),
                 active: false,
                 plan: Plan::none(1),
                 loaded_view: vec![],
@@ -526,6 +534,59 @@ impl<P: Ps> Tuner<P> {
     /// Seconds to hold `model` after a request, when the tuner has a value for it.
     pub fn keep_alive_for(&self, model: &str) -> Option<u32> {
         self.st().kept.get(model).copied()
+    }
+
+    /// After a request for `model`: set its keep-alive with one native call, when the tuner has a
+    /// value, the owner's switches and list allow it and it was not just sent. At most one call per
+    /// model is on its way at a time, and the same value is not sent again within a minute. While
+    /// memory is tight the value is capped at the tight one. A failure is logged (the error, never
+    /// a prompt) and the next request tries again.
+    pub async fn set_keep_alive(&self, model: &str, mode: Mode, owner: &OwnerState, now: f64) {
+        if mode != Mode::Auto
+            || owner.paused
+            || owner.idle_blocked
+            || owner.off_schedule
+            || !owner.models.iter().any(|x| x == "*" || x == model)
+        {
+            return;
+        }
+        let secs = {
+            let mut st = self.st();
+            let Some(mut s) = st.kept.get(model).copied().filter(|_| st.active) else {
+                return;
+            };
+            if st.tight {
+                s = s.min(self.cfg.keep_alive_tight_s as u32);
+            }
+            if st.ka_in_flight.contains(model)
+                || st
+                    .ka_sent
+                    .get(model)
+                    .is_some_and(|(v, at)| *v == s && now - at < KEEP_ALIVE_RESEND_S)
+            {
+                return;
+            }
+            st.ka_in_flight.insert(model.into());
+            s
+        };
+        let r = self.ps.preload(model, secs).await;
+        let mut st = self.st();
+        st.ka_in_flight.remove(model);
+        match r {
+            Ok(()) => {
+                st.ka_sent.insert(model.into(), (secs, now));
+            }
+            Err(e) => Self::push(
+                &mut st,
+                Action::new(
+                    now,
+                    ActionKind::Note,
+                    mode,
+                    Some(model.into()),
+                    format!("Could not set how long {model} stays loaded: {e}."),
+                ),
+            ),
+        }
     }
 
     /// The parallel limit the tuner would run (never above the ceiling it was given).

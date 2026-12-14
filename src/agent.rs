@@ -1342,10 +1342,22 @@ impl Agent {
         Ok(())
     }
 
+    /// The owner's switches as the tuner's gate sees them.
+    fn owner_state(&self) -> tune::OwnerState {
+        let c = self.cfg();
+        let blocked = self.blocked();
+        tune::OwnerState {
+            paused: matches!(blocked, Some(Block::Paused | Block::Left)),
+            idle_blocked: matches!(blocked, Some(Block::IdleUnknown | Block::InUse)),
+            off_schedule: blocked == Some(Block::Schedule),
+            models: c.models.clone(),
+            ceiling: c.max_concurrent,
+        }
+    }
+
     /// What the tuner needs to know now that it cannot find out itself.
     pub async fn tuner_env(&self) -> Env {
         let (c, now) = (self.cfg(), now_ts());
-        let blocked = self.blocked();
         let installed = match self.catalogue().await {
             Some(cat) => cat,
             None => Catalogue {
@@ -1361,13 +1373,7 @@ impl Agent {
         Env {
             now,
             mode: self.tuner_mode(),
-            owner: tune::OwnerState {
-                paused: matches!(blocked, Some(Block::Paused | Block::Left)),
-                idle_blocked: matches!(blocked, Some(Block::IdleUnknown | Block::InUse)),
-                off_schedule: blocked == Some(Block::Schedule),
-                models: c.models.clone(),
-                ceiling: c.max_concurrent,
-            },
+            owner: self.owner_state(),
             mem: tune::MemFacts {
                 total: gib(if discrete { p.vram_gb } else { p.ram_gb }),
                 free: gib(p.free_gb),
@@ -1443,13 +1449,13 @@ impl Agent {
             // a request that shared the machine and waited for its first token was queueing
             wait_s: if slot.running > 1 { ttfb } else { 0.0 },
         });
-        if mode == Mode::Auto
-            && let Some(keep) = self.tuner.keep_alive_for(&slot.model)
-        {
+        if mode == Mode::Auto {
             let (a, model) = (self.clone(), slot.model.clone());
             tokio::spawn(async move {
-                use crate::tuner::Ps;
-                let _ = a.tuner.ps().preload(&model, keep).await;
+                let owner = a.owner_state();
+                a.tuner
+                    .set_keep_alive(&model, a.tuner_mode(), &owner, now_ts())
+                    .await;
             });
         }
     }

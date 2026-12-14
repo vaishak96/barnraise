@@ -321,6 +321,63 @@ async fn unload_do_rechecks_in_flight() {
     assert_eq!(t.ps().calls(), vec![PsCall::Unload("a".into())]);
 }
 
+/// The keep-alive follow-up of the request path: one in flight per model, not repeated within a
+/// minute, logged when it fails, and gated by the owner at call time.
+#[tokio::test]
+async fn set_keep_alive_rules() {
+    let ps = MemPs::with_loaded(vec![resident("a")]);
+    let t = Tuner::new(ps);
+    for m in ["a"] {
+        t.begin(m, 50.0);
+        t.end(m, 51.0);
+        t.record(sample(m, 50.0));
+    }
+    let e = env(100.0, Mode::Auto, TIGHT);
+    t.tick(&e).await;
+    assert_eq!(t.keep_alive_for("a"), Some(120));
+    // two at once: one call
+    let (x, y) = (
+        t.set_keep_alive("a", Mode::Auto, &e.owner, 100.0),
+        t.set_keep_alive("a", Mode::Auto, &e.owner, 100.0),
+    );
+    tokio::join!(x, y);
+    assert_eq!(t.ps().calls(), vec![PsCall::Preload("a".into(), 120)]);
+    // the same value again within a minute: none; after a minute: one
+    t.set_keep_alive("a", Mode::Auto, &e.owner, 130.0).await;
+    assert_eq!(t.ps().calls().len(), 1);
+    t.set_keep_alive("a", Mode::Auto, &e.owner, 161.0).await;
+    assert_eq!(t.ps().calls().len(), 2);
+    // paused, off schedule, not listed, not Auto: none
+    let mut p = e.owner.clone();
+    p.paused = true;
+    t.set_keep_alive("a", Mode::Auto, &p, 500.0).await;
+    let mut p = e.owner.clone();
+    p.models = vec!["other".into()];
+    t.set_keep_alive("a", Mode::Auto, &p, 500.0).await;
+    t.set_keep_alive("a", Mode::Suggest, &e.owner, 500.0).await;
+    assert_eq!(t.ps().calls().len(), 2);
+    // a failure is logged without anything but the error, and tried again next time
+    t.ps().fail(true);
+    t.set_keep_alive("a", Mode::Auto, &e.owner, 600.0).await;
+    t.ps().fail(false);
+    let note = t
+        .log()
+        .into_iter()
+        .find(|a| a.kind == ActionKind::Note)
+        .expect("a note");
+    assert!(
+        note.text.contains("Could not set how long a stays loaded"),
+        "{}",
+        note.text
+    );
+    t.set_keep_alive("a", Mode::Auto, &e.owner, 601.0).await;
+    assert_eq!(
+        t.ps().calls().len(),
+        3,
+        "a failed call does not count as sent"
+    );
+}
+
 #[tokio::test]
 async fn ps_error_no_action() {
     let t = tuner_with_two_idle(MemPs::with_loaded(vec![resident("a"), resident("b")]));
@@ -417,6 +474,26 @@ async fn body_never_has_options() {
             );
         }
     }
+    c.close().await;
+}
+
+/// Requests that follow each other must not each send the same keep-alive call.
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_alive_call_sent_once_per_minute() {
+    let mut c = auto_cluster(Mode::Auto).await;
+    assert_eq!(c.chat().await.0, 200);
+    let a = &c.members["a"].agent;
+    a.tuner.tick(&env(now_ts() + 1.0, Mode::Auto, TIGHT)).await;
+    for _ in 0..3 {
+        assert_eq!(c.chat().await.0, 200);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(
+        generate_calls(&c).len(),
+        1,
+        "one call for the same value within a minute: {:?}",
+        generate_calls(&c)
+    );
     c.close().await;
 }
 
