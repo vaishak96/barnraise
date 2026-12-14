@@ -31,7 +31,7 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [fix-03](fix-03-owner-key-cannot-be-linked.md) | The owner key cannot be linked to a member | points-02 | S | done |
 | [fix-04](fix-04-lockout-loopback-and-retry-after.md) | Lockout spares loopback, Retry-After tells the real wait | none | S | done |
 | [fix-05](fix-05-metrics-gaps.md) | Metrics: points burned, revoked keys | points-07 | S | done |
-| [fix-06](fix-06-suggestion-target-is-stable.md) | A shown suggestion keeps its machine | pod-04 | S | todo |
+| [fix-06](fix-06-suggestion-target-is-stable.md) | A shown suggestion keeps its machine | pod-04 | S | done |
 | [fix-07](fix-07-second-key-for-a-person.md) | A second Create key for gives a plain message | points-06 | S | todo |
 | [fix-08](fix-08-refunds-in-the-audit-table.md) | Refunds are written to points_event | points-07 | S | todo |
 | [fix-09](fix-09-hidden-gpu-shows-no-unified-memory.md) | A hidden GPU hides unified memory as no value | pod-02 | S | todo |

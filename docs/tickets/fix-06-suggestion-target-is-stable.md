@@ -1,6 +1,6 @@
 # fix-06 A shown suggestion keeps its machine
 
-Size S (0.5 d) | Depends on: pod-04 | Status: todo
+Size S (0.5 d) | Depends on: pod-04 | Status: done
 
 ## Why
 Source: simulation report, bug 6. Spec 14 rule 4: a visible suggestion keeps showing until acted on. The target machine for a model changed between views (ann, dev, ann) because machines are ranked by free memory, then fewest requests in flight, and the in-flight count changes all the time. A click on a card that has just flipped answers "out of date".
