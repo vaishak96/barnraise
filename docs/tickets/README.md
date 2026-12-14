@@ -55,7 +55,7 @@ Total: pod 13.5 d, points 13.5 d, 27 d. The fix tickets (2026-12-14, from the en
 
 Founder decisions applied (final): Q29 no points when requester and serving machine belong to the same person, members earn from the owner's requests; Q30 `allow_pull` ("Allow the pool to download models here") on for new joins, off for older configs; Q31 owner key weight 4, free; Q32 hidden memory is treated like hidden disk.
 
-Tuner tickets (2026-12-14, spec 16, ADR 0003): 13 tickets, 15.5 d (S 4.5 d over 5, M 11 d over 8 incl. simulation). Built after the founder gives a separate go; no production code exists yet. Integration tests use ports 8750-8759.
+Tuner tickets (2026-12-14, spec 16, ADR 0003): 13 tickets, about 20 d. Built after the founder gives a separate go; no production code exists yet. Integration tests use ports 8750-8759.
 
 ## Resolved before build (2026-12-13)
 
