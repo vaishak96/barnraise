@@ -293,11 +293,36 @@ pub struct Ranked {
     pub hold: bool,
 }
 
+/// The balance module's view of one machine for placing `model`, from what its agent reported.
+fn view_of(s: &MemberState, model: &str, busy: usize) -> crate::balance::MachineView {
+    let p = s.info.profile.as_ref();
+    let bytes = |gb: Option<f64>| gb.map(|g| (g * GIB) as u64);
+    crate::balance::MachineView {
+        name: String::new(),
+        mode: crate::tune::Mode::Suggest,
+        limit: s.info.limit().max(1),
+        in_flight: busy as u32,
+        mem: crate::tune::MemFacts {
+            total: bytes(p.and_then(|p| p.vram_gb.or(p.ram_gb))),
+            free: bytes(p.and_then(|p| p.free_gb)),
+            unified: p.is_some_and(|p| p.unified_memory == Some(true)),
+            discrete_gpu: p.is_some_and(|p| p.vram_gb.is_some()),
+        },
+        loaded: s.info.loaded.clone(),
+        models: vec![crate::balance::ModelFact {
+            name: model.into(),
+            bytes: s.info.model_bytes.get(model).copied(),
+            shape: s.info.model_shapes.get(model).copied(),
+        }],
+    }
+}
+
 /// Scheduler v2 (spec 13). Each eligible machine gets an expected time to finish this request:
 ///
 /// ```text
 /// t = ttfb + out_tokens / tps * (1 + CONTENTION * in_flight)      (+ COLD_LOAD_S if the model is not loaded)
 /// t *= 1 + ERR_WEIGHT * err_rate
+/// t *= 1 + SPARE_WEIGHT * (1 - spare)                              (spare capacity, spec 16)
 /// ```
 ///
 /// `tps` is measured per model; an unmeasured machine is assumed to be as fast as the median of the
@@ -381,6 +406,13 @@ pub fn rank_detail(
     } else {
         ttfbs.iter().sum::<f64>() / ttfbs.len() as f64
     };
+    let bcfg = crate::balance::BalanceCfg {
+        ctx_tokens: ctx_tokens as u32,
+        ..Default::default()
+    };
+    let spare_of = |s: &MemberState, busy: usize| {
+        crate::balance::spare(&view_of(s, model, busy), model, &bcfg)
+    };
     let time = |s: &MemberState, busy: usize| {
         let tps = s.tps_by_model.get(model).map_or(assumed, |t| t.0).max(0.1);
         let ttfb = s.ttfb.unwrap_or(assumed_ttfb);
@@ -388,7 +420,8 @@ pub fn rank_detail(
         let t = ttfb
             + out_tokens / tps * (1.0 + CONTENTION * busy as f64)
             + if warm { 0.0 } else { COLD_LOAD_S };
-        t * (1.0 + ERR_WEIGHT * s.err_rate)
+        // a machine with room for more is better than one that is nearly full (spec 16)
+        t * (1.0 + ERR_WEIGHT * s.err_rate) * (1.0 + SPARE_WEIGHT * (1.0 - spare_of(s, busy)))
     };
     let mut ranked: Vec<(f64, usize, usize)> = eligible
         .iter()
@@ -422,6 +455,7 @@ pub fn rank_detail(
                 size_of(sa)
                     .total_cmp(&size_of(sb))
                     .then(a.2.cmp(&b.2))
+                    .then(spare_of(sb, b.2).total_cmp(&spare_of(sa, a.2)))
                     .then(batt(sa).cmp(&batt(sb)))
                     .then(sa.last_used.total_cmp(&sb.last_used))
             });
@@ -534,6 +568,8 @@ const STICKY_SLACK: f64 = 0.25;
 pub const MIN_SAMPLES: u32 = 3;
 /// Every Nth placement goes to the least-timed machine.
 pub const EXPLORE_EVERY: u64 = 5;
+/// How much a machine with no room left is slowed in the ranking: its estimated time grows by up to this share.
+pub const SPARE_WEIGHT: f64 = 0.3;
 /// Hold a request for a full machine only if it would finish in under this share of the free option's time.
 pub const HOLD_MARGIN: f64 = 0.7;
 /// A machine unused for this long (seconds) is due another look on an exploration turn.
@@ -2578,6 +2614,39 @@ mod tests {
             .limit(),
             4
         );
+    }
+
+    #[test]
+    fn spare_breaks_ties() {
+        // the same machine twice, one request running on each: the one that can take more wins
+        let mut few = st(&["m1"], &["m1"], 2, 1);
+        few.info.limit = Some(2);
+        let mut many = st(&["m1"], &["m1"], 4, 1);
+        many.info.limit = Some(4);
+        let ms = [(m("few", false), few), (m("many", false), many)];
+        assert_eq!(rank(&ms, false, &[]).0, ["many", "few"]);
+    }
+
+    #[test]
+    fn fast_machine_still_wins() {
+        // nearly full but four times as fast: the spare weight (at most 30%) does not outvote it
+        let mut fast = st(&["m1"], &["m1"], 4, 3);
+        fast.tps_by_model.insert("m1".into(), (40.0, 5));
+        let mut slow = st(&["m1"], &["m1"], 4, 0);
+        slow.tps_by_model.insert("m1".into(), (10.0, 5));
+        let ms = [(m("slow", false), slow), (m("fast", false), fast)];
+        assert_eq!(rank(&ms, false, &[]).0[0], "fast");
+    }
+
+    #[test]
+    fn a_full_machine_is_never_chosen_for_its_spare() {
+        let mut full = st(&["m1"], &["m1"], 2, 2);
+        full.info.limit = Some(2);
+        let ms = [
+            (m("full", false), full),
+            (m("busy", false), st(&["m1"], &["m1"], 4, 3)),
+        ];
+        assert_eq!(rank(&ms, false, &[]).0, ["busy"]);
     }
 
     #[test]

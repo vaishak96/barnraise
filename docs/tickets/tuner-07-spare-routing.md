@@ -1,6 +1,6 @@
 # tuner-07 Placement prefers spare capacity
 
-Size M (1.5 d) | Depends on: tuner-05 | Status: todo
+Size M (1.5 d) | Depends on: tuner-05 | Status: done
 
 ## Why
 Route to the machine with the most room instead of only the fastest estimate.

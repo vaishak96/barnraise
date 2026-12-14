@@ -9,6 +9,7 @@ pub mod affinity;
 pub mod agent;
 pub mod app;
 pub mod backend;
+pub mod balance;
 pub mod cli;
 pub mod dashboard;
 pub mod db;
