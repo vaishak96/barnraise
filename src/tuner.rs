@@ -19,6 +19,8 @@ pub const LOG_MAX: usize = 50;
 const SERVED_SECS: f64 = 24.0 * 3600.0;
 /// Pre-loaded models stay this long when the decision names no value.
 const PRELOAD_DEFAULT_S: u32 = 1800;
+/// An idle model is only unloaded after this long without a request.
+const UNLOAD_IDLE_S: f64 = 60.0;
 const LIMIT_EVERY_S: f64 = 60.0;
 const UNLOAD_EVERY_S: f64 = 30.0;
 const PRELOAD_EVERY_S: f64 = 60.0;
@@ -279,6 +281,8 @@ struct State {
     served: HashMap<String, f64>,
     /// Keep-alive seconds to set after a request, per model (Auto only).
     kept: HashMap<String, u32>,
+    /// The tuner is on (not Off) as of the last tick or mode change.
+    active: bool,
     plan: Plan,
     /// What Ollama listed at the last tick.
     loaded_view: Vec<LoadedModel>,
@@ -321,6 +325,7 @@ impl<P: Ps> Tuner<P> {
                 last_used: HashMap::new(),
                 served: HashMap::new(),
                 kept: HashMap::new(),
+                active: false,
                 plan: Plan::none(1),
                 loaded_view: vec![],
                 log: VecDeque::new(),
@@ -392,6 +397,48 @@ impl<P: Ps> Tuner<P> {
         }
     }
 
+    /// Under the lock, immediately before a call to Ollama: is it still allowed? Nothing is
+    /// unloaded with a request in flight or used a moment ago, or when memory is no longer
+    /// tight; nothing is pre-loaded when it is; and the owner's switches and list still hold.
+    fn recheck(&self, act: &Act, o: &OwnerState, now: f64) -> Result<(), String> {
+        if o.paused || o.idle_blocked || o.off_schedule {
+            return Err("This machine is not taking part right now (paused, idle-only or outside its schedule), so nothing is changed.".into());
+        }
+        let model = match act {
+            Act::Unload(m) | Act::Preload(m) | Act::KeepAlive(m, _) => m,
+        };
+        if !o.models.iter().any(|x| x == "*" || x == model) {
+            return Err("That model is not in your shared list.".into());
+        }
+        let st = self.st();
+        if !st.active {
+            return Err("The machine tuner is off, so nothing is changed.".into());
+        }
+        match act {
+            Act::Unload(m) => {
+                if st.in_flight.get(m).copied().unwrap_or(0) > 0 {
+                    return Err(format!("{m} is in use right now, so it stays loaded."));
+                }
+                if st.last_used.get(m).is_some_and(|t| now - t < UNLOAD_IDLE_S) {
+                    return Err(format!("{m} was used a moment ago, so it stays loaded."));
+                }
+                if !st.tight {
+                    return Err("Memory is no longer short, so nothing is unloaded.".into());
+                }
+            }
+            Act::Preload(_) if st.tight => {
+                return Err("Memory is short, so nothing is loaded.".into());
+            }
+            Act::KeepAlive(m, _) if !st.loaded_view.iter().any(|l| &l.name == m) => {
+                return Err(format!(
+                    "{m} is not loaded, so there is nothing to keep; the tuner never loads a model for a keep-alive."
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Carry out the action of a card the person approved ("Do it"). Only what `gate` would allow
     /// in Auto: not while the owner has paused the machine, and only models in the owner's list.
     pub async fn do_advice(&self, id: &str, env: &Env) -> Result<(), String> {
@@ -407,23 +454,10 @@ impl<P: Ps> Tuner<P> {
         if env.mode == Mode::Off {
             return Err("The machine tuner is off, so nothing is changed.".into());
         }
-        let o = &env.owner;
-        if o.paused || o.idle_blocked || o.off_schedule {
-            return Err("This machine is not taking part right now (paused, idle-only or outside its schedule), so nothing is changed.".into());
-        }
         let model = match &act {
             Act::Unload(m) | Act::Preload(m) | Act::KeepAlive(m, _) => m.clone(),
         };
-        if !o.models.iter().any(|x| x == "*" || *x == model) {
-            return Err("That model is not in your shared list.".into());
-        }
-        if let Act::KeepAlive(..) = act
-            && !self.st().loaded_view.iter().any(|m| m.name == model)
-        {
-            return Err(format!(
-                "{model} is not loaded, so there is nothing to keep; the tuner never loads a model for a keep-alive."
-            ));
-        }
+        self.recheck(&act, &env.owner, env.now)?;
         let (kind, text, run) = match &act {
             Act::Unload(m) => (
                 ActionKind::Unload,
@@ -532,6 +566,7 @@ impl<P: Ps> Tuner<P> {
         (st.limit, st.tight, st.plan) = (ceiling, false, Plan::none(ceiling));
         st.kept.clear();
         st.loaded_view.clear();
+        st.active = false;
     }
 
     /// One pass: read, decide, gate, apply.
@@ -558,10 +593,22 @@ impl<P: Ps> Tuner<P> {
                 return;
             }
         };
-        self.st().loaded_view.clone_from(&detail);
+        {
+            let mut st = self.st();
+            st.loaded_view.clone_from(&detail);
+            st.active = true;
+        }
         let (plan, todo) = self.plan_tick(env, detail);
         let mut done = vec![];
         for act in todo {
+            // the state may have moved since the plan was made: ask again just before the call
+            let again = match &act {
+                Todo::Unload(m) => Act::Unload(m.clone()),
+                Todo::Preload(m, _) => Act::Preload(m.clone()),
+            };
+            if self.recheck(&again, &env.owner, env.now).is_err() {
+                continue;
+            }
             let r = match &act {
                 Todo::Unload(m) => self.ps.unload(m).await,
                 Todo::Preload(m, s) => self.ps.preload(m, *s).await,

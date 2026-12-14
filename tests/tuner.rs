@@ -294,6 +294,33 @@ async fn keep_alive_do_never_loads() {
     assert_eq!(t.ps().calls(), vec![PsCall::Preload("a".into(), 120)]);
 }
 
+/// A card can be minutes old by the time it is pressed: a model that has a request in flight or
+/// was used a moment ago must not be unloaded.
+#[tokio::test]
+async fn unload_do_rechecks_in_flight() {
+    let t = tuner_with_two_idle(MemPs::with_loaded(vec![resident("a"), resident("b")]));
+    let e = env(100.0, Mode::Suggest, TIGHT);
+    t.tick(&e).await;
+    assert!(t.plan().advise.iter().any(|a| a.id == "unload:a"));
+    t.begin("a", 99.0);
+    let err = t.do_advice("unload:a", &e).await.unwrap_err();
+    assert!(err.contains("in use"), "{err}");
+    assert!(
+        t.ps().calls().is_empty(),
+        "never unload with a request in flight"
+    );
+    t.end("a", 100.0);
+    assert!(t.do_advice("unload:a", &e).await.is_err(), "used just now");
+    assert!(t.ps().calls().is_empty());
+    // once it has been idle for a minute the card works
+    assert!(
+        t.do_advice("unload:a", &env(161.0, Mode::Suggest, TIGHT))
+            .await
+            .is_ok()
+    );
+    assert_eq!(t.ps().calls(), vec![PsCall::Unload("a".into())]);
+}
+
 #[tokio::test]
 async fn ps_error_no_action() {
     let t = tuner_with_two_idle(MemPs::with_loaded(vec![resident("a"), resident("b")]));
