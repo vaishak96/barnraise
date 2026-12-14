@@ -9,6 +9,8 @@ use std::sync::Mutex;
 
 /// How long requests are remembered, seconds.
 const KEEP_S: f64 = 1800.0;
+/// A hint for one model on one machine goes out at most this often, seconds (spec 16, safety rule 3).
+const HINT_EVERY_S: f64 = 60.0;
 /// The window of "requests a minute", seconds.
 const RATE_WINDOW_S: f64 = 600.0;
 
@@ -24,6 +26,8 @@ pub struct TunerService {
     /// (when, model, seconds it took) for the last 30 minutes.
     requests: Mutex<VecDeque<(f64, String, f64)>>,
     sent: Mutex<HashMap<&'static str, u64>>,
+    /// When a hint last went out, by (machine, model).
+    last_hint: Mutex<HashMap<(String, String), f64>>,
 }
 
 impl TunerService {
@@ -82,7 +86,12 @@ impl TunerService {
         sink: &impl HintSink,
         now: f64,
     ) -> usize {
-        let hints = plan(views, &self.demand(now, waiting), &self.cfg, now);
+        let mut hints = plan(views, &self.demand(now, waiting), &self.cfg, now);
+        {
+            let mut last = self.last_hint.lock().unwrap_or_else(|e| e.into_inner());
+            last.retain(|_, t| now - *t < HINT_EVERY_S);
+            hints.retain(|h| !last.contains_key(&(h.machine.clone(), h.model.clone())));
+        }
         let mut sent = 0;
         let mut machines: Vec<&str> = hints.iter().map(|h| h.machine.as_str()).collect();
         machines.dedup();
@@ -90,8 +99,10 @@ impl TunerService {
             let mine: Vec<Hint> = hints.iter().filter(|h| h.machine == m).cloned().collect();
             if sink.send(m, &mine).await.is_ok() {
                 let mut c = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+                let mut last = self.last_hint.lock().unwrap_or_else(|e| e.into_inner());
                 for h in &mine {
                     *c.entry(kind_name(h.kind)).or_default() += 1;
+                    last.insert((h.machine.clone(), h.model.clone()), now);
                 }
                 sent += mine.len();
             }
@@ -183,6 +194,27 @@ mod tests {
         assert_eq!(got[0].1[0].kind, HintKind::Release);
         assert_eq!(svc.sent(HintKind::Release), 1);
         assert_eq!(svc.sent(HintKind::KeepHot), 0);
+    }
+
+    #[tokio::test]
+    async fn a_hint_goes_out_once_a_minute_per_model_and_machine() {
+        let svc = TunerService::default();
+        let sink = MemSink::default();
+        let views = [view("auto", Mode::Auto, true)];
+        let none = HashSet::new();
+        assert_eq!(svc.run(&views, &none, &sink, 10_000.0).await, 1);
+        assert_eq!(
+            svc.run(&views, &none, &sink, 10_003.0).await,
+            0,
+            "polls every 3 s"
+        );
+        assert_eq!(svc.run(&views, &none, &sink, 10_059.0).await, 0);
+        assert_eq!(
+            svc.run(&views, &none, &sink, 10_060.0).await,
+            1,
+            "as the first one expires"
+        );
+        assert_eq!(sink.0.lock().unwrap().len(), 2);
     }
 
     #[test]
