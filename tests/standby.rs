@@ -145,6 +145,8 @@ async fn member(p: &Node, s: &Node, name: &str) -> (Arc<Agent>, FakeBackend) {
         share_profile: true,
         share: Default::default(),
         allow_pull: true,
+        tuner_mode: Default::default(),
+        tuner_hidden: Default::default(),
     };
     let agent = Agent::new(
         cfg,

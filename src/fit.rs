@@ -26,15 +26,20 @@ impl Fit {
     }
 }
 
+/// Context memory per token: the model's own shape when known, else the constant.
+pub fn kv_per_token(kv: Option<KvShape>) -> u64 {
+    kv.map_or(KV_BYTES_PER_TOKEN, |k| {
+        [k.layers, k.kv_heads, k.head_dim]
+            .into_iter()
+            .fold(4u64, |a, x| a.saturating_mul(u64::from(x)))
+    })
+}
+
 pub fn fits(weights: u64, kv: Option<KvShape>, ctx_tokens: u32, free: Option<u64>) -> Fit {
     let Some(free) = free else {
         return Fit::Unknown;
     };
-    let per_token = kv.map_or(KV_BYTES_PER_TOKEN, |k| {
-        [k.layers, k.kv_heads, k.head_dim]
-            .into_iter()
-            .fold(4u64, |a, x| a.saturating_mul(u64::from(x)))
-    });
+    let per_token = kv_per_token(kv);
     let need = weights.saturating_add(per_token.saturating_mul(u64::from(ctx_tokens.max(1))));
     // need <= 0.8 x free, in integers
     if u128::from(need) * 5 <= u128::from(free) * 4 {

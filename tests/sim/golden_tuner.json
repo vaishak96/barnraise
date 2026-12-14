@@ -1,0 +1,197 @@
+{
+  "model": "20 machines; RAM 8-64 GiB unified; other apps use 30-50% of it; Ollama default keep-alive 300 s; a cold load reads 1 GiB/s plus 0.5 s; first token 0.3 s after start; requests run at most P_eff (1 on <24 GiB, else 2) at once, the rest queue inside Ollama; per-request speed tps/(1+0.35(n-1)); over 97% of RAM (swapping) every request runs at a quarter speed or slower; Ollama evicts the least recently used idle model to load another; 200 output tokens, 2048 context; tuner tick 10 s busy / 60 s idle; pool poll is the same tick; owner ceiling 4 (2 on 8 GiB)",
+  "runs": {
+    "A-seed0": {
+      "no_tuner": {
+        "cold_loads": 167,
+        "latency_p95_ms": 90010,
+        "mem_mean_mib": 13242,
+        "mem_peak_permille": 776,
+        "requests_per_min_x100": 1283,
+        "served": 488,
+        "thrash_s": 0,
+        "tuner_preloads": 0,
+        "tuner_reloads": 0,
+        "tuner_unloads": 0,
+        "unservable": 12,
+        "wait_p50_ms": 5457,
+        "wait_p95_ms": 70009
+      },
+      "tuner": {
+        "cold_loads": 63,
+        "latency_p95_ms": 86429,
+        "mem_mean_mib": 32970,
+        "mem_peak_permille": 776,
+        "requests_per_min_x100": 1315,
+        "served": 488,
+        "thrash_s": 0,
+        "tuner_preloads": 0,
+        "tuner_reloads": 0,
+        "tuner_unloads": 0,
+        "unservable": 12,
+        "wait_p50_ms": 2703,
+        "wait_p95_ms": 66428
+      }
+    },
+    "A-seed1": {
+      "no_tuner": {
+        "cold_loads": 213,
+        "latency_p95_ms": 81802,
+        "mem_mean_mib": 16395,
+        "mem_peak_permille": 826,
+        "requests_per_min_x100": 1443,
+        "served": 490,
+        "thrash_s": 0,
+        "tuner_preloads": 0,
+        "tuner_reloads": 0,
+        "tuner_unloads": 0,
+        "unservable": 10,
+        "wait_p50_ms": 4526,
+        "wait_p95_ms": 61801
+      },
+      "tuner": {
+        "cold_loads": 59,
+        "latency_p95_ms": 79167,
+        "mem_mean_mib": 34185,
+        "mem_peak_permille": 826,
+        "requests_per_min_x100": 1482,
+        "served": 490,
+        "thrash_s": 1,
+        "tuner_preloads": 0,
+        "tuner_reloads": 0,
+        "tuner_unloads": 1,
+        "unservable": 10,
+        "wait_p50_ms": 301,
+        "wait_p95_ms": 59166
+      }
+    },
+    "A-seed2": {
+      "no_tuner": {
+        "cold_loads": 202,
+        "latency_p95_ms": 91864,
+        "mem_mean_mib": 16768,
+        "mem_peak_permille": 914,
+        "requests_per_min_x100": 1225,
+        "served": 493,
+        "thrash_s": 0,
+        "tuner_preloads": 0,
+        "tuner_reloads": 0,
+        "tuner_unloads": 0,
+        "unservable": 7,
+        "wait_p50_ms": 4991,
+        "wait_p95_ms": 71863
+      },
+      "tuner": {
+        "cold_loads": 65,
+        "latency_p95_ms": 89203,
+        "mem_mean_mib": 32192,
+        "mem_peak_permille": 914,
+        "requests_per_min_x100": 1248,
+        "served": 493,
+        "thrash_s": 0,
+        "tuner_preloads": 0,
+        "tuner_reloads": 0,
+        "tuner_unloads": 3,
+        "unservable": 7,
+        "wait_p50_ms": 2663,
+        "wait_p95_ms": 69202
+      }
+    },
+    "B-seed0": {
+      "no_tuner": {
+        "cold_loads": 36,
+        "latency_p95_ms": 40672,
+        "mem_mean_mib": 30698,
+        "mem_peak_permille": 998,
+        "requests_per_min_x100": 1754,
+        "served": 491,
+        "thrash_s": 2218,
+        "tuner_preloads": 0,
+        "tuner_reloads": 0,
+        "tuner_unloads": 0,
+        "unservable": 9,
+        "wait_p50_ms": 301,
+        "wait_p95_ms": 15848
+      },
+      "tuner": {
+        "cold_loads": 61,
+        "latency_p95_ms": 33763,
+        "mem_mean_mib": 26782,
+        "mem_peak_permille": 994,
+        "requests_per_min_x100": 2044,
+        "served": 485,
+        "thrash_s": 1116,
+        "tuner_preloads": 0,
+        "tuner_reloads": 20,
+        "tuner_unloads": 24,
+        "unservable": 15,
+        "wait_p50_ms": 301,
+        "wait_p95_ms": 15163
+      }
+    },
+    "B-seed1": {
+      "no_tuner": {
+        "cold_loads": 26,
+        "latency_p95_ms": 34097,
+        "mem_mean_mib": 32226,
+        "mem_peak_permille": 1009,
+        "requests_per_min_x100": 1897,
+        "served": 497,
+        "thrash_s": 1540,
+        "tuner_preloads": 0,
+        "tuner_reloads": 0,
+        "tuner_unloads": 0,
+        "unservable": 3,
+        "wait_p50_ms": 301,
+        "wait_p95_ms": 12296
+      },
+      "tuner": {
+        "cold_loads": 31,
+        "latency_p95_ms": 22268,
+        "mem_mean_mib": 35675,
+        "mem_peak_permille": 985,
+        "requests_per_min_x100": 2556,
+        "served": 497,
+        "thrash_s": 732,
+        "tuner_preloads": 0,
+        "tuner_reloads": 1,
+        "tuner_unloads": 5,
+        "unservable": 3,
+        "wait_p50_ms": 301,
+        "wait_p95_ms": 7321
+      }
+    },
+    "B-seed2": {
+      "no_tuner": {
+        "cold_loads": 29,
+        "latency_p95_ms": 20775,
+        "mem_mean_mib": 27973,
+        "mem_peak_permille": 1036,
+        "requests_per_min_x100": 2604,
+        "served": 494,
+        "thrash_s": 548,
+        "tuner_preloads": 0,
+        "tuner_reloads": 0,
+        "tuner_unloads": 0,
+        "unservable": 6,
+        "wait_p50_ms": 301,
+        "wait_p95_ms": 8964
+      },
+      "tuner": {
+        "cold_loads": 37,
+        "latency_p95_ms": 20302,
+        "mem_mean_mib": 31513,
+        "mem_peak_permille": 1028,
+        "requests_per_min_x100": 2789,
+        "served": 494,
+        "thrash_s": 383,
+        "tuner_preloads": 0,
+        "tuner_reloads": 1,
+        "tuner_unloads": 7,
+        "unservable": 6,
+        "wait_p50_ms": 301,
+        "wait_p95_ms": 6442
+      }
+    }
+  }
+}

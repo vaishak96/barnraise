@@ -296,11 +296,26 @@ async fn act(State(a): S, Path(name): Path<String>, req: Request) -> Response {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if name == "tuner-do" {
+        // waits on Ollama: take the agent and let go of the lock first
+        let agent = a.rt.lock().await.agent.as_ref().map(|r| r.agent.clone());
+        return match tuner_do(agent, &v).await {
+            Ok(r) => js(200, &r),
+            Err(e) => fail(400, &e),
+        };
+    }
     let mut rt = a.rt.lock().await;
     match dispatch(&mut rt, &name, &v).await {
         Ok(r) => js(200, &r),
         Err(e) => fail(400, &e),
     }
+}
+
+async fn tuner_do(agent: Option<Arc<crate::agent::Agent>>, v: &Value) -> Result<Value, String> {
+    let a = agent.ok_or("this machine has not joined a pool")?;
+    let env = a.tuner_env().await;
+    a.tuner_do(text(v, "id"), &env).await?;
+    Ok(json!({"ok": true}))
 }
 
 /// Look for pools and agents on the LAN (mDNS) in the background, at most every 30 s.
@@ -620,7 +635,7 @@ async fn agent_view(r: &AgentRun) -> Value {
            "shard_mem": cfg.shard_mem, "served_requests": req, "served_tokens": tok,
            "activity": a.recent_requests(),
            "profile": crate::agent::shared_profile(&cfg), "profile_shared": cfg.share_profile, "share": cfg.share, "allow_pull": cfg.allow_pull,
-           "on_backup": a.on_backup.load(SeqCst)})
+           "tuner": a.tuner_view(), "on_backup": a.on_backup.load(SeqCst)})
 }
 
 // ---- actions -----------------------------------------------------------------------------
@@ -667,6 +682,12 @@ fn person_named(db: &crate::db::Db, name: &str) -> Result<crate::db::PersonId, S
         .find(|p| p.name == name)
         .map(|p| p.id)
         .ok_or_else(|| format!("no member called {name}"))
+}
+
+fn agent_of(rt: &Rt) -> Result<&AgentRun, String> {
+    rt.agent
+        .as_ref()
+        .ok_or_else(|| "this machine has not joined a pool".into())
 }
 
 fn need_pool(rt: &Rt) -> Result<&PoolRun, String> {
@@ -927,6 +948,22 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
             });
             Ok(json!({"ok": true}))
         }
+        "tuner-mode" => {
+            let mode = match text(v, "mode") {
+                "off" => crate::tune::Mode::Off,
+                "suggest" => crate::tune::Mode::Suggest,
+                "auto" => crate::tune::Mode::Auto,
+                _ => return Err("mode: off, suggest or auto".into()),
+            };
+            agent_of(rt)?.agent.tuner_set_mode(mode);
+            Ok(json!({"ok": true}))
+        }
+        "tuner-hide" => {
+            agent_of(rt)?
+                .agent
+                .tuner_hide(text(v, "id"), crate::util::now_ts());
+            Ok(json!({"ok": true}))
+        }
         "leave" => {
             if !flag(v, "confirm") {
                 return Err("leaving needs confirmation".into());
@@ -1110,6 +1147,7 @@ async fn join(rt: &mut Rt, v: &Value) -> Result<Value, String> {
         m => Some(m as u64),
     };
     let args = JoinArgs {
+        tuner: "suggest".into(),
         code: match rt.pending.take() {
             Some(p) if text(v, "invite").is_empty() => p,
             _ => invite_code(text(v, "invite")).to_string(),

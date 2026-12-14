@@ -80,6 +80,7 @@ pub struct MemberStat {
     pub profile: Option<crate::profile::Profile>,
     pub ttfb: Hist,
     pub duration: Hist,
+    pub tuner: Option<crate::tuner::TunerStats>,
 }
 
 pub fn collect(p: &Pool) -> Vec<MemberStat> {
@@ -108,6 +109,7 @@ pub fn collect(p: &Pool) -> Vec<MemberStat> {
                 last_seen_s: s.last_seen.map(|x| (now - x).max(0.0)),
                 ttfb: s.hist_ttfb.clone(),
                 duration: s.hist_dur.clone(),
+                tuner: s.info.tuner_stats.clone(),
             })
         })
         .collect()
@@ -116,6 +118,104 @@ pub fn collect(p: &Pool) -> Vec<MemberStat> {
 fn family(out: &mut String, name: &str, kind: &str, help: &str) {
     let _ = writeln!(out, "# HELP {name} {help}");
     let _ = writeln!(out, "# TYPE {name} {kind}");
+}
+
+/// The machine tuner's numbers: counts summed over the machines now in the pool, gauges per machine.
+fn tuner_metrics(o: &mut String, p: &Pool, stats: &[MemberStat]) {
+    use std::collections::BTreeMap;
+    let tuned: Vec<(&MemberStat, &crate::tuner::TunerStats)> = stats
+        .iter()
+        .filter_map(|s| s.tuner.as_ref().map(|t| (s, t)))
+        .collect();
+    let sum = |pick: &dyn Fn(&crate::tuner::TunerStats) -> &Vec<crate::tuner::Count>| {
+        let mut by: BTreeMap<(String, String), u64> = BTreeMap::new();
+        for (_, t) in &tuned {
+            for c in pick(t) {
+                *by.entry((c.kind.clone(), c.label.clone())).or_default() += c.n;
+            }
+        }
+        by
+    };
+    family(
+        o,
+        "barnraise_tuner_actions_total",
+        "counter",
+        "What machine tuners did, by kind and mode, for machines now in the pool.",
+    );
+    for ((k, m), n) in sum(&|t| &t.actions) {
+        let _ = writeln!(
+            o,
+            "barnraise_tuner_actions_total{{kind=\"{k}\",mode=\"{m}\"}} {n}"
+        );
+    }
+    family(
+        o,
+        "barnraise_tuner_advice_total",
+        "counter",
+        "Machine tuner advice cards by kind and outcome.",
+    );
+    for ((k, out), n) in sum(&|t| &t.advice) {
+        let _ = writeln!(
+            o,
+            "barnraise_tuner_advice_total{{kind=\"{k}\",outcome=\"{out}\"}} {n}"
+        );
+    }
+    family(
+        o,
+        "barnraise_tuner_reloads_total",
+        "counter",
+        "Models requested again within 10 minutes of a tuner unload.",
+    );
+    let _ = writeln!(
+        o,
+        "barnraise_tuner_reloads_total {}",
+        tuned.iter().map(|(_, t)| t.reloads).sum::<u64>()
+    );
+    family(
+        o,
+        "barnraise_tuner_limit",
+        "gauge",
+        "Requests at once the machine runs now.",
+    );
+    for (s, t) in &tuned {
+        let _ = writeln!(
+            o,
+            "barnraise_tuner_limit{{member=\"{}\"}} {}",
+            esc(&s.name),
+            t.limit
+        );
+    }
+    family(
+        o,
+        "barnraise_tuner_tight",
+        "gauge",
+        "1 when the machine's memory is short.",
+    );
+    for (s, t) in &tuned {
+        let _ = writeln!(
+            o,
+            "barnraise_tuner_tight{{member=\"{}\"}} {}",
+            esc(&s.name),
+            u8::from(t.tight)
+        );
+    }
+    family(
+        o,
+        "barnraise_pool_hints_total",
+        "counter",
+        "Hints the pool sent to machines, by kind.",
+    );
+    for k in [
+        crate::tune::HintKind::KeepHot,
+        crate::tune::HintKind::Release,
+    ] {
+        let _ = writeln!(
+            o,
+            "barnraise_pool_hints_total{{kind=\"{}\"}} {}",
+            crate::tuner_service::kind_name(k),
+            p.tuner.sent(k)
+        );
+    }
 }
 
 /// The Prometheus text exposition (version 0.0.4).
@@ -241,6 +341,7 @@ pub fn render(p: &Pool) -> String {
         s.duration
             .write(&mut o, "barnraise_member_request_duration_seconds", &l(s));
     }
+    tuner_metrics(&mut o, p, &stats);
     family(
         &mut o,
         "barnraise_queue_depth",

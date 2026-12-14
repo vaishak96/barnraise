@@ -1799,3 +1799,195 @@ async fn an_own_invite_for_a_member_is_refused() {
     a.ok("invite", json!({"own": true})).await;
     a.ok("invite", json!({"person": "ann"})).await;
 }
+
+// ---- tuner-06: My machine, machine tuner ----------------------------------------------
+
+/// An app that joined a pool with a fake Ollama behind it.
+async fn joined_app(fb: &FakeBackend) -> (AppProc, AppProc) {
+    let a = AppProc::start(free_port()).await;
+    a.ok(
+        "pool-create",
+        json!({"name": "barn", "mode": "local", "port": free_port()}),
+    )
+    .await;
+    let b = AppProc::start(free_port()).await;
+    let code = a.ok("invite", json!({"own": false})).await["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    b.ok(
+        "join",
+        json!({"invite": code, "name": "tuned", "backend": fb.url(), "models": ["m1"]}),
+    )
+    .await;
+    (a, b)
+}
+
+#[tokio::test]
+async fn tuner_state_default_suggest() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let (_a, b) = joined_app(&fb).await;
+    let t = b.state().await["agent"]["tuner"].clone();
+    assert_eq!(t["mode"], "suggest", "{t}");
+    assert_eq!(t["ceiling"], 1);
+    assert_eq!(t["limit"], 1);
+    assert!(t["advice"].is_array() && t["log"].is_array() && t["loaded"].is_array());
+    // a config that predates the tuner reads as Suggest
+    let path = b._home.path().join("agent.json");
+    let mut cfg: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cfg.as_object_mut().unwrap().remove("tuner_mode");
+    assert!(
+        serde_json::from_value::<barnraise::agent::AgentCfg>(cfg)
+            .unwrap()
+            .tuner_mode
+            == barnraise::tune::Mode::Suggest
+    );
+    // llama-server is not Ollama: Off, with the reason
+    let lb = FakeBackend::new(
+        "l",
+        BackendOpts {
+            ollama: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let (_a2, c) = joined_app(&lb).await;
+    c.state().await; // the first look detects the backend
+    let t = c.state().await["agent"]["tuner"].clone();
+    assert_eq!(t["mode"], "off", "{t}");
+    assert!(t["reason"].as_str().unwrap().contains("Ollama only"), "{t}");
+}
+
+#[tokio::test]
+async fn mode_switch_persists() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let (_a, b) = joined_app(&fb).await;
+    for mode in ["auto", "off", "suggest"] {
+        b.ok("tuner-mode", json!({"mode": mode})).await;
+        assert_eq!(b.state().await["agent"]["tuner"]["mode"], mode);
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(b._home.path().join("agent.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["tuner_mode"], mode);
+    }
+    assert_eq!(b.act("tuner-mode", json!({"mode": "turbo"})).await.0, 400);
+    // the actions keep the CSRF and Origin rules
+    for act in ["tuner-mode", "tuner-do", "tuner-hide"] {
+        let r =
+            b.c.post(b.url(&format!("/api/do/{act}")))
+                .header("origin", format!("http://127.0.0.1:{}", b.port))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(r.status(), 403, "{act}: no csrf token");
+        let r =
+            b.c.post(b.url(&format!("/api/do/{act}")))
+                .header("origin", "http://evil.example")
+                .header("x-csrf-token", &b.csrf)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(r.status(), 403, "{act}: foreign origin");
+    }
+    // a stale card gets a plain message
+    let (s, v) = b.act("tuner-do", json!({"id": "unload:nothing"})).await;
+    assert_eq!(s, 400);
+    assert!(v["error"].as_str().unwrap().contains("out of date"), "{v}");
+}
+
+// ---- tuner-09: Pool tab, owner view --------------------------------------------------
+
+/// The owner's row for the joined machine, once the pool has polled it in `mode`.
+async fn tuner_row(a: &AppProc, b: &AppProc, mode: &str) -> Value {
+    b.ok("tuner-mode", json!({"mode": mode})).await;
+    until(20, "pool sees the mode", async || {
+        a.state().await["pool"]["members"][0]["tuner"]["mode"] == mode
+    })
+    .await;
+    a.state().await["pool"]["members"][0]["tuner"].clone()
+}
+
+#[tokio::test]
+async fn owner_sees_tuner_rows() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let (a, b) = joined_app(&fb).await;
+    let t = tuner_row(&a, &b, "auto").await;
+    assert_eq!(t["reporting"], true, "{t}");
+    assert_eq!(t["ceiling"], 1);
+    assert_eq!(t["limit"], 1);
+    assert!(
+        t["spare"]
+            .as_f64()
+            .is_some_and(|s| (0.0..=1.0).contains(&s)),
+        "{t}"
+    );
+    assert!(t["loaded"].is_array(), "{t}");
+}
+
+#[tokio::test]
+async fn owner_never_sees_member_log() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let (a, b) = joined_app(&fb).await;
+    let t = tuner_row(&a, &b, "suggest").await;
+    let keys: Vec<&String> = t.as_object().unwrap().keys().collect();
+    for k in ["log", "advice", "last_action", "advice_count"] {
+        assert!(!keys.iter().any(|x| x.as_str() == k), "{k} leaked: {t}");
+    }
+    let row = a.state().await["pool"]["members"][0].to_string();
+    assert!(
+        !row.contains("\"log\"") && !row.contains("\"advice\""),
+        "{row}"
+    );
+}
+
+#[tokio::test]
+async fn off_shows_mode_only() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let (a, b) = joined_app(&fb).await;
+    let t = tuner_row(&a, &b, "off").await;
+    assert_eq!(t, json!({"reporting": true, "mode": "off"}));
+}
+
+#[tokio::test]
+async fn member_overview_unchanged() {
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let (a, b) = joined_app(&fb).await;
+    tuner_row(&a, &b, "auto").await;
+    let text = a.state().await["pool"]["members"].to_string();
+    assert!(text.contains("tuner"));
+    // the machines a member sees carry no tuner detail
+    let o = b.state().await.to_string();
+    assert!(!o.contains("\"spare\""), "{o}");
+}
+
+/// "Do it" waits on Ollama; other buttons must not wait behind it.
+#[tokio::test]
+async fn tuner_do_does_not_hold_the_app_lock() {
+    use std::sync::atomic::Ordering;
+    let _g = serial();
+    let fb = FakeBackend::new("m", BackendOpts::default()).await;
+    let (_a, b) = joined_app(&fb).await;
+    fb.fb.get_delay_ms.store(1500, Ordering::SeqCst);
+    let slow = b.act("tuner-do", json!({"id": "unload:nothing"}));
+    let quick = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let t = std::time::Instant::now();
+        let r = b.act("tuner-hide", json!({"id": "limit:1"})).await;
+        (r.0, t.elapsed())
+    };
+    let (slow, (status, took)) = tokio::join!(slow, quick);
+    assert_eq!(slow.0, 400, "a stale card gets its plain message");
+    assert_eq!(status, 200);
+    assert!(
+        took < std::time::Duration::from_millis(700),
+        "another action waited {took:?} behind Do it"
+    );
+}

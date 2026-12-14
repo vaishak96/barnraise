@@ -76,3 +76,31 @@ A larger share of turns in the **queue**, bought with **points**. Nobody is skip
 
 **Daily limit**
 The most tokens a **key** may use in one day. Points can raise it. The **owner** has none.
+
+## Machine tuner
+
+**Machine tuner**
+The part of barnraise that fits a **machine** and the **pool** to the memory and speed they actually have. On one machine it sets the **parallel limit** and decides when a loaded **model** stays or goes. Across the pool it favours the machine with the most **spare capacity** and keeps popular models loaded. It uses only what each machine already reports about itself.
+_Avoid_: optimizer, autoscaler, auto-tuning.
+
+**Tuner mode**
+The **member's** choice for one **machine**: **Off** (the tuner does nothing there), **Suggest** (it shows **advice** and changes nothing; the default), or **Auto** (it makes the small changes the tuner is allowed to make, and still shows what it did).
+
+**Parallel limit**
+The number of **requests** barnraise lets a **machine** work on at once. Never higher than the **owner ceiling**.
+_Avoid_: max concurrent in user-facing text.
+
+**Owner ceiling**
+The most requests at once that the person who runs a **machine** allows, set by hand. The **parallel limit** can be lower than the ceiling, never higher. Other owner settings (pause, idle-only, schedule, model list) are also never overridden by the tuner.
+
+**Advice**
+A recommendation from the **machine tuner** that a person has to carry out themselves, for example "set the Ollama parallel setting to 2 and restart it". The tuner never changes settings that need a restart; it can only advise.
+
+**Idle model**
+A **model** that is loaded on a **machine** but has no **request** in progress there.
+
+**Keep-alive**
+How long an **idle model** stays loaded after its last **request**. The tuner can shorten it, lengthen it up to one hour, or end it at once ("unload") when memory is short.
+
+**Spare capacity**
+How much more work a **machine** could take right now: free request slots and memory not needed by what is loaded. **Placement** prefers machines with more of it, among machines that can finish in time.

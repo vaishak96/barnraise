@@ -1,6 +1,6 @@
 # Implementation tickets
 
-Sources: [spec 14 virtual pod](../specs/14-virtual-pod.md) (pod-*), [spec 15 points](../specs/15-points.md) (points-*), [spec 13](../specs/13-scheduler-v2.md). Terms follow [GLOSSARY.md](../../GLOSSARY.md). Points are built after the pod (founder), so every points ticket comes after pod-09 in the order below.
+Sources: [spec 14 virtual pod](../specs/14-virtual-pod.md) (pod-*), [spec 15 points](../specs/15-points.md) (points-*), [spec 13](../specs/13-scheduler-v2.md), [spec 16 machine tuner](../specs/16-machine-tuner.md) (tuner-*). Terms follow [GLOSSARY.md](../../GLOSSARY.md). Points are built after the pod (founder), so every points ticket comes after pod-09 in the order below.
 
 Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alone with `cargo test` green and no change for existing users unless it says so. Integration tests use ports 8740-8749.
 
@@ -37,10 +37,25 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [fix-09](fix-09-hidden-gpu-shows-no-unified-memory.md) | A hidden GPU hides unified memory as no value | pod-02 | S | done |
 | [fix-10](fix-10-unused-invite-person-not-offered.md) | A member who never joined is not offered in Link to member | points-02 | S | done |
 | [fix-11](fix-11-own-invite-for-a-member-refused.md) | An own invite for someone who is not the owner is refused | points-01 | S | done |
+| [tuner-01](tuner-01-ps-facts.md) | Loaded model details from /api/ps | none | S | done |
+| [tuner-02](tuner-02-decide-limit.md) | Pure tune module: memory, parallel limit, mode gate | tuner-01 | M | done |
+| [tuner-03](tuner-03-decide-keepalive-unload.md) | Decide: keep-alive from request gaps, one unload when tight | tuner-02 | M | done |
+| [tuner-04](tuner-04-tuner-shell.md) | Tuner shell: tick loop, unload, keep_alive on requests | tuner-03 | M | done |
+| [tuner-05](tuner-05-effective-limit.md) | Effective parallel limit replaces max concurrent at admission | tuner-02, tuner-04 | S | done |
+| [tuner-06](tuner-06-mode-switch-ui.md) | My machine: tuner mode switch, advice cards, what the tuner did | tuner-04, tuner-05 | M | done |
+| [tuner-07](tuner-07-spare-routing.md) | Placement prefers spare capacity | tuner-05 | M | done |
+| [tuner-08](tuner-08-pool-hints.md) | Pool hints: keep hot, release cold | tuner-04, tuner-07 | M | done |
+| [tuner-09](tuner-09-owner-pool-view.md) | Owner Pool tab: tuner row per machine | tuner-06, tuner-08 | S | done |
+| [tuner-10](tuner-10-tuner-metrics.md) | Tuner metrics | tuner-04, tuner-08 | S | done |
+| [tuner-11](tuner-11-tuner-simulation.md) | Simulation: before and after numbers, golden file (tuner) | tuner-03, tuner-07, tuner-08 | M | done |
+| [tuner-12](tuner-12-tuner-e2e-real.md) | E2E on fake backends, then one real-hardware run | tuner-09, tuner-10, tuner-11 | M | done |
+| [tuner-13](tuner-13-tuner-docs.md) | Docs, glossary check, release note (tuner) | tuner-12 | S | done |
 
 Total: pod 13.5 d, points 13.5 d, 27 d. The fix tickets (2026-12-14, from the end-to-end simulation report) add 4.5 d; fix-10 and fix-11 (2026-12-14, founder decisions on the rest of bug 9) add 1 d.
 
 Founder decisions applied (final): Q29 no points when requester and serving machine belong to the same person, members earn from the owner's requests; Q30 `allow_pull` ("Allow the pool to download models here") on for new joins, off for older configs; Q31 owner key weight 4, free; Q32 hidden memory is treated like hidden disk.
+
+Tuner tickets (2026-12-14, spec 16, ADR 0003): 13 tickets, about 20 d. Built after the founder gives a separate go; no production code exists yet. Integration tests use ports 8750-8759.
 
 ## Resolved before build (2026-12-13)
 

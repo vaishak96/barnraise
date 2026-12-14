@@ -135,6 +135,9 @@ enum Cmd {
         /// do not tell the pool this machine's cores, memory, graphics or power state
         #[arg(long)]
         no_profile: bool,
+        /// machine tuner: off, suggest (default: shows advice, changes nothing) or auto
+        #[arg(long, default_value = "suggest", value_parser = ["off", "suggest", "auto"])]
+        tuner: String,
         /// take part in sharded models (llama.cpp RPC); off unless you say so
         #[arg(long)]
         allow_shard: bool,
@@ -755,6 +758,12 @@ pub fn do_join(a: JoinArgs) -> Result<(AgentCfg, String), String> {
         share_profile: a.share_profile,
         share: a.share,
         allow_pull: a.allow_pull,
+        tuner_mode: match a.tuner.as_str() {
+            "off" => crate::tune::Mode::Off,
+            "auto" => crate::tune::Mode::Auto,
+            _ => crate::tune::Mode::Suggest,
+        },
+        tuner_hidden: Default::default(),
     };
     write_json_file(&path, &cfg).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok((cfg, id.fp))
@@ -786,6 +795,7 @@ fn cmd_join(a: JoinArgs) {
 }
 
 pub struct JoinArgs {
+    pub tuner: String,
     pub code: String,
     pub name: Option<String>,
     pub models: Option<String>,
@@ -1253,8 +1263,10 @@ pub async fn main() {
             advertise,
             force,
             no_profile,
+            tuner,
         } => cmd_join(JoinArgs {
             share_profile: !no_profile,
+            tuner,
             share: Default::default(),
             allow_pull: true,
             listen,

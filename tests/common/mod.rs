@@ -39,10 +39,18 @@ pub fn chat() -> Value {
     json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}]})
 }
 
-/// Bind one of the ports 8740-8749 (the only ports tests may use), waiting for a free one.
+static PORT_BASE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(8740);
+
+/// Use the ten ports from `base` on (8740 for the older tests, 8750 for the tuner's).
+pub fn use_ports(base: u16) {
+    PORT_BASE.store(base, Ordering::SeqCst);
+}
+
+/// Bind one of ten ports from 8740 (or the base set with `use_ports`), waiting for a free one.
 pub async fn bind_free() -> (tokio::net::TcpListener, u16) {
+    let base = PORT_BASE.load(Ordering::SeqCst);
     for _ in 0..250 {
-        for p in 8740..=8749u16 {
+        for p in base..base + 10 {
             if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", p)) {
                 l.set_nonblocking(true).unwrap();
                 return (tokio::net::TcpListener::from_std(l).unwrap(), p);
@@ -50,7 +58,7 @@ pub async fn bind_free() -> (tokio::net::TcpListener, u16) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("no free port in 8740-8749");
+    panic!("no free port in {base}..{}", base + 9);
 }
 
 /// A server task that can be stopped for real: listener and idle connections close.
@@ -105,6 +113,12 @@ pub struct Fb {
     pub pull_steps: u32,
     pub pull_step_ms: u64,
     pub pull_error: bool,
+    /// What `/api/ps` answers in full (name, size, size_vram, context_length, expires_at); `None` lists `loaded` by name.
+    pub ps: Mutex<Option<Vec<Value>>>,
+    /// Every POST the backend got: path and JSON body (tuner tests read what is on the wire).
+    pub calls: Mutex<Vec<(String, Value)>>,
+    /// Milliseconds every GET (`/api/tags`, `/api/ps`, ...) waits before it answers.
+    pub get_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone)]
@@ -125,6 +139,7 @@ pub struct BackendOpts {
     pub pull_step_ms: u64,
     /// `/api/pull` answers with an error line instead of downloading.
     pub pull_error: bool,
+    pub ps: Option<Vec<Value>>,
 }
 
 impl Default for BackendOpts {
@@ -141,6 +156,7 @@ impl Default for BackendOpts {
             pull_steps: 2,
             pull_step_ms: 0,
             pull_error: false,
+            ps: None,
         }
     }
 }
@@ -162,6 +178,10 @@ fn json_resp(status: u16, v: &Value) -> Response {
 async fn fb_handler(State(fb): State<Arc<Fb>>, req: Request) -> Response {
     let path = req.uri().path().to_string();
     if req.method() == axum::http::Method::GET {
+        let wait = fb.get_delay_ms.load(Ordering::SeqCst);
+        if wait > 0 {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
         let names = |v: &[String]| json!(v.iter().map(|m| json!({"name": m})).collect::<Vec<_>>());
         let tagged = |v: &[String]| {
             json!(
@@ -173,7 +193,13 @@ async fn fb_handler(State(fb): State<Arc<Fb>>, req: Request) -> Response {
         let models = fb.models.lock().unwrap().clone();
         return match path.as_str() {
             "/api/tags" if fb.ollama => json_resp(200, &json!({"models": tagged(&models)})),
-            "/api/ps" if fb.ollama => json_resp(200, &json!({"models": names(&fb.loaded)})),
+            "/api/ps" if fb.ollama => {
+                let full = fb.ps.lock().unwrap().clone();
+                json_resp(
+                    200,
+                    &json!({"models": full.unwrap_or_else(|| names(&fb.loaded).as_array().unwrap().clone())}),
+                )
+            }
             "/v1/models" => json_resp(
                 200,
                 &json!({"data": models.iter().map(|m| json!({"id": m})).collect::<Vec<_>>()}),
@@ -185,6 +211,7 @@ async fn fb_handler(State(fb): State<Arc<Fb>>, req: Request) -> Response {
         .await
         .unwrap();
     let r: Value = serde_json::from_slice(&body).unwrap();
+    fb.calls.lock().unwrap().push((path.clone(), r.clone()));
     if path == "/api/pull" && fb.ollama {
         return fb_pull(&fb, r["model"].as_str().unwrap_or("").to_string());
     }
@@ -312,6 +339,9 @@ impl FakeBackend {
             pull_steps: o.pull_steps,
             pull_step_ms: o.pull_step_ms,
             pull_error: o.pull_error,
+            ps: Mutex::new(o.ps.clone()),
+            calls: Mutex::default(),
+            get_delay_ms: Default::default(),
         });
         let (l, port) = bind_free().await;
         let app = Router::new().fallback(fb_handler).with_state(fb.clone());
@@ -518,6 +548,8 @@ impl Cluster {
             share_profile: true,
             share: o.share,
             allow_pull: o.allow_pull,
+            tuner_mode: Default::default(),
+            tuner_hidden: Default::default(),
         };
         let (idle, now) = (o.idle.clone(), o.now.clone());
         let agent = Agent::new(

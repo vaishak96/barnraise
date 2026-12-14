@@ -67,6 +67,13 @@ pub struct ShardInfo {
 }
 
 /// What a member's `/barnraise/info` reports.
+impl Info {
+    /// Requests at once this machine takes now: its limit, else its ceiling.
+    pub fn limit(&self) -> usize {
+        self.limit.unwrap_or(self.max_concurrent)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Info {
     #[serde(default)]
@@ -77,8 +84,12 @@ pub struct Info {
     pub accepting: bool,
     #[serde(default)]
     pub reason: String,
+    /// The owner ceiling.
     #[serde(default)]
     pub max_concurrent: usize,
+    /// Requests at once the machine runs now (the tuner's parallel limit); absent from agents that predate it.
+    #[serde(default)]
+    pub limit: Option<usize>,
     #[serde(default)]
     pub in_flight: usize,
     #[serde(default)]
@@ -103,6 +114,15 @@ pub struct Info {
     pub allow_pull: bool,
     #[serde(default)]
     pub pull: crate::agent::PullStatus,
+    /// What the machine has loaded, in detail; only from an agent whose tuner is not Off.
+    #[serde(default)]
+    pub loaded_detail: Vec<crate::backend::LoadedModel>,
+    /// The agent's tuner mode; absent from agents that predate the tuner (read as Off).
+    #[serde(default)]
+    pub tuner_mode: Option<crate::tune::Mode>,
+    /// What the tuner has done, for metrics; absent when it is Off or the agent predates it.
+    #[serde(default)]
+    pub tuner_stats: Option<crate::tuner::TunerStats>,
 }
 
 /// In-memory, per-member dynamic state. Membership itself lives in SQLite.
@@ -118,6 +138,8 @@ pub struct MemberState {
     /// Smoothed generation speed, tokens per second.
     pub tps: Option<f64>,
     pub last_used: f64,
+    /// Pool clock of the last answer per model.
+    pub last_by_model: HashMap<String, f64>,
     pub last_error: String,
     /// Pool clock of the last good health check.
     pub last_seen: Option<f64>,
@@ -168,6 +190,8 @@ pub struct Pool {
     stop: Notify,
     pub announcement: Mutex<Option<discover::Announcement>>,
     pub(crate) pod: crate::pod_service::PodService,
+    /// What is asked for, and the hints the tuner sends to machines.
+    pub(crate) tuner: crate::tuner_service::TunerService,
     points: Points<PointsDb>,
     points_stats: PointsStats,
     /// The UTC day of the last points sweep.
@@ -282,11 +306,92 @@ pub struct Ranked {
     pub hold: bool,
 }
 
+/// The models a machine has loaded, in the detail its agent reported (names only from an older agent).
+fn loaded_facts(s: &MemberState) -> Vec<crate::balance::LoadedFact> {
+    let fact = |name: &str, size: u64, in_flight: u32| crate::balance::LoadedFact {
+        name: name.into(),
+        size,
+        in_flight,
+        last_request: s.last_by_model.get(name).copied(),
+    };
+    if s.info.loaded_detail.is_empty() {
+        s.info.loaded.iter().map(|n| fact(n, 0, 0)).collect()
+    } else {
+        s.info
+            .loaded_detail
+            .iter()
+            .map(|m| fact(&m.name, m.size, m.in_flight))
+            .collect()
+    }
+}
+
+/// The balance module's view of one machine for placing `model`, from what its agent reported.
+fn view_of(s: &MemberState, model: &str, busy: usize) -> crate::balance::MachineView {
+    machine_view("", s, Some(model), busy)
+}
+
+/// What the owner sees of a member's tuner: its mode and numbers, never its advice or log.
+/// An agent that predates the tuner is "not reporting"; one with the tuner Off shows only that.
+fn tuner_row(s: &MemberState) -> Value {
+    use crate::tune::Mode;
+    match s.info.tuner_mode {
+        None => json!({"reporting": false}),
+        Some(Mode::Off) => json!({"reporting": true, "mode": "off"}),
+        Some(mode) => {
+            let view = machine_view("", s, None, s.in_flight.max(s.info.in_flight));
+            let spare = view
+                .models
+                .first()
+                .map(|m| crate::balance::spare(&view, &m.name, &Default::default()))
+                .unwrap_or(0.0);
+            json!({"reporting": true, "mode": mode, "limit": s.info.limit(),
+                   "ceiling": s.info.max_concurrent, "spare": (spare * 100.0).round() / 100.0,
+                   "loaded": s.info.loaded})
+        }
+    }
+}
+
+/// A machine as `balance` sees it: all its listed models, or only `only`.
+fn machine_view(
+    name: &str,
+    s: &MemberState,
+    only: Option<&str>,
+    busy: usize,
+) -> crate::balance::MachineView {
+    let p = s.info.profile.as_ref();
+    let bytes = |gb: Option<f64>| gb.map(|g| (g * GIB) as u64);
+    crate::balance::MachineView {
+        name: name.into(),
+        mode: s.info.tuner_mode.unwrap_or(crate::tune::Mode::Off),
+        limit: s.info.limit().max(1),
+        in_flight: busy as u32,
+        mem: crate::tune::MemFacts {
+            total: bytes(p.and_then(|p| p.vram_gb.or(p.ram_gb))),
+            free: bytes(p.and_then(|p| p.free_gb)),
+            unified: p.is_some_and(|p| p.unified_memory == Some(true)),
+            discrete_gpu: p.is_some_and(|p| p.vram_gb.is_some()),
+        },
+        loaded: loaded_facts(s),
+        models: s
+            .info
+            .models
+            .iter()
+            .filter(|m| only.is_none_or(|o| o == m.as_str()))
+            .map(|m| crate::balance::ModelFact {
+                name: m.clone(),
+                bytes: s.info.model_bytes.get(m).copied(),
+                shape: s.info.model_shapes.get(m).copied(),
+            })
+            .collect(),
+    }
+}
+
 /// Scheduler v2 (spec 13). Each eligible machine gets an expected time to finish this request:
 ///
 /// ```text
 /// t = ttfb + out_tokens / tps * (1 + CONTENTION * in_flight)      (+ COLD_LOAD_S if the model is not loaded)
 /// t *= 1 + ERR_WEIGHT * err_rate
+/// t *= 1 + SPARE_WEIGHT * (1 - spare)                              (spare capacity, spec 16)
 /// ```
 ///
 /// `tps` is measured per model; an unmeasured machine is assumed to be as fast as the median of the
@@ -349,7 +454,7 @@ pub fn rank_detail(
         if exclude.contains(&m.name) || now < s.quarantine_until || !s.info.accepting {
             continue;
         }
-        let cap = s.info.max_concurrent.max(1);
+        let cap = s.info.limit().max(1);
         let busy = s.in_flight.max(s.info.in_flight);
         if busy >= cap {
             full.push((i, s, busy, cap));
@@ -370,6 +475,13 @@ pub fn rank_detail(
     } else {
         ttfbs.iter().sum::<f64>() / ttfbs.len() as f64
     };
+    let bcfg = crate::balance::BalanceCfg {
+        ctx_tokens: ctx_tokens as u32,
+        ..Default::default()
+    };
+    let spare_of = |s: &MemberState, busy: usize| {
+        crate::balance::spare(&view_of(s, model, busy), model, &bcfg)
+    };
     let time = |s: &MemberState, busy: usize| {
         let tps = s.tps_by_model.get(model).map_or(assumed, |t| t.0).max(0.1);
         let ttfb = s.ttfb.unwrap_or(assumed_ttfb);
@@ -377,7 +489,8 @@ pub fn rank_detail(
         let t = ttfb
             + out_tokens / tps * (1.0 + CONTENTION * busy as f64)
             + if warm { 0.0 } else { COLD_LOAD_S };
-        t * (1.0 + ERR_WEIGHT * s.err_rate)
+        // a machine with room for more is better than one that is nearly full (spec 16)
+        t * (1.0 + ERR_WEIGHT * s.err_rate) * (1.0 + SPARE_WEIGHT * (1.0 - spare_of(s, busy)))
     };
     let mut ranked: Vec<(f64, usize, usize)> = eligible
         .iter()
@@ -411,6 +524,7 @@ pub fn rank_detail(
                 size_of(sa)
                     .total_cmp(&size_of(sb))
                     .then(a.2.cmp(&b.2))
+                    .then(spare_of(sb, b.2).total_cmp(&spare_of(sa, a.2)))
                     .then(batt(sa).cmp(&batt(sb)))
                     .then(sa.last_used.total_cmp(&sb.last_used))
             });
@@ -523,6 +637,8 @@ const STICKY_SLACK: f64 = 0.25;
 pub const MIN_SAMPLES: u32 = 3;
 /// Every Nth placement goes to the least-timed machine.
 pub const EXPLORE_EVERY: u64 = 5;
+/// How much a machine with no room left is slowed in the ranking: its estimated time grows by up to this share.
+pub const SPARE_WEIGHT: f64 = 0.3;
 /// Hold a request for a full machine only if it would finish in under this share of the free option's time.
 pub const HOLD_MARGIN: f64 = 0.7;
 /// A machine unused for this long (seconds) is due another look on an exploration turn.
@@ -662,6 +778,7 @@ impl Pool {
             Arc::new(crate::pod_service::SystemClock),
         );
         Arc::new(Pool {
+            tuner: Default::default(),
             db,
             identity,
             guard: Guard::new(limits),
@@ -962,7 +1079,35 @@ impl Pool {
             i.tunnels.retain(|k, _| names.contains(k.as_str()));
         }
         self.shard_health().await;
+        self.send_hints().await;
         self.dispatch(); // a member that came back may have room
+    }
+
+    /// Tell the machines what the pool would like them to keep or give back (the machine decides).
+    async fn send_hints(&self) {
+        let views: Vec<crate::balance::MachineView> = {
+            let inner = lock(&self.inner);
+            let mut v: Vec<_> = inner
+                .state
+                .iter()
+                .filter(|(_, s)| s.healthy)
+                .map(|(n, s)| machine_view(n, s, None, s.in_flight.max(s.info.in_flight)))
+                .collect();
+            v.sort_by(|a, b| a.name.cmp(&b.name));
+            v
+        };
+        if views.iter().all(|v| v.mode == crate::tune::Mode::Off) {
+            return;
+        }
+        let waiting: HashSet<String> = self
+            .queued_waits()
+            .into_iter()
+            .chain(self.pod.waits())
+            .map(|w| w.model)
+            .collect();
+        self.tuner
+            .run(&views, &waiting, &PoolSink(self), self.clock())
+            .await;
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -1164,7 +1309,7 @@ impl Pool {
                 json!({"name": m.name, "url": m.url, "own": m.own, "healthy": s.healthy,
                     "accepting": i.accepting && s.healthy, "reason": reason, "models": i.models,
                     "loaded": i.loaded, "in_flight": s.in_flight.max(i.in_flight),
-                    "max_concurrent": i.max_concurrent, "via": if m.url == "tunnel" { "tunnel" } else { "dial" },
+                    "max_concurrent": i.max_concurrent, "tuner": tuner_row(s), "via": if m.url == "tunnel" { "tunnel" } else { "dial" },
                     "tunnel_up": tunnels.contains(&m.name),
                     "latency_ms": s.ttfb.map(|l| (l * 1000.0).round() as i64),
                     "tokens_per_s": s.tps.map(|t| (t * 10.0).round() / 10.0),
@@ -1223,6 +1368,11 @@ impl Pool {
 
     /// Generation speed: `tokens` produced in `secs`. Very short answers are too noisy to count.
     pub(crate) fn observe_tps(&self, name: &str, model: &str, tokens: i64, secs: f64) {
+        let now = self.clock();
+        self.with_state(name, |s| {
+            s.last_by_model.insert(model.to_string(), now);
+        });
+        self.tuner.record(now, model, secs);
         // an answer under 50 ms cannot be timed more finely: count it as 50 ms rather than not at all
         if tokens >= 8 && secs > 0.0 {
             let t = tokens as f64 / secs.max(0.05);
@@ -2486,6 +2636,38 @@ pub fn serve_api(
     ))
 }
 
+/// Production hint sink: `POST /barnraise/tune` over the pool's link to the agent.
+struct PoolSink<'a>(&'a Pool);
+
+impl crate::tuner_service::HintSink for PoolSink<'_> {
+    async fn send(&self, machine: &str, hints: &[crate::tune::Hint]) -> Result<(), String> {
+        let m = self.0.db.member(machine).ok_or("machine gone")?;
+        // hints carry pool-clock expiry; the agent gets "until" on the epoch clock
+        let (pool_now, epoch) = (self.0.clock(), now_ts());
+        let list: Vec<serde_json::Value> = hints
+            .iter()
+            .map(|h| {
+                serde_json::json!({"model": h.model, "kind": crate::tuner_service::kind_name(h.kind),
+                                   "until": epoch + (h.until - pool_now)})
+            })
+            .collect();
+        let body = serde_json::json!({"hints": list}).to_string();
+        let r = self
+            .0
+            .call(
+                &m,
+                hyper::Method::POST,
+                "/barnraise/tune",
+                link::full(body.into()),
+            )
+            .await?;
+        match r.status() {
+            204 => Ok(()),
+            code => Err(format!("the machine answered {code}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2546,6 +2728,68 @@ mod tests {
             (m("warm", false), st(&["m1"], &["m1"], 2, 0)),
         ];
         assert_eq!(rank(&ms, false, &[]).0, ["warm", "cold"]);
+    }
+
+    #[test]
+    fn slot_accounting_uses_the_limit_not_the_ceiling() {
+        // ceiling 4, limit 1, one request running: full, so the other machine is chosen
+        let mut tuned = st(&["m1"], &["m1"], 4, 1);
+        tuned.info.limit = Some(1);
+        let ms = [
+            (m("tuned", false), tuned),
+            (m("plain", false), st(&["m1"], &["m1"], 4, 1)),
+        ];
+        assert_eq!(rank(&ms, false, &[]).0, ["plain"]);
+        // an agent that sends no limit is counted at its ceiling
+        assert_eq!(
+            Info {
+                max_concurrent: 4,
+                ..Default::default()
+            }
+            .limit(),
+            4
+        );
+    }
+
+    #[test]
+    fn old_agent_not_reporting() {
+        let mut s = MemberState::default();
+        assert_eq!(tuner_row(&s), json!({"reporting": false}));
+        s.info.tuner_mode = Some(crate::tune::Mode::Off);
+        assert_eq!(tuner_row(&s), json!({"reporting": true, "mode": "off"}));
+    }
+
+    #[test]
+    fn spare_breaks_ties() {
+        // the same machine twice, one request running on each: the one that can take more wins
+        let mut few = st(&["m1"], &["m1"], 2, 1);
+        few.info.limit = Some(2);
+        let mut many = st(&["m1"], &["m1"], 4, 1);
+        many.info.limit = Some(4);
+        let ms = [(m("few", false), few), (m("many", false), many)];
+        assert_eq!(rank(&ms, false, &[]).0, ["many", "few"]);
+    }
+
+    #[test]
+    fn fast_machine_still_wins() {
+        // nearly full but four times as fast: the spare weight (at most 30%) does not outvote it
+        let mut fast = st(&["m1"], &["m1"], 4, 3);
+        fast.tps_by_model.insert("m1".into(), (40.0, 5));
+        let mut slow = st(&["m1"], &["m1"], 4, 0);
+        slow.tps_by_model.insert("m1".into(), (10.0, 5));
+        let ms = [(m("slow", false), slow), (m("fast", false), fast)];
+        assert_eq!(rank(&ms, false, &[]).0[0], "fast");
+    }
+
+    #[test]
+    fn a_full_machine_is_never_chosen_for_its_spare() {
+        let mut full = st(&["m1"], &["m1"], 2, 2);
+        full.info.limit = Some(2);
+        let ms = [
+            (m("full", false), full),
+            (m("busy", false), st(&["m1"], &["m1"], 4, 3)),
+        ];
+        assert_eq!(rank(&ms, false, &[]).0, ["busy"]);
     }
 
     #[test]

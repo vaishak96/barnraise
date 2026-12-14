@@ -9,6 +9,8 @@ use crate::discover;
 use crate::idle::{idle_seconds, in_schedule};
 use crate::shard::AgentShard;
 use crate::tls::{self, Identity, TUNNEL_ALPN, allow_one};
+use crate::tune::{self, Mode};
+use crate::tuner::{Env, OllamaPs, Tuner};
 use crate::util::*;
 use crate::{link, serve};
 use axum::Router;
@@ -22,6 +24,7 @@ use chrono::NaiveDateTime;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -157,6 +160,12 @@ pub struct AgentCfg {
     /// Which hardware facts are told to the pool; `share_profile = false` overrides all of them.
     #[serde(default)]
     pub share: Share,
+    /// The machine tuner (spec 16): Off, Suggest or Auto. Configs that predate it read as Suggest.
+    #[serde(default)]
+    pub tuner_mode: Mode,
+    /// Advice the owner hid with "Not now": id -> when it may show again (seconds since the epoch).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tuner_hidden: HashMap<String, f64>,
 }
 
 /// One switch per shared hardware fact; all on unless the owner turns one off.
@@ -236,8 +245,12 @@ pub struct Agent {
     save: SaveFn,
     idle_fn: IdleFn,
     now_fn: NowFn,
-    pub backend: Backend,
+    pub backend: Arc<Backend>,
     pub identity: Identity,
+    /// The machine tuner: what it learned from this machine's requests and what it did.
+    pub tuner: Tuner<OllamaPs>,
+    /// What the pool would like: kept by (model, kind), each valid for at most a minute.
+    hints: Mutex<Vec<tune::Hint>>,
     in_flight: Mutex<usize>,
     pub registered: AtomicBool,
     pub tunnel_up: AtomicBool,
@@ -259,6 +272,12 @@ pub struct Agent {
     pull: Mutex<(PullStatus, Option<tokio::task::AbortHandle>)>,
 }
 
+struct Catalogue {
+    names: Vec<String>,
+    sizes: HashMap<String, u64>,
+    shapes: HashMap<String, crate::fit::KvShape>,
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -272,18 +291,20 @@ impl Agent {
         now_fn: NowFn,
     ) -> Result<Arc<Self>, String> {
         let read = cfg.timeout.unwrap_or(600.0);
-        let backend = Backend::new(
+        let backend = Arc::new(Backend::new(
             &cfg.backend_url,
             &cfg.backend_kind,
             cfg.backend_key.clone(),
             http_client(5.0, read),
-        )?;
+        )?);
         Ok(Arc::new(Agent {
             registered: AtomicBool::new(cfg.registered),
             cfg: Mutex::new(cfg),
             save,
             idle_fn,
             now_fn,
+            tuner: Tuner::new(OllamaPs(backend.clone())),
+            hints: Mutex::default(),
             backend,
             identity,
             in_flight: Mutex::new(0),
@@ -362,6 +383,15 @@ impl Agent {
         g.2 += tokens;
     }
 
+    /// The parallel limit in force: the tuner's in Auto, never above the owner ceiling; else the ceiling.
+    pub fn limit(&self) -> usize {
+        let ceiling = lock(&self.cfg).max_concurrent;
+        match self.tuner_mode() {
+            Mode::Auto => self.tuner.limit(ceiling),
+            _ => ceiling,
+        }
+    }
+
     pub fn in_flight(&self) -> usize {
         *lock(&self.in_flight)
     }
@@ -369,27 +399,34 @@ impl Agent {
     // ---- rules -------------------------------------------------------
     /// (accepting, reason). Idle-only fails closed when idle time is unknown.
     pub fn evaluate(&self) -> (bool, String) {
+        match self.blocked() {
+            None => (true, "ok".into()),
+            Some(b) => (false, b.reason().into()),
+        }
+    }
+
+    /// The first owner rule that stops this machine from taking requests.
+    fn blocked(&self) -> Option<Block> {
         let c = lock(&self.cfg);
-        let no = |s: &str| (false, s.to_string());
         if c.left {
-            return no("left the pool");
+            return Some(Block::Left);
         }
         if c.paused {
-            return no("paused by owner");
+            return Some(Block::Paused);
         }
         if let Some(s) = c.schedule.as_deref().filter(|s| !s.is_empty())
             && !in_schedule(s, (self.now_fn)())
         {
-            return no("outside schedule");
+            return Some(Block::Schedule);
         }
         if c.idle_only > 0 {
             match (self.idle_fn)() {
-                None => return no("idle time unknown (idle-only fails closed)"),
-                Some(i) if i < c.idle_only as f64 => return no("owner is using this machine"),
+                None => return Some(Block::IdleUnknown),
+                Some(i) if i < c.idle_only as f64 => return Some(Block::InUse),
                 _ => {}
             }
         }
-        (true, "ok".into())
+        None
     }
 
     fn allow(&self, installed: Vec<String>) -> Vec<String> {
@@ -409,49 +446,79 @@ impl Agent {
         Some(self.allow(self.backend.models().await?))
     }
 
+    /// The shared models that are installed, with their sizes and cache shapes (`None` when the backend is down).
+    async fn catalogue(&self) -> Option<Catalogue> {
+        let i = self.backend.listing().await?;
+        let sizes: HashMap<String, u64> = i
+            .iter()
+            .filter_map(|m| Some((m.name.clone(), m.size?)))
+            .collect();
+        let digests: HashMap<String, String> = i
+            .iter()
+            .filter_map(|m| Some((m.name.clone(), m.digest.clone()?)))
+            .collect();
+        let names = self.allow(i.into_iter().map(|m| m.name).collect());
+        let mut shapes = HashMap::new();
+        if self.backend.kind() == "ollama" {
+            for n in &names {
+                if let Some(d) = digests.get(n)
+                    && let Some(s) = self.backend.shape(n, d).await
+                {
+                    shapes.insert(n.clone(), s);
+                }
+            }
+        }
+        let sizes = names
+            .iter()
+            .filter_map(|n| Some((n.clone(), *sizes.get(n)?)))
+            .collect();
+        Some(Catalogue {
+            names,
+            sizes,
+            shapes,
+        })
+    }
+
     pub async fn info(&self) -> Value {
         let (mut ok, mut reason) = self.evaluate();
-        let (models, loaded, sizes, shapes) = match self.backend.listing().await {
-            Some(i) => {
-                let sizes: std::collections::HashMap<String, u64> = i
-                    .iter()
-                    .filter_map(|m| Some((m.name.clone(), m.size?)))
-                    .collect();
-                let digests: std::collections::HashMap<String, String> = i
-                    .iter()
-                    .filter_map(|m| Some((m.name.clone(), m.digest.clone()?)))
-                    .collect();
-                let names = self.allow(i.into_iter().map(|m| m.name).collect());
-                let mut shapes = std::collections::HashMap::new();
-                if self.backend.kind() == "ollama" {
-                    for n in &names {
-                        if let Some(d) = digests.get(n)
-                            && let Some(s) = self.backend.shape(n, d).await
-                        {
-                            shapes.insert(n.clone(), s);
-                        }
+        let (models, loaded, sizes, shapes, detail) = match self.catalogue().await {
+            Some(c) => {
+                // what Ollama has loaded in detail is for the tuner; Off shares none of it
+                let (loaded, detail) = if self.backend.kind() != "ollama" {
+                    (c.names.clone(), vec![])
+                } else if self.tuner_mode() == Mode::Off {
+                    (self.backend.loaded(&c.names).await, vec![])
+                } else {
+                    let mut d = self.backend.loaded_detail().await;
+                    for m in &mut d {
+                        m.in_flight = self.tuner.in_flight_of(&m.name);
                     }
-                }
-                let loaded = self.backend.loaded(&names).await;
-                let sizes: std::collections::HashMap<String, u64> = names
-                    .iter()
-                    .filter_map(|n| Some((n.clone(), *sizes.get(n)?)))
-                    .collect();
-                (names, loaded, sizes, shapes)
+                    (d.iter().map(|m| m.name.clone()).collect(), d)
+                };
+                (c.names, loaded, c.sizes, c.shapes, detail)
             }
             None => {
                 if ok {
                     (ok, reason) = (false, "backend unreachable".into());
                 }
-                (vec![], vec![], Default::default(), Default::default())
+                (
+                    vec![],
+                    vec![],
+                    Default::default(),
+                    Default::default(),
+                    vec![],
+                )
             }
         };
         if !ok {
             self.shard.stop(); // a machine that is paused, busy or outside its schedule leaves any shard
         }
+        let (limit, tuner_mode) = (self.limit(), self.tuner_mode());
+        let tuner_stats =
+            (tuner_mode != Mode::Off).then(|| self.tuner.stats(self.cfg().max_concurrent.max(1)));
         let c = lock(&self.cfg);
         json!({"name": c.name, "version": VERSION, "backend": self.backend.kind(), "models": models,
-               "loaded": loaded, "model_bytes": sizes, "model_shapes": shapes, "allow_pull": c.allow_pull, "pull": self.pull_status(), "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent,
+               "loaded": loaded, "loaded_detail": detail, "tuner_mode": tuner_mode, "tuner_stats": tuner_stats, "model_bytes": sizes, "model_shapes": shapes, "allow_pull": c.allow_pull, "pull": self.pull_status(), "in_flight": self.in_flight(), "max_concurrent": c.max_concurrent, "limit": limit,
                "accepting": ok, "reason": reason, "profile": shared_profile(&c),
                "primary_down_s": lock(&self.primary_down).map(|t| t.elapsed().as_secs_f64()),
                "shard": {"allowed": c.allow_shard, "mem_mb": c.shard_mem, "active": self.shard.active()}})
@@ -538,8 +605,8 @@ impl Agent {
         Ok(())
     }
 
-    fn acquire(self: &Arc<Self>) -> Result<Slot, ApiError> {
-        let max = lock(&self.cfg).max_concurrent;
+    fn acquire(self: &Arc<Self>, model: &str) -> Result<Slot, ApiError> {
+        let max = self.limit();
         let mut n = lock(&self.in_flight);
         if *n >= max {
             return Err(ApiError::new(
@@ -548,7 +615,12 @@ impl Agent {
             ));
         }
         *n += 1;
-        Ok(Slot(Some(self.clone())))
+        self.tuner.begin(model, now_ts());
+        Ok(Slot {
+            agent: Some(self.clone()),
+            model: model.into(),
+            running: *n as u32,
+        })
     }
 
     // ---- pool links ----------------------------------------------------
@@ -842,13 +914,41 @@ pub fn backoff_wait(base: f64) -> Duration {
     Duration::from_secs_f64(base * (0.75 + 0.5 * unit))
 }
 
+/// Why an owner rule keeps requests out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Block {
+    Left,
+    Paused,
+    Schedule,
+    IdleUnknown,
+    InUse,
+}
+
+impl Block {
+    fn reason(self) -> &'static str {
+        match self {
+            Block::Left => "left the pool",
+            Block::Paused => "paused by owner",
+            Block::Schedule => "outside schedule",
+            Block::IdleUnknown => "idle time unknown (idle-only fails closed)",
+            Block::InUse => "owner is using this machine",
+        }
+    }
+}
+
 /// One in-flight request; the slot is freed on drop (or earlier, when the body ends).
-struct Slot(Option<Arc<Agent>>);
+struct Slot {
+    agent: Option<Arc<Agent>>,
+    model: String,
+    /// Requests running when this one started, itself included.
+    running: u32,
+}
 impl Drop for Slot {
     fn drop(&mut self) {
-        if let Some(a) = self.0.take() {
+        if let Some(a) = self.agent.take() {
             let mut n = lock(&a.in_flight);
             *n = n.saturating_sub(1);
+            a.tuner.end(&self.model, now_ts());
         }
     }
 }
@@ -885,6 +985,7 @@ type S = State<Arc<Agent>>;
 pub fn router(agent: Arc<Agent>) -> Router {
     Router::new()
         .route("/barnraise/info", get(info))
+        .route("/barnraise/tune", post(tune_post))
         .route(
             "/barnraise/pull",
             get(pull_get).post(pull_post).delete(pull_delete),
@@ -916,6 +1017,19 @@ async fn info(State(a): S, h: HeaderMap) -> ApiResult {
         return Err(ApiError::new(401, "agent token required"));
     }
     Ok(json_response(200, &a.info().await))
+}
+
+async fn tune_post(State(a): S, req: Request) -> ApiResult {
+    let (parts, body) = req.into_parts();
+    if !authed(&a, &parts.headers) {
+        return Err(ApiError::new(401, "agent token required"));
+    }
+    let raw = read_body(&parts.headers, body, 64 * 1024).await?;
+    a.take_hints(&raw)?;
+    Response::builder()
+        .status(204)
+        .body(Body::empty())
+        .map_err(|e| ApiError::new(500, e.to_string()))
 }
 
 async fn pull_get(State(a): S, h: HeaderMap) -> ApiResult {
@@ -1053,7 +1167,7 @@ async fn chat(State(a): S, req: Request) -> ApiResult {
             format!("model {model:?} is not shared by this member"),
         ));
     }
-    let slot = a.acquire()?;
+    let slot = a.acquire(&model)?;
     proxy(&a, raw, slot).await
 }
 
@@ -1082,9 +1196,11 @@ async fn proxy(a: &Arc<Agent>, body: Bytes, slot: Slot) -> ApiResult {
     tokio::spawn(async move {
         let mut up = r.bytes_stream();
         let mut tail: Vec<u8> = Vec::new();
+        let mut first = None;
         while let Some(chunk) = up.next().await {
             match chunk {
                 Ok(c) => {
+                    first.get_or_insert_with(|| t0.elapsed().as_secs_f64());
                     tail.extend_from_slice(&c);
                     if tail.len() > 2048 {
                         tail.drain(..tail.len() - 1024);
@@ -1100,11 +1216,249 @@ async fn proxy(a: &Arc<Agent>, body: Bytes, slot: Slot) -> ApiResult {
                 }
             }
         }
-        a.count_served(tokens_in(&tail), t0.elapsed().as_millis() as u64);
+        let tokens = tokens_in(&tail);
+        a.count_served(tokens, t0.elapsed().as_millis() as u64);
+        a.learn_from(
+            &slot,
+            tokens,
+            first.unwrap_or(0.0),
+            t0.elapsed().as_secs_f64(),
+        );
         drop(slot); // free the slot before the last bytes reach the pool
     });
     resp.body(Body::from_stream(ReceiverStream::new(rx)))
         .map_err(|e| ApiError::new(500, e.to_string()))
+}
+
+impl Agent {
+    /// What My machine shows about the tuner: mode, limit, what is loaded, advice, and what it did.
+    pub fn tuner_view(&self) -> Value {
+        self.tuner_view_at(now_ts())
+    }
+
+    pub fn tuner_view_at(&self, now: f64) -> Value {
+        let cfg = self.cfg();
+        let ollama = self.backend.kind() != "llamacpp";
+        let mode = self.tuner_mode();
+        let mut snap = self.tuner.snapshot();
+        if mode == Mode::Off {
+            // the config can change under the tuner: Off shows nothing left over
+            (snap.advise, snap.loaded) = (vec![], vec![]);
+        }
+        let advice: Vec<Value> = snap
+            .advise
+            .iter()
+            .filter(|a| cfg.tuner_hidden.get(&a.id).is_none_or(|until| *until <= now))
+            .map(|a| json!({"id": a.id, "text": a.text, "command": a.command, "can_do": a.action.is_some()}))
+            .collect();
+        let loaded: Vec<Value> = snap
+            .loaded
+            .iter()
+            .map(|m| {
+                json!({"name": m.name, "size": m.size, "size_vram": m.size_vram,
+                            "unloads_in_s": m.expires_at.map(|e| (e - now).max(0.0))})
+            })
+            .collect();
+        let log: Vec<Value> = snap
+            .log
+            .iter()
+            .map(|a| json!({"at": a.at, "text": a.text, "manual": a.manual, "model": a.model}))
+            .collect();
+        json!({"mode": mode, "set_mode": cfg.tuner_mode,
+               "reason": (!ollama).then_some("The machine tuner works with Ollama only; this machine's backend is not Ollama."),
+               "limit": self.limit(), "ceiling": cfg.max_concurrent,
+               "loaded": loaded, "advice": advice, "log": log})
+    }
+
+    pub fn tuner_set_mode(&self, mode: Mode) {
+        self.update_cfg(|c| c.tuner_mode = mode);
+        if mode == Mode::Off {
+            self.tuner.reset_off(self.cfg().max_concurrent);
+        }
+    }
+
+    /// "Not now": hide this advice for 24 hours (kept in the config, so a restart keeps it hidden).
+    pub fn tuner_hide(&self, id: &str, now: f64) {
+        self.tuner.count_hidden(id);
+        self.update_cfg(|c| {
+            c.tuner_hidden.retain(|_, until| *until > now);
+            c.tuner_hidden.insert(id.to_string(), now + 24.0 * 3600.0);
+        });
+    }
+
+    /// "Do it": run what a card offers.
+    pub async fn tuner_do(&self, id: &str, env: &Env) -> Result<(), String> {
+        if self.tuner_mode() == Mode::Off {
+            return Err("The machine tuner is off, so nothing is changed.".into());
+        }
+        self.tuner.do_advice(id, env).await
+    }
+
+    /// The pool's hints that are still valid.
+    pub fn live_hints(&self, now: f64) -> Vec<tune::Hint> {
+        let mut h = lock(&self.hints);
+        h.retain(|x| x.until > now);
+        h.clone()
+    }
+
+    /// `POST /barnraise/tune`: remember what the pool would like. Refused when the tuner is Off.
+    /// A hint never lasts more than a minute and a repeated one replaces the old; the machine's own
+    /// rules decide whether anything happens.
+    fn take_hints(&self, body: &[u8]) -> Result<(), ApiError> {
+        if self.tuner_mode() == Mode::Off {
+            return Err(ApiError::new(403, "the machine tuner is off here"));
+        }
+        let bad = || ApiError::new(422, "hints: [{model, kind: keep_hot|release, until}]");
+        let v: Value = serde_json::from_slice(body).map_err(|_| bad())?;
+        let list = v["hints"].as_array().ok_or_else(bad)?;
+        let (now, name) = (now_ts(), lock(&self.cfg).name.clone());
+        let mut parsed = vec![];
+        for h in list {
+            let kind = match h["kind"].as_str() {
+                Some("keep_hot") => tune::HintKind::KeepHot,
+                Some("release") => tune::HintKind::Release,
+                _ => return Err(bad()),
+            };
+            let model = h["model"]
+                .as_str()
+                .filter(|m| valid_model_name(m))
+                .ok_or_else(bad)?;
+            let until = h["until"].as_f64().ok_or_else(bad)?;
+            parsed.push(tune::Hint {
+                machine: name.clone(),
+                model: model.into(),
+                kind,
+                until: until.min(now + 60.0),
+            });
+        }
+        let mut cur = lock(&self.hints);
+        cur.retain(|x| {
+            x.until > now
+                && !parsed
+                    .iter()
+                    .any(|p| p.model == x.model && p.kind == x.kind)
+        });
+        cur.extend(parsed);
+        Ok(())
+    }
+
+    /// The owner's switches as the tuner's gate sees them.
+    fn owner_state(&self) -> tune::OwnerState {
+        let c = self.cfg();
+        let blocked = self.blocked();
+        tune::OwnerState {
+            paused: matches!(blocked, Some(Block::Paused | Block::Left)),
+            idle_blocked: matches!(blocked, Some(Block::IdleUnknown | Block::InUse)),
+            off_schedule: blocked == Some(Block::Schedule),
+            models: c.models.clone(),
+            ceiling: c.max_concurrent,
+        }
+    }
+
+    /// What the tuner needs to know now that it cannot find out itself.
+    pub async fn tuner_env(&self) -> Env {
+        let (c, now) = (self.cfg(), now_ts());
+        let installed = match self.catalogue().await {
+            Some(cat) => cat,
+            None => Catalogue {
+                names: vec![],
+                sizes: HashMap::new(),
+                shapes: HashMap::new(),
+            },
+        };
+        let p = shared_profile(&c).unwrap_or_default();
+        let gib = |gb: Option<f64>| gb.map(|g| (g * 1_073_741_824.0) as u64);
+        let unified = p.unified_memory == Some(true);
+        let discrete = p.gpu.is_some() && !unified && p.vram_gb.is_some();
+        Env {
+            now,
+            mode: self.tuner_mode(),
+            owner: self.owner_state(),
+            mem: tune::MemFacts {
+                total: gib(if discrete { p.vram_gb } else { p.ram_gb }),
+                free: gib(p.free_gb),
+                unified,
+                discrete_gpu: discrete,
+            },
+            installed: installed
+                .names
+                .iter()
+                .filter_map(|n| {
+                    Some(tune::Installed {
+                        name: n.clone(),
+                        size: *installed.sizes.get(n)?,
+                    })
+                })
+                .collect(),
+            shapes: installed.shapes,
+            hints: self.live_hints(now),
+            os: match std::env::consts::OS {
+                "macos" => tune::Os::Mac,
+                "linux" => tune::Os::Linux,
+                _ => tune::Os::Other,
+            },
+        }
+    }
+
+    /// Every few seconds: let the tuner read Ollama, decide and (in Auto) act.
+    pub async fn tuner_loop(self: Arc<Self>) {
+        while !self.stopped.load(Ordering::SeqCst) {
+            if self.tuner_mode() == Mode::Off {
+                // drop what an earlier mode left behind, without asking Ollama anything
+                self.tuner.reset_off(self.cfg().max_concurrent);
+            } else {
+                let env = self.tuner_env().await;
+                self.tuner.tick(&env).await;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = self.stop.notified() => {}
+            }
+        }
+    }
+
+    /// The machine tuner's mode here: Ollama only; any other backend reads as Off.
+    pub fn tuner_mode(&self) -> Mode {
+        if self.backend.kind() == "llamacpp" {
+            Mode::Off
+        } else {
+            lock(&self.cfg).tuner_mode
+        }
+    }
+
+    /// A request answered: tell the tuner, and in Auto set how long its model stays loaded.
+    /// Ollama's OpenAI-compatible route ignores `keep_alive` (checked on 0.34.0), so the value
+    /// goes in one native call after the request instead of in its body.
+    fn learn_from(self: &Arc<Self>, slot: &Slot, tokens: u64, ttfb: f64, secs: f64) {
+        let mode = self.tuner_mode();
+        if mode == Mode::Off {
+            return;
+        }
+        let tps = if secs > ttfb {
+            tokens as f64 / (secs - ttfb)
+        } else {
+            0.0
+        };
+        self.tuner.record(tune::Sample {
+            model: slot.model.clone(),
+            at: now_ts(),
+            ctx_tokens: tokens.min(u64::from(u32::MAX)) as u32,
+            ttfb,
+            tps,
+            in_flight: slot.running,
+            // a request that shared the machine and waited for its first token was queueing
+            wait_s: if slot.running > 1 { ttfb } else { 0.0 },
+        });
+        if mode == Mode::Auto {
+            let (a, model) = (self.clone(), slot.model.clone());
+            tokio::spawn(async move {
+                let owner = a.owner_state();
+                a.tuner
+                    .set_keep_alive(&model, a.tuner_mode(), &owner, now_ts())
+                    .await;
+            });
+        }
+    }
 }
 
 /// Tokens a response reports: its last `total_tokens`, or prompt plus completion tokens
@@ -1203,6 +1557,7 @@ pub async fn start_agent(host: &str, port: u16, mdns: bool) -> Result<AgentRun, 
         },
     );
     tokio::spawn(agent.clone().register_loop());
+    tokio::spawn(agent.clone().tuner_loop());
     if cfg.mode == "tunnel" {
         tokio::spawn(agent.clone().tunnel_loop(app));
     } else {
