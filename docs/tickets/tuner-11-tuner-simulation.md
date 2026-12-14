@@ -1,6 +1,6 @@
 # tuner-11 Simulation: before and after numbers, golden file (tuner)
 
-Size M (2 d) | Depends on: tuner-03, tuner-07, tuner-08 | Status: todo
+Size M (2 d) | Depends on: tuner-03, tuner-07, tuner-08 | Status: done
 
 ## Why
 Prove that the tuner improves wait time, requests per minute and memory use over many seeds before any real hardware run (founder Q7).

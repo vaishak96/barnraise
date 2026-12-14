@@ -111,6 +111,10 @@ impl MemPs {
             ..Self::default()
         }
     }
+    /// Replace what the fake Ollama says is loaded (a simulation moves it along).
+    pub fn set_loaded(&self, loaded: Vec<LoadedModel>) {
+        *self.loaded.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+    }
     pub fn calls(&self) -> Vec<PsCall> {
         self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }

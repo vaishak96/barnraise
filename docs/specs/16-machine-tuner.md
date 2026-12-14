@@ -102,7 +102,7 @@ Per model on this machine, from the gaps `g` between its requests in the last 60
 The value is set by one native call after each request for that model (module 3), and only when it differs from the default.
 
 ### Unloading idle models
-Only when tight. Candidates: idle models (no request in flight, unused for 60 s or more) that barnraise served in the last 24 h and that are in the owner's model list. Choose the one least recently used; ties the largest. Unload at most one, then wait 30 s for memory to recover and decide again. A model the pool has marked sole loaded copy with at least 3 requests in 10 min is skipped (see Pool level). With tight memory and no candidate, advice: "Memory is short and nothing barnraise started can be unloaded; other programs use it."
+Only when tight. Candidates: idle models (no request in flight, unused for 60 s or more) that barnraise served in the last 24 h and that are in the owner's model list. Only a model whose memory brings free memory back to the reserve counts (a smaller one would only be reloaded for nothing: found in the simulation). Choose the one least recently used; ties the largest. Unload at most one, then wait 30 s for memory to recover and decide again. A model the pool has marked sole loaded copy with at least 3 requests in 10 min is skipped (see Pool level). With tight memory and no candidate, advice: "Memory is short and nothing barnraise started can be unloaded; other programs use it."
 Unload sends `keep_alive: 0` to Ollama's native generate endpoint with an empty prompt (R§2). Models the member loaded outside barnraise are never touched.
 
 ### Pre-loading (founder answer 1)

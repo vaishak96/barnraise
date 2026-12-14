@@ -450,8 +450,10 @@ fn keep_alives(
     out
 }
 
-/// The one idle model to unload when memory is tight: least recently used, then the largest.
-fn unload_choice(i: &TuneInput, now: f64) -> Option<String> {
+/// The one idle model to unload when memory is tight: least recently used, then the largest, among
+/// those whose memory brings `free` back over the reserve with the hysteresis margin (a smaller one
+/// would only be reloaded for nothing, and be unloaded again at the next tick).
+fn unload_choice(i: &TuneInput, now: f64, free: u64, reserve: u64) -> Option<String> {
     let kept = |m: &str| {
         i.hints
             .iter()
@@ -460,6 +462,7 @@ fn unload_choice(i: &TuneInput, now: f64) -> Option<String> {
     i.loaded
         .iter()
         .filter(|m| m.in_flight == 0 && m.served_by_barnraise && !kept(&m.name))
+        .filter(|m| free.saturating_add(m.size) as f64 >= reserve as f64 * i.cfg.hysteresis)
         .filter_map(|m| Some((m, m.last_used?)))
         .filter(|(_, used)| now - used >= i.cfg.idle_unload_s)
         .min_by(|(a, ua), (b, ub)| {
@@ -605,7 +608,7 @@ pub fn decide(i: &TuneInput, now: f64) -> Decision {
     }
 
     let unload: Vec<String> = if tight {
-        unload_choice(i, now).into_iter().collect()
+        unload_choice(i, now, free, reserve).into_iter().collect()
     } else {
         vec![]
     };
@@ -1301,7 +1304,7 @@ mod tests {
             loaded("recent", 4 * GIB, 990.0, 0, true), // used 10 s ago: too fresh
             loaded("old-small", 2 * GIB, 100.0, 0, true),
             loaded("old-big", 6 * GIB, 100.0, 0, true), // ties on use: the largest
-            loaded("older", GIB, 50.0, 0, true),        // least recently used wins over size
+            loaded("older", 2 * GIB, 50.0, 0, true),    // least recently used wins over size
         ];
         assert_eq!(r.decide().unload, vec!["older".to_string()]);
         r.loaded.retain(|m| m.name != "older");
@@ -1324,6 +1327,27 @@ mod tests {
         ];
         hot.hints = vec![hint("old", HintKind::KeepHot)];
         assert_eq!(hot.decide().unload, vec!["also".to_string()]);
+    }
+
+    #[test]
+    fn unload_must_relieve() {
+        let reserve = (MEM16 as f64 * 0.15) as u64;
+        // 1 GiB short of the reserve: a 0.5 GiB model cannot end the squeeze, a 4 GiB one can; one
+        // that only just clears the reserve would be tight again at once, so the margin counts
+        let mut r = Rig::new(reserve - GIB);
+        r.loaded = vec![
+            loaded("tiny", GIB / 2, 100.0, 0, true),
+            loaded("big", 4 * GIB, 500.0, 0, true),
+        ];
+        assert_eq!(
+            r.decide().unload,
+            vec!["big".to_string()],
+            "the older tiny model would only be reloaded for nothing"
+        );
+        r.loaded.retain(|m| m.name != "big");
+        let d = r.decide();
+        assert!(d.unload.is_empty(), "no single model relieves it: {d:?}");
+        assert!(d.advice.iter().any(|a| a.id == "tight-nothing-to-unload"));
     }
 
     #[test]
