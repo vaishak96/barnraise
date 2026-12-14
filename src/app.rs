@@ -620,7 +620,7 @@ async fn agent_view(r: &AgentRun) -> Value {
            "shard_mem": cfg.shard_mem, "served_requests": req, "served_tokens": tok,
            "activity": a.recent_requests(),
            "profile": crate::agent::shared_profile(&cfg), "profile_shared": cfg.share_profile, "share": cfg.share, "allow_pull": cfg.allow_pull,
-           "on_backup": a.on_backup.load(SeqCst)})
+           "tuner": a.tuner_view(), "on_backup": a.on_backup.load(SeqCst)})
 }
 
 // ---- actions -----------------------------------------------------------------------------
@@ -667,6 +667,12 @@ fn person_named(db: &crate::db::Db, name: &str) -> Result<crate::db::PersonId, S
         .find(|p| p.name == name)
         .map(|p| p.id)
         .ok_or_else(|| format!("no member called {name}"))
+}
+
+fn agent_of(rt: &Rt) -> Result<&AgentRun, String> {
+    rt.agent
+        .as_ref()
+        .ok_or_else(|| "this machine has not joined a pool".into())
 }
 
 fn need_pool(rt: &Rt) -> Result<&PoolRun, String> {
@@ -925,6 +931,28 @@ async fn dispatch(rt: &mut Rt, name: &str, v: &Value) -> Result<Value, String> {
                 }
                 c.share = serde_json::from_value(share).unwrap_or(c.share);
             });
+            Ok(json!({"ok": true}))
+        }
+        "tuner-mode" => {
+            let mode = match text(v, "mode") {
+                "off" => crate::tune::Mode::Off,
+                "suggest" => crate::tune::Mode::Suggest,
+                "auto" => crate::tune::Mode::Auto,
+                _ => return Err("mode: off, suggest or auto".into()),
+            };
+            agent_of(rt)?.agent.tuner_set_mode(mode);
+            Ok(json!({"ok": true}))
+        }
+        "tuner-do" => {
+            let a = &agent_of(rt)?.agent;
+            let env = a.tuner_env().await;
+            a.tuner_do(text(v, "id"), &env).await?;
+            Ok(json!({"ok": true}))
+        }
+        "tuner-hide" => {
+            agent_of(rt)?
+                .agent
+                .tuner_hide(text(v, "id"), crate::util::now_ts());
             Ok(json!({"ok": true}))
         }
         "leave" => {

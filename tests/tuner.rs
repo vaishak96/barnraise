@@ -411,3 +411,87 @@ async fn real_ollama_keep_alive_on_v1() {
         .await
         .unwrap();
 }
+
+// ---- tuner-06: "Do it" and "Not now" ---------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn do_runs_one_unload() {
+    let mut c = auto_cluster(Mode::Suggest).await;
+    assert_eq!(c.chat().await.0, 200);
+    let a = c.members["a"].agent.clone();
+    // m1 was used a few minutes ago and memory is short: Suggest offers to unload it
+    let mut e = env(now_ts() + 300.0, Mode::Suggest, TIGHT);
+    e.owner.ceiling = 2;
+    a.tuner.tick(&e).await;
+    assert!(
+        generate_calls(&c).is_empty(),
+        "Suggest sends nothing by itself"
+    );
+    let view = a.tuner_view();
+    let card = view["advice"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "unload:m1")
+        .expect("a card")
+        .clone();
+    assert_eq!(card["can_do"], true);
+    a.tuner_do("unload:m1", &e).await.unwrap();
+    let calls = generate_calls(&c);
+    assert_eq!(
+        calls,
+        vec![json!({"model": "m1", "prompt": "", "keep_alive": 0})]
+    );
+    let log = a.tuner_view()["log"].clone();
+    assert_eq!(log[0]["manual"], true);
+    assert!(
+        log[0]["text"].as_str().unwrap().contains("Unloaded m1"),
+        "{log}"
+    );
+    // a card the tuner no longer shows is refused
+    assert!(
+        a.tuner_do("unload:gone", &e)
+            .await
+            .unwrap_err()
+            .contains("out of date")
+    );
+    // while the owner has paused the machine nothing is done
+    let mut blocked = e.clone();
+    blocked.owner.paused = true;
+    a.tuner.tick(&blocked).await;
+    assert!(a.tuner_do("unload:m1", &blocked).await.is_err());
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hide_24h() {
+    let mut c = auto_cluster(Mode::Suggest).await;
+    assert_eq!(c.chat().await.0, 200);
+    let a = c.members["a"].agent.clone();
+    let e = env(now_ts() + 300.0, Mode::Suggest, TIGHT);
+    a.tuner.tick(&e).await;
+    let ids = |a: &barnraise::agent::Agent| -> Vec<String> {
+        a.tuner_view()["advice"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert!(ids(&a).contains(&"unload:m1".to_string()));
+    a.tuner_hide("unload:m1", e.now);
+    assert!(!ids(&a).contains(&"unload:m1".to_string()), "hidden");
+    // it is kept in the config, so a restart still hides it, and it comes back after a day
+    let saved = a.cfg().tuner_hidden;
+    assert!(saved["unload:m1"] > e.now + 86_000.0);
+    let later = a.tuner_view_at(e.now + 86_500.0);
+    assert!(
+        later["advice"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["id"] == "unload:m1"),
+        "back after a day"
+    );
+    c.close().await;
+}

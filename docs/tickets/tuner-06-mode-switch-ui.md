@@ -1,6 +1,6 @@
 # tuner-06 My machine: tuner mode switch, advice cards, what the tuner did
 
-Size M (2 d) | Depends on: tuner-04, tuner-05 | Status: todo
+Size M (2 d) | Depends on: tuner-04, tuner-05 | Status: done
 
 ## Why
 The member must choose the mode and see every recommendation and action on their own machine.

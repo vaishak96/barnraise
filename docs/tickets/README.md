@@ -42,7 +42,7 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [tuner-03](tuner-03-decide-keepalive-unload.md) | Decide: keep-alive from request gaps, one unload when tight | tuner-02 | M | done |
 | [tuner-04](tuner-04-tuner-shell.md) | Tuner shell: tick loop, unload, keep_alive on requests | tuner-03 | M | done |
 | [tuner-05](tuner-05-effective-limit.md) | Effective parallel limit replaces max concurrent at admission | tuner-02, tuner-04 | S | done |
-| [tuner-06](tuner-06-mode-switch-ui.md) | My machine: tuner mode switch, advice cards, what the tuner did | tuner-04, tuner-05 | M | todo |
+| [tuner-06](tuner-06-mode-switch-ui.md) | My machine: tuner mode switch, advice cards, what the tuner did | tuner-04, tuner-05 | M | done |
 | [tuner-07](tuner-07-spare-routing.md) | Placement prefers spare capacity | tuner-05 | M | todo |
 | [tuner-08](tuner-08-pool-hints.md) | Pool hints: keep hot, release cold | tuner-04, tuner-07 | M | todo |
 | [tuner-09](tuner-09-owner-pool-view.md) | Owner Pool tab: tuner row per machine | tuner-06, tuner-08 | S | todo |

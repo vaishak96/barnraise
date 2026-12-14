@@ -168,6 +168,7 @@ fn agent_cfg(
         failover_after: 15,
         share_profile: true,
         tuner_mode: Default::default(),
+        tuner_hidden: Default::default(),
         share: Default::default(),
         allow_pull: true,
     }

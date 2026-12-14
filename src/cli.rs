@@ -763,6 +763,7 @@ pub fn do_join(a: JoinArgs) -> Result<(AgentCfg, String), String> {
             "auto" => crate::tune::Mode::Auto,
             _ => crate::tune::Mode::Suggest,
         },
+        tuner_hidden: Default::default(),
     };
     write_json_file(&path, &cfg).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok((cfg, id.fp))

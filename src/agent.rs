@@ -163,6 +163,9 @@ pub struct AgentCfg {
     /// The machine tuner (spec 16): Off, Suggest or Auto. Configs that predate it read as Suggest.
     #[serde(default)]
     pub tuner_mode: Mode,
+    /// Advice the owner hid with "Not now": id -> when it may show again (seconds since the epoch).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tuner_hidden: HashMap<String, f64>,
 }
 
 /// One switch per shared hardware fact; all on unless the owner turns one off.
@@ -1206,8 +1209,60 @@ async fn proxy(a: &Arc<Agent>, body: Bytes, slot: Slot) -> ApiResult {
 }
 
 impl Agent {
+    /// What My machine shows about the tuner: mode, limit, what is loaded, advice, and what it did.
+    pub fn tuner_view(&self) -> Value {
+        self.tuner_view_at(now_ts())
+    }
+
+    pub fn tuner_view_at(&self, now: f64) -> Value {
+        let cfg = self.cfg();
+        let ollama = self.backend.kind() != "llamacpp";
+        let mode = self.tuner_mode();
+        let snap = self.tuner.snapshot();
+        let advice: Vec<Value> = snap
+            .advise
+            .iter()
+            .filter(|a| cfg.tuner_hidden.get(&a.id).is_none_or(|until| *until <= now))
+            .map(|a| json!({"id": a.id, "text": a.text, "command": a.command, "can_do": a.action.is_some()}))
+            .collect();
+        let loaded: Vec<Value> = snap
+            .loaded
+            .iter()
+            .map(|m| {
+                json!({"name": m.name, "size": m.size, "size_vram": m.size_vram,
+                            "unloads_in_s": m.expires_at.map(|e| (e - now).max(0.0))})
+            })
+            .collect();
+        let log: Vec<Value> = snap
+            .log
+            .iter()
+            .map(|a| json!({"at": a.at, "text": a.text, "manual": a.manual, "model": a.model}))
+            .collect();
+        json!({"mode": mode, "set_mode": cfg.tuner_mode,
+               "reason": (!ollama).then_some("The machine tuner works with Ollama only; this machine's backend is not Ollama."),
+               "limit": self.limit(), "ceiling": cfg.max_concurrent,
+               "loaded": loaded, "advice": advice, "log": log})
+    }
+
+    pub fn tuner_set_mode(&self, mode: Mode) {
+        self.update_cfg(|c| c.tuner_mode = mode);
+    }
+
+    /// "Not now": hide this advice for 24 hours (kept in the config, so a restart keeps it hidden).
+    pub fn tuner_hide(&self, id: &str, now: f64) {
+        self.update_cfg(|c| {
+            c.tuner_hidden.retain(|_, until| *until > now);
+            c.tuner_hidden.insert(id.to_string(), now + 24.0 * 3600.0);
+        });
+    }
+
+    /// "Do it": run what a card offers.
+    pub async fn tuner_do(&self, id: &str, env: &Env) -> Result<(), String> {
+        self.tuner.do_advice(id, env).await
+    }
+
     /// What the tuner needs to know now that it cannot find out itself.
-    async fn tuner_env(&self) -> Env {
+    pub async fn tuner_env(&self) -> Env {
         let c = self.cfg();
         let blocked = self.blocked();
         let installed = match self.catalogue().await {
@@ -1274,10 +1329,10 @@ impl Agent {
 
     /// The machine tuner's mode here: Ollama only; any other backend reads as Off.
     pub fn tuner_mode(&self) -> Mode {
-        if self.backend.kind() == "ollama" {
-            lock(&self.cfg).tuner_mode
-        } else {
+        if self.backend.kind() == "llamacpp" {
             Mode::Off
+        } else {
+            lock(&self.cfg).tuner_mode
         }
     }
 

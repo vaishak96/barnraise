@@ -708,6 +708,16 @@ pub fn gate(d: Decision, mode: Mode, owner: &OwnerState) -> Plan {
         };
     }
     let mut advise = d.advice.clone();
+    if d.limit < ceiling {
+        advise.push(advice(
+            format!("limit:{}", d.limit),
+            format!(
+                "Memory and Ollama's speed fit {} requests at once; your ceiling is {ceiling}. In Auto the tuner would keep to {}.",
+                d.limit, d.limit
+            ),
+            None,
+        ));
+    }
     advise.extend(as_advice(&d, !blocked));
     Plan {
         apply: idle(ceiling, vec![]),
@@ -1058,6 +1068,10 @@ mod tests {
         );
         let ids: Vec<&str> = sug.advise.iter().map(|a| a.id.as_str()).collect();
         assert!(ids.contains(&"x"), "decision advice stays");
+        assert!(
+            ids.contains(&"limit:2"),
+            "a lower limit is advice, not a change: {ids:?}"
+        );
         let unload = sug
             .advise
             .iter()

@@ -542,6 +542,7 @@ impl Cluster {
             share: o.share,
             allow_pull: o.allow_pull,
             tuner_mode: Default::default(),
+            tuner_hidden: Default::default(),
         };
         let (idle, now) = (o.idle.clone(), o.now.clone());
         let agent = Agent::new(

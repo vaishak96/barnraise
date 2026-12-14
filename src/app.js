@@ -387,13 +387,44 @@ function memberPoolView(v) {
   };
 }
 
+// Machine tuner on My machine: the three-way switch, what it runs now, advice cards and what it did.
+const TUNER_TEXT = {
+  off: 'The tuner does nothing on this machine.',
+  suggest: 'The tuner shows advice and changes nothing. "Do it" carries out one piece of advice, once.',
+  auto: 'The tuner makes small changes itself: how many requests run at once (never above your ceiling), how long models stay loaded, unloading one idle model when memory is short and loading a model the pool wants ready. Everything it does is listed below.',
+};
+function tunerBlock(t) {
+  const out = h('div', { class: 'card tuner' });
+  const pick = h('div', { class: 'row' }, ['off', 'suggest', 'auto'].map(m =>
+    btn(m[0].toUpperCase() + m.slice(1), () => go(() => call('tuner-mode', { mode: m })), t.set_mode === m ? 'cur' : '')));
+  out.append(pick, h('div', { class: 'hint' }, TUNER_TEXT[t.set_mode] || ''));
+  if (t.reason) out.append(h('div', { class: 'dim' }, t.reason));
+  out.append(h('div', {}, `Running up to ${t.limit} request${t.limit === 1 ? '' : 's'} at once; your ceiling is ${t.ceiling}.`));
+  (t.loaded || []).forEach(m => out.append(h('div', { class: 'dim' },
+    `${m.name}: ${(m.size / 1e9).toFixed(1)} GB${m.size_vram < m.size ? ', partly on the processor' : ''}${m.unloads_in_s != null ? `, unloads in ${Math.max(1, Math.round(m.unloads_in_s / 60))} min` : ''}`)));
+  (t.advice || []).forEach(a => {
+    const node = h('div', { class: 'warn pod-suggest' }, h('div', {}, a.text));
+    if (a.command) { const c = h('span', { class: 'code' }, a.command); const cb = btn('Copy', () => copy(a.command, cb)); node.append(h('div', {}, c, ' ', cb)); }
+    node.append(h('div', { class: 'row' },
+      a.can_do ? btn('Do it', () => go(() => call('tuner-do', { id: a.id }))) : (a.command ? btn('I did this', () => go(() => call('tuner-hide', { id: a.id }))) : null), ' ',
+      btn('Not now', () => go(() => call('tuner-hide', { id: a.id })))));
+    out.append(node);
+  });
+  out.append(h('h3', {}, 'What the tuner did'));
+  const box = h('div', { class: 'feed' });
+  (t.log || []).forEach(r => box.append(h('div', { class: 'frow' }, `${clock(r.at)}  ${r.text}${r.manual ? ' (you asked for it)' : ''}`)));
+  if (!(t.log || []).length) box.append(h('div', { class: 'dim' }, 'Nothing yet.'));
+  out.append(box);
+  return out;
+}
+
 function machineView(v) {
   const big = h('div', { class: 'big' }), why = h('div', { class: 'dim' });
-  const stats = h('div'), actions = h('div', { class: 'row' }), confirmBox = h('div'), live = h('div');
+  const stats = h('div'), actions = h('div', { class: 'row' }), confirmBox = h('div'), live = h('div'), tuner = h('div');
   const tokNum = h('div', { class: 'bignum' }), reqNum = h('span', { class: 'on' });
   const joined = h('div', { class: 'note' });
   if (ui.joinedMsg) joined.append(ui.joinedMsg, ' ', btn('OK', () => { ui.joinedMsg = ''; joined.remove(); }));
-  v.append(joined, big, why, actions, confirmBox, h('h2', {}, 'Today'), tokNum, h('div', {}, 'tokens served today \u00b7 ', reqNum, ' requests'), h('h2', {}, 'Live activity'), live, stats,
+  v.append(joined, big, why, actions, confirmBox, h('h2', {}, 'Today'), tokNum, h('div', {}, 'tokens served today \u00b7 ', reqNum, ' requests'), h('h2', {}, 'Live activity'), live, h('h2', {}, 'Machine tuner'), tuner, stats,
     h('div', { class: 'warn' }, 'The pool owner can read every prompt this machine serves and every answer it gives.'));
   return () => {
     const a = S.agent; if (!a) return;
@@ -409,6 +440,8 @@ function machineView(v) {
     bump(tokNum, String(a.served_tokens)); bump(reqNum, String(a.served_requests));
     live.textContent = '';
     live.append(feed('machine', a.activity || [], r => `${clock(r.ts)}  request served \u00b7 ${r.tokens} tokens \u00b7 ${secs(r.ms)}`));
+    tuner.textContent = '';
+    if (a.tuner) tuner.append(tunerBlock(a.tuner));
     stats.textContent = '';
     stats.append(kv([
       ['requests being answered now', [bar(a.in_flight, a.max_concurrent), ` ${a.in_flight}/${a.max_concurrent}`]],

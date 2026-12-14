@@ -75,3 +75,4 @@ td:before{content:attr(data-label);color:#b0b0b0}
 td[data-label=""]:before{content:none}
 }
 .pod-suggest .row{margin-top:10px}.pod .row{margin-top:8px}
+.tuner .row button.cur{background:#e8e8e8;color:#000}.tuner .code{word-break:break-all}

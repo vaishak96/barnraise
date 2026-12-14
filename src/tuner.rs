@@ -5,8 +5,8 @@
 use crate::backend::{Backend, LoadedModel};
 use crate::fit::KvShape;
 use crate::tune::{
-    Hint, History, Installed, KeepAlive, Loaded, MemFacts, Mode, Os, OwnerState, Plan, Sample,
-    TuneCfg, TuneInput, decide, gate,
+    Act, Advice, Hint, History, Installed, KeepAlive, Loaded, MemFacts, Mode, Os, OwnerState, Plan,
+    Sample, TuneCfg, TuneInput, decide, gate,
 };
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
@@ -185,6 +185,14 @@ pub enum ActionKind {
     Note,
 }
 
+/// What the tuner knows and shows (advice already includes cards a person may hide).
+pub struct Snapshot {
+    pub advise: Vec<Advice>,
+    pub loaded: Vec<LoadedModel>,
+    /// Newest first.
+    pub log: Vec<Action>,
+}
+
 /// One line of "What the tuner did".
 #[derive(Debug, Clone, PartialEq)]
 pub struct Action {
@@ -211,6 +219,8 @@ struct State {
     /// Keep-alive seconds to set after a request, per model (Auto only).
     kept: HashMap<String, u32>,
     plan: Plan,
+    /// What Ollama listed at the last tick.
+    loaded_view: Vec<LoadedModel>,
     log: VecDeque<Action>,
     /// Last note, so the same problem is logged once.
     last_note: String,
@@ -246,6 +256,7 @@ impl<P: Ps> Tuner<P> {
                 served: HashMap::new(),
                 kept: HashMap::new(),
                 plan: Plan::none(1),
+                loaded_view: vec![],
                 log: VecDeque::new(),
                 last_note: String::new(),
             }),
@@ -268,6 +279,78 @@ impl<P: Ps> Tuner<P> {
     /// Newest first.
     pub fn log(&self) -> Vec<Action> {
         self.st().log.iter().rev().cloned().collect()
+    }
+
+    /// Everything My machine shows, taken at once.
+    pub fn snapshot(&self) -> Snapshot {
+        let st = self.st();
+        Snapshot {
+            advise: st.plan.advise.clone(),
+            loaded: st.loaded_view.clone(),
+            log: st.log.iter().rev().cloned().collect(),
+        }
+    }
+
+    /// Carry out the action of a card the person approved ("Do it"). Only what `gate` would allow
+    /// in Auto: not while the owner has paused the machine, and only models in the owner's list.
+    pub async fn do_advice(&self, id: &str, env: &Env) -> Result<(), String> {
+        let act = {
+            let st = self.st();
+            st.plan
+                .advise
+                .iter()
+                .find(|a| a.id == id)
+                .and_then(|a| a.action.clone())
+        }
+        .ok_or("That advice is out of date.")?;
+        let o = &env.owner;
+        if o.paused || o.idle_blocked || o.off_schedule {
+            return Err("This machine is not taking part right now (paused, idle-only or outside its schedule), so nothing is changed.".into());
+        }
+        let model = match &act {
+            Act::Unload(m) | Act::Preload(m) | Act::KeepAlive(m, _) => m.clone(),
+        };
+        if !o.models.iter().any(|x| x == "*" || *x == model) {
+            return Err("That model is not in your shared list.".into());
+        }
+        let (kind, text, run) = match &act {
+            Act::Unload(m) => (
+                ActionKind::Unload,
+                format!("Unloaded {m}: you asked for it."),
+                self.ps.unload(m).await,
+            ),
+            Act::Preload(m) => (
+                ActionKind::Preload,
+                format!("Loaded {m}: you asked for it."),
+                self.ps.preload(m, PRELOAD_DEFAULT_S).await,
+            ),
+            Act::KeepAlive(m, k) => {
+                let s = secs(*k).unwrap_or(PRELOAD_DEFAULT_S);
+                (
+                    ActionKind::KeepAlive,
+                    format!(
+                        "Set {m} to stay loaded {} min: you asked for it.",
+                        s.div_ceil(60)
+                    ),
+                    self.ps.preload(m, s).await,
+                )
+            }
+        };
+        run.map_err(|e| format!("Ollama did not do it: {e}"))?;
+        let mut st = self.st();
+        Self::push(
+            &mut st,
+            Action {
+                at: env.now,
+                kind,
+                mode: env.mode,
+                model: Some(model),
+                text,
+                manual: true,
+            },
+        );
+        st.plan.advise.retain(|a| a.id != id);
+        Ok(())
     }
 
     /// A request for `model` starts.
@@ -353,6 +436,7 @@ impl<P: Ps> Tuner<P> {
                 return;
             }
         };
+        self.st().loaded_view.clone_from(&detail);
         let (plan, todo) = self.plan_tick(env, detail);
         let mut done = vec![];
         for act in todo {
