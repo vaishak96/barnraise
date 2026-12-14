@@ -108,3 +108,14 @@ Checked on the dev Mac with the installed `gemma3:4b` (nothing pulled, Ollama's 
 - `/v1/chat/completions` ignores `keep_alive`: with `"keep_alive":"10m"` the model's `expires_at` was 5 minutes away (default); with `keep_alive: 0` the model stayed loaded.
 - Native `/api/generate` with `"prompt":""` and `"keep_alive":"10m"` sets `expires_at` 10 minutes ahead (also on an already loaded model); `"keep_alive":0` answers `done_reason: "unload"` and `/api/ps` is empty again.
 - `/api/ps` carries `size`, `size_vram`, `context_length` (4096 here) and `expires_at` as RFC 3339 with a UTC offset (`+05:30`).
+
+### Real run on this Mac, 2026-12-14 (tuner-12)
+
+Ollama 0.34.0, `gemma3:4b`, 24 GiB Mac with about 14 GiB busy (another process held a 6 GB model), 30 small chat requests (3 at once, 10 groups) with the tuner Off, then 30 with it Auto, Ollama emptied between the two phases and again at the end. `real_run_off_then_auto` in `tests/tuner.rs`, `#[ignore]`d.
+
+| phase | wait p50 | wait p95 | requests per min | peak model memory | reloads |
+|---|---|---|---|---|---|
+| Off | 0.15 s | 3.66 s | 169.5 | 2.7 GiB | 0 |
+| Auto | 0.15 s | 1.56 s | 207.7 | 2.7 GiB | 0 |
+
+The p95 is the cold load of the first group in each phase, so the gap between rows is run-to-run noise, not an effect to claim; one model and 30 requests can not show the effect the simulation does. What the run does show: the tuner read `/api/ps`, saw memory short, dropped the limit from 3 to 1 and set a 2 minute keep-alive (the tight value) through the native call, which Ollama honoured (`expires_at` 119 s ahead at the end); nothing was unloaded that was in use, nothing reloaded, and Ollama was left with no model loaded.

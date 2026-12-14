@@ -48,7 +48,7 @@ Sizes: S up to 1 d, M 1.5 to 2 d, L more than 2 d (none). Every ticket ships alo
 | [tuner-09](tuner-09-owner-pool-view.md) | Owner Pool tab: tuner row per machine | tuner-06, tuner-08 | S | done |
 | [tuner-10](tuner-10-tuner-metrics.md) | Tuner metrics | tuner-04, tuner-08 | S | done |
 | [tuner-11](tuner-11-tuner-simulation.md) | Simulation: before and after numbers, golden file (tuner) | tuner-03, tuner-07, tuner-08 | M | done |
-| [tuner-12](tuner-12-tuner-e2e-real.md) | E2E on fake backends, then one real-hardware run | tuner-09, tuner-10, tuner-11 | M | todo |
+| [tuner-12](tuner-12-tuner-e2e-real.md) | E2E on fake backends, then one real-hardware run | tuner-09, tuner-10, tuner-11 | M | done |
 | [tuner-13](tuner-13-tuner-docs.md) | Docs, glossary check, release note (tuner) | tuner-12 | S | todo |
 
 Total: pod 13.5 d, points 13.5 d, 27 d. The fix tickets (2026-12-14, from the end-to-end simulation report) add 4.5 d; fix-10 and fix-11 (2026-12-14, founder decisions on the rest of bug 9) add 1 d.

@@ -752,3 +752,294 @@ async fn reload_counted() {
     t.begin("b", 131.0 + 700.0);
     assert_eq!(t.stats(4).reloads, 1, "after 10 min it was a fair call");
 }
+
+// ---- tuner-12: four machines, one per mode, on the wire ---------------------------------
+
+fn calls_of(c: &Cluster, name: &str, path: &str) -> Vec<Value> {
+    c.members[name]
+        .backend
+        .fb
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == path)
+        .map(|(_, b)| b.clone())
+        .collect()
+}
+
+/// Spec 16's mode table, through the pool: Off and Suggest never touch Ollama's keep-alive, Auto
+/// sets it after a request and unloads one idle model under pressure; the ceiling holds in every
+/// mode and no body the agent sends carries `options`.
+#[tokio::test(flavor = "multi_thread")]
+async fn modes_on_the_wire() {
+    use_ports(8750);
+    let mut c = Cluster::new().await;
+    let rows = [
+        ("off", Mode::Off, "mo"),
+        ("sug", Mode::Suggest, "ms"),
+        ("auto", Mode::Auto, "ma"),
+        ("auto2", Mode::Auto, "mb"),
+    ];
+    for (name, mode, model) in rows {
+        c.add_with(
+            name,
+            AddOpts {
+                models: vec![model],
+                max_concurrent: 3,
+                backend: BackendOpts {
+                    has: vec![model],
+                    loaded: vec![model],
+                    ps: Some(vec![
+                        json!({"name": model, "size": 4_000_000_000u64, "size_vram": 4_000_000_000u64, "context_length": 4096}),
+                        json!({"name": format!("{model}-old"), "size": 4_000_000_000u64, "size_vram": 4_000_000_000u64}),
+                    ]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        c.members[name]
+            .agent
+            .update_cfg(|cfg| cfg.tuner_mode = mode);
+    }
+    c.refresh().await;
+    for (_, _, model) in rows {
+        let body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
+        assert_eq!(c.request(&body, None, &[]).await.0, 200, "{model}");
+    }
+    // a tick under pressure on every machine
+    for (name, mode, _) in rows {
+        let a = c.members[name].agent.clone();
+        a.tuner.tick(&env(now_ts() + 1.0, mode, TIGHT)).await;
+    }
+    for (_, _, model) in rows {
+        let body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
+        assert_eq!(c.request(&body, None, &[]).await.0, 200, "{model}");
+    }
+    wait_for(|| !calls_of(&c, "auto", "/api/generate").is_empty()).await;
+    for (name, mode, model) in rows {
+        let gen_calls = calls_of(&c, name, "/api/generate");
+        match mode {
+            Mode::Off | Mode::Suggest => {
+                assert!(gen_calls.is_empty(), "{name} ({mode:?}): {gen_calls:?}");
+            }
+            Mode::Auto => {
+                assert!(
+                    gen_calls
+                        .iter()
+                        .any(|b| b["model"] == model && b["keep_alive"].is_number()),
+                    "{name}: the keep-alive after the request: {gen_calls:?}"
+                );
+                let unloads: Vec<_> = gen_calls.iter().filter(|b| b["keep_alive"] == 0).collect();
+                assert!(
+                    unloads.len() <= 1,
+                    "{name}: one unload at most: {unloads:?}"
+                );
+            }
+        }
+        let info = c.members[name].agent.info().await;
+        assert!(
+            info["limit"].as_u64().unwrap() <= 3,
+            "{name}: the ceiling holds: {info}"
+        );
+        for (path, b) in c.members[name].backend.fb.calls.lock().unwrap().iter() {
+            assert!(b.get("options").is_none(), "{name} {path}: {b}");
+        }
+    }
+    c.close().await;
+}
+
+// ---- tuner-12: the real run on this Mac -----------------------------------------------------
+
+/// What one phase of the real run measured.
+struct Phase {
+    waits: Vec<f64>,
+    secs: f64,
+    mem_gb: f64,
+    reloads: u32,
+}
+
+fn pct(v: &[f64], p: usize) -> f64 {
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    s[(s.len() * p / 100).min(s.len() - 1)]
+}
+
+/// One phase: 30 small requests (10 groups of 3 at once, a short pause between groups). With the
+/// tuner (`auto`) every request goes through begin/end/record, a tick runs between groups and the
+/// keep-alive follow-up is sent as the agent does. Nothing is sent to Ollama but chat requests,
+/// the tuner's own native calls and `/api/ps` reads.
+async fn real_phase(model: &str, auto: bool, log: &mut Vec<String>) -> Phase {
+    use barnraise::tuner::OllamaPs;
+    let http = http_client(2.0, 120.0);
+    let b = std::sync::Arc::new(
+        Backend::new("http://127.0.0.1:11434", "ollama", None, http.clone()).unwrap(),
+    );
+    let tuner = std::sync::Arc::new(Tuner::new(OllamaPs(b.clone())));
+    let started = std::time::Instant::now();
+    let (mut waits, mut reloads, mut mem) = (vec![], 0u32, 0f64);
+    let mut was_loaded = false;
+    let mut we_unloaded = false;
+    for group in 0..10 {
+        let mut jobs = vec![];
+        for _ in 0..3 {
+            let (http, tuner, model) = (http.clone(), tuner.clone(), model.to_string());
+            jobs.push(tokio::spawn(async move {
+                let t0 = std::time::Instant::now();
+                let now = now_ts();
+                if auto {
+                    tuner.begin(&model, now);
+                }
+                let r = http
+                    .post("http://127.0.0.1:11434/v1/chat/completions")
+                    .json(&json!({"model": model, "max_tokens": 8, "stream": false,
+                        "messages": [{"role": "user", "content": "Reply with the word ok."}]}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(r.status().is_success(), "{}", r.status());
+                let _ = r.bytes().await;
+                let dt = t0.elapsed().as_secs_f64();
+                if auto {
+                    tuner.end(&model, now_ts());
+                    tuner.record(barnraise::tune::Sample {
+                        model: model.clone(),
+                        at: now_ts(),
+                        ctx_tokens: 64,
+                        ttfb: dt,
+                        tps: 8.0 / dt.max(0.001),
+                        in_flight: 3,
+                        wait_s: 0.0,
+                    });
+                    if let Some(k) = tuner.keep_alive_for(&model) {
+                        let _ = http
+                            .post("http://127.0.0.1:11434/api/generate")
+                            .json(&json!({"model": model, "prompt": "", "keep_alive": k}))
+                            .send()
+                            .await;
+                    }
+                }
+                dt
+            }));
+        }
+        for j in jobs {
+            waits.push(j.await.unwrap());
+        }
+        let ps = b.loaded_detail().await;
+        mem = mem.max(ps.iter().map(|m| m.size).sum::<u64>() as f64 / GIB as f64);
+        let loaded = ps.iter().any(|m| m.name == model);
+        if group > 0 && was_loaded && !loaded && !we_unloaded {
+            reloads += 1; // it left without the tuner unloading it
+        }
+        was_loaded = loaded;
+        if auto {
+            let p = barnraise::profile::current();
+            let e = Env {
+                now: now_ts(),
+                mode: Mode::Auto,
+                owner: OwnerState {
+                    paused: false,
+                    idle_blocked: false,
+                    off_schedule: false,
+                    models: vec![model.to_string()],
+                    ceiling: 3,
+                },
+                mem: MemFacts {
+                    total: p.ram_gb.map(|g| (g * GIB as f64) as u64),
+                    free: p.free_gb.map(|g| (g * GIB as f64) as u64),
+                    unified: true,
+                    discrete_gpu: false,
+                },
+                shapes: Default::default(),
+                installed: vec![],
+                hints: vec![],
+                os: Os::Mac,
+            };
+            tuner.tick(&e).await;
+            for a in tuner.log() {
+                let line = format!("{:?} {}", a.kind, a.text);
+                if !log.contains(&line) {
+                    we_unloaded |= a.kind == ActionKind::Unload;
+                    log.push(line);
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    if auto {
+        println!("limit the tuner ended on: {}", tuner.limit(3));
+    }
+    Phase {
+        waits,
+        secs: started.elapsed().as_secs_f64(),
+        mem_gb: mem,
+        reloads,
+    }
+}
+
+/// Before and after on real Ollama. By hand only:
+/// `BARNRAISE_E2E_OLLAMA=1 BARNRAISE_E2E_MODEL=gemma3:4b cargo test --test tuner real_run -- --ignored --nocapture`
+/// It loads one model, sends 60 small chat requests, then unloads that model. It changes no
+/// Ollama setting and pulls nothing; use a model that is not a corrobo one.
+#[tokio::test]
+#[ignore]
+async fn real_run_off_then_auto() {
+    if std::env::var("BARNRAISE_E2E_OLLAMA").is_err() {
+        return;
+    }
+    let model = std::env::var("BARNRAISE_E2E_MODEL").unwrap_or("gemma3:4b".into());
+    assert!(!model.starts_with("corrobo"), "not a corrobo model");
+    let http = http_client(2.0, 120.0);
+    let b = Backend::new("http://127.0.0.1:11434", "ollama", None, http.clone()).unwrap();
+    let unload = || async {
+        http.post("http://127.0.0.1:11434/api/generate")
+            .json(&json!({"model": model, "prompt": "", "keep_alive": 0}))
+            .send()
+            .await
+            .unwrap();
+    };
+    let before = b.loaded_detail().await;
+    assert!(before.is_empty(), "start with nothing loaded: {before:?}");
+    let mut log = vec![];
+    let off = real_phase(&model, false, &mut log).await;
+    unload().await;
+    let auto = real_phase(&model, true, &mut log).await;
+    // the tuner's keep-alive must not outlive the run: put Ollama back as found
+    let during = b.loaded_detail().await;
+    let kept = during
+        .iter()
+        .find(|m| m.name == model)
+        .and_then(|m| m.expires_at);
+    unload().await;
+    let after = b.loaded_detail().await;
+    println!("\nphase   wait p50  wait p95  requests/min  peak model memory  reloads");
+    for (name, p) in [("Off", &off), ("Auto", &auto)] {
+        println!(
+            "{name:<6} {:>8.2}s {:>8.2}s {:>13.1} {:>14.1} GiB {:>8}",
+            pct(&p.waits, 50),
+            pct(&p.waits, 95),
+            60.0 * p.waits.len() as f64 / p.secs,
+            p.mem_gb,
+            p.reloads
+        );
+    }
+    println!("tuner actions:");
+    for l in &log {
+        println!("  {l}");
+    }
+    println!(
+        "keep-alive left at the end of Auto: {:?} s",
+        kept.map(|e| e - now_ts())
+    );
+    assert_eq!(
+        off.reloads + auto.reloads,
+        0,
+        "nothing reloaded that the tuner did not unload"
+    );
+    assert!(
+        after.is_empty(),
+        "Ollama is left with nothing loaded: {after:?}"
+    );
+}

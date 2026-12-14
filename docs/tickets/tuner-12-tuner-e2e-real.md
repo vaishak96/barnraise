@@ -1,6 +1,6 @@
 # tuner-12 E2E on fake backends, then one real-hardware run
 
-Size M (1.5 d) | Depends on: tuner-09, tuner-10, tuner-11 | Status: todo
+Size M (1.5 d) | Depends on: tuner-09, tuner-10, tuner-11 | Status: done
 
 ## Why
 End-to-end behaviour on the wire, then confirmation on real Ollama (founder Q7).
