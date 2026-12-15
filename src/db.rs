@@ -817,10 +817,22 @@ impl Db {
         own: bool,
         person: Option<&str>,
     ) -> R<String> {
-        if own && person.is_some() {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "an own machine belongs to the owner: leave out the member name".into(),
-            ));
+        // an own machine belongs to the owner: naming the owner's own person is the same as naming no one
+        let mut person = person;
+        if own && let Some(name) = person {
+            let is_owner = self
+                .c()
+                .query_row("SELECT owner FROM people WHERE name=?", [name], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .optional()?
+                == Some(1);
+            if !is_owner {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "an own machine belongs to the owner: leave out the member name".into(),
+                ));
+            }
+            person = None;
         }
         let secret = new_secret("bri_");
         let now = now_ts();
@@ -1688,6 +1700,22 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let db = Db::open(&d.path().join("pool.db")).unwrap();
         (d, db)
+    }
+
+    #[test]
+    fn an_own_invite_may_name_the_owner_but_no_one_else() {
+        let (_d, db) = db();
+        let owner = db
+            .people()
+            .into_iter()
+            .find(|p| p.owner)
+            .expect("owner person")
+            .name;
+        let code = db.create_invite(1, 1.0, true, Some(&owner)).unwrap();
+        let joined = db.consume_invite(&code).unwrap();
+        assert!(joined.own, "still an own machine");
+        assert!(db.create_invite(1, 1.0, true, Some("ann")).is_err());
+        assert!(db.create_invite(1, 1.0, false, Some(&owner)).is_err());
     }
 
     #[test]
