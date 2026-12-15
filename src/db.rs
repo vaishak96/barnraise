@@ -1075,7 +1075,22 @@ impl Db {
     }
 
     /// A fresh key called `name`: any earlier key of that name is revoked and renamed out of the way.
+    ///
+    /// The owner's own key (`app`) gets a new secret on the same row instead: only a hash is stored
+    /// and the app needs the secret in memory, so it rotates at every start, and a renamed row per
+    /// restart would pile up (E2E 12-15).
     pub fn reset_key(&self, name: &str, k: NewKey) -> R<String> {
+        if name == "app" {
+            let secret = new_secret("br-");
+            let n = self.c().execute(
+                "UPDATE keys SET hash=?, daily_tokens=?, daily_requests=?, max_concurrent=?, keep_local=?, \
+                 revoked=0, owner=1 WHERE name='app' AND revoked=0",
+                params![sha(&secret), k.daily_tokens, k.daily_requests, k.max_concurrent, k.keep_local as i64],
+            )?;
+            if n > 0 {
+                return Ok(secret);
+            }
+        }
         {
             self.c().execute(
                 "UPDATE keys SET revoked=1, name=name||'-old-'||id WHERE name=?",
@@ -1934,6 +1949,26 @@ CREATE TABLE usage(
     }
 
     #[test]
+    fn restarting_reuses_the_owner_key_row() {
+        let (_d, db) = db();
+        let first = db.reset_key("app", NewKey::default()).unwrap();
+        let id = db.key_by_secret(&first).unwrap().id;
+        let second = db.reset_key("app", NewKey::default()).unwrap();
+        assert_ne!(first, second, "a new secret every start");
+        assert!(
+            db.key_by_secret(&first).is_none(),
+            "the old secret stops working"
+        );
+        assert_eq!(
+            db.key_by_secret(&second).unwrap().id,
+            id,
+            "same row, so the same id in the ledger"
+        );
+        let names: Vec<String> = db.keys_with_usage().into_iter().map(|k| k.name).collect();
+        assert_eq!(names, ["app"], "no app-old-N rows");
+    }
+
+    #[test]
     fn reset_key_app_keeps_owner_flag() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("pool.db");
@@ -1952,8 +1987,8 @@ CREATE TABLE usage(
         assert_eq!(
             live,
             [
-                ("friend".into(), false),
                 ("app".into(), true),
+                ("friend".into(), false),
                 ("other".into(), false)
             ]
         );

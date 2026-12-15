@@ -106,7 +106,7 @@ CREATE TABLE IF NOT EXISTS points_boost(key_id INTEGER NOT NULL, day INTEGER NOT
 -- usage: ALTER ADD points INTEGER (the amount this answer earned; NULL = not earned). Idempotency: earn only if NULL.
 -- meta: points_enabled = '1' | '0'
 ```
-Migration, run in `Db::open` like the existing `fp` column: (1) create tables; (2) one owner person; (3) one person per existing machine name (`own` machines map to the owner person); (4) set `keys.owner = 1` on the live key named `app`, and set it in `reset_key("app")` from then on (the key id changes on every app start, so ownership is a flag, not an id); (5) all other keys stay unlinked guest keys. Nothing is deleted. `points_enabled` defaults on once the feature ships. `Replica` gains `people`, `points_lot`, `points_cap`, `points_boost`, `points_event` and the new columns, all `serde(default)`; a standby writing its own rows uses `STANDBY_ID_BASE` for `points_lot.id` and `points_event.id`.
+Migration, run in `Db::open` like the existing `fp` column: (1) create tables; (2) one owner person; (3) one person per existing machine name (`own` machines map to the owner person); (4) set `keys.owner = 1` on the live key named `app`, and set it in `reset_key("app")` from then on (the secret is new on every app start but the row and its id are kept, so usage stays under one id; ownership is also a flag); (5) all other keys stay unlinked guest keys. Nothing is deleted. `points_enabled` defaults on once the feature ships. `Replica` gains `people`, `points_lot`, `points_cap`, `points_boost`, `points_event` and the new columns, all `serde(default)`; a standby writing its own rows uses `STANDBY_ID_BASE` for `points_lot.id` and `points_event.id`.
 
 ## HTTP, CLI and app
 
