@@ -789,6 +789,8 @@ impl<P: Ps> Tuner<P> {
             if env.mode == Mode::Auto && !blocked {
                 let why = if d.tight {
                     "memory is short"
+                } else if to < from {
+                    "memory or Ollama's speed fit fewer"
                 } else {
                     "memory and Ollama's speed allow it"
                 };

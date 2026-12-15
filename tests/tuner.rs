@@ -1246,3 +1246,30 @@ async fn real_run_off_then_auto() {
         "Ollama is left with nothing loaded: {after:?}"
     );
 }
+
+#[tokio::test]
+async fn a_lowered_limit_is_not_explained_as_allowed() {
+    // Plenty of memory, but requests that ran two at a time waited ten times longer for their
+    // first token: Ollama runs one at a time, so the limit drops, and not because memory "allows" it.
+    let t = Tuner::new(MemPs::with_loaded(vec![resident("a")]));
+    for i in 0..6 {
+        let at = 10.0 + f64::from(i);
+        t.record(sample("a", at));
+        t.record(Sample {
+            in_flight: 2,
+            ttfb: 5.0,
+            ..sample("a", at)
+        });
+    }
+    for i in 1..=3 {
+        t.tick(&env(100.0 + f64::from(i) * 100.0, Mode::Auto, 12 * GIB))
+            .await;
+    }
+    let lim = t
+        .log()
+        .into_iter()
+        .find(|a| a.text.starts_with("Parallel limit"))
+        .expect("the limit moved");
+    assert!(t.limit(4) < 4, "{lim:?}");
+    assert!(!lim.text.contains("allow it"), "{}", lim.text);
+}
