@@ -1273,3 +1273,44 @@ async fn a_lowered_limit_is_not_explained_as_allowed() {
     assert!(t.limit(4) < 4, "{lim:?}");
     assert!(!lim.text.contains("allow it"), "{}", lim.text);
 }
+
+/// A model the tuner has just kept alive is not unloaded a minute later; swapping (over 97% of
+/// memory) is the one exception, and it wins at once.
+#[tokio::test]
+async fn a_model_just_kept_alive_is_not_unloaded() {
+    let setup = || async {
+        let t = Tuner::new(MemPs::with_loaded(vec![resident("a"), resident("b")]));
+        for (m, at) in [("a", 10.0), ("b", 20.0)] {
+            t.begin(m, at);
+            t.end(m, at + 1.0);
+            t.record(sample(m, at));
+        }
+        // tick 1 unloads "a" (least recently used); "b" gets a keep-alive after a request
+        let e = env(100.0, Mode::Auto, TIGHT);
+        t.tick(&e).await;
+        t.ps().set_loaded(vec![resident("b")]);
+        t.set_keep_alive("b", Mode::Auto, &e.owner, 105.0).await;
+        assert_eq!(t.ps().calls().len(), 2, "unload a, keep-alive b");
+        t
+    };
+    let t = setup().await;
+    t.tick(&env(140.0, Mode::Auto, TIGHT)).await;
+    assert_eq!(
+        t.ps().calls().len(),
+        2,
+        "b was kept alive 35 s ago: left alone"
+    );
+    t.tick(&env(500.0, Mode::Auto, TIGHT)).await;
+    assert!(
+        t.ps().calls().contains(&PsCall::Unload("b".into())),
+        "later it may go: {:?}",
+        t.ps().calls()
+    );
+    let t = setup().await;
+    t.tick(&env(140.0, Mode::Auto, GIB / 4)).await;
+    assert!(
+        t.ps().calls().contains(&PsCall::Unload("b".into())),
+        "swapping wins at once: {:?}",
+        t.ps().calls()
+    );
+}
