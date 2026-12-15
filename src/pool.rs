@@ -164,6 +164,9 @@ pub(crate) struct Inner {
     pub next_id: u64,
 }
 
+/// Seconds after a start in which a request that finds no machine gets a retry hint, not a 404.
+const RECONNECT_WINDOW_S: f64 = 30.0;
+
 pub struct Pool {
     pub db: Arc<Db>,
     pub identity: Identity,
@@ -185,6 +188,8 @@ pub struct Pool {
     /// Counts placements, so every EXPLORE_EVERY-th one can try an unmeasured machine.
     route_seq: AtomicU64,
     start: Instant,
+    /// Seconds after start during which a machine that has not reconnected yet is waited for.
+    reconnect_window: Mutex<f64>,
     poll_every: f64,
     pub(crate) read_timeout: Duration,
     stop: Notify,
@@ -796,6 +801,7 @@ impl Pool {
             join_codes: Mutex::new(Default::default()),
             route_seq: AtomicU64::new(0),
             start: Instant::now(),
+            reconnect_window: Mutex::new(RECONNECT_WINDOW_S),
             poll_every,
             read_timeout: Duration::from_secs_f64(read_timeout),
             stop: Notify::new(),
@@ -901,6 +907,17 @@ impl Pool {
     /// The address members reach the pool at; the Pod card shows it.
     pub fn set_address(&self, url: &str) {
         self.pod.set_address(url);
+    }
+
+    /// How long after start a machine that has not reconnected yet is waited for (tests set it).
+    pub fn set_reconnect_window(&self, secs: f64) {
+        *lock(&self.reconnect_window) = secs;
+    }
+
+    /// The pool has only just started and some machine it knows has not reconnected yet.
+    fn reconnecting(&self) -> bool {
+        self.clock() < *lock(&self.reconnect_window)
+            && lock(&self.inner).state.values().any(|s| !s.healthy)
     }
 
     pub fn clock(&self) -> f64 {
@@ -2222,6 +2239,13 @@ async fn route(p: &Arc<Pool>, ctx: Ctx, keep_local: bool, kslot: KeySlot) -> Api
                 return Err(if !tried.is_empty() {
                     ApiError::new(503, format!("all members for {model:?} failed or are busy"))
                         .retry_after(5)
+                } else if !listed && p.reconnecting() {
+                    // a restart: the machines dial back in within seconds, so this is not "nobody has it"
+                    ApiError::new(
+                        503,
+                        "the pool just started and its machines are reconnecting: try again in a few seconds",
+                    )
+                    .retry_after(5)
                 } else if !listed {
                     if !keep_local {
                         // no machine can serve it: the pod may suggest a download

@@ -34,7 +34,7 @@ message (what every later turn repeats). A client can set `X-Barnraise-Session: 
 ## Failover
 Try candidates in rank order. A connect error, timeout, or 5xx before any byte has been sent to the client quarantines
 that member (5 s, cleared by a successful poll) and tries the next. A 4xx from a member is returned as is. If no
-candidate remains: `503 {"error":"no member available for model X"}`; if no member lists the model at all: 404.
+candidate remains: `503 {"error":"no member available for model X"}`; if no member lists the model at all: 404, except in the first 30 s after the pool starts while a machine it knows has not reconnected yet: then `503` with `Retry-After: 5` ("machines are reconnecting"), and no Pod suggestion is made from it.
 **Mid-stream death** cannot be repaired invisibly: the client has partial output. The pool emits an SSE error event and
 closes the stream; the member is quarantined. (v0.2 idea: replay on another member for non-stream and idempotent cases.)
 

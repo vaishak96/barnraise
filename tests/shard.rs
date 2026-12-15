@@ -98,6 +98,7 @@ async fn shard_runs_through_the_mtls_link_and_is_routed_like_any_model() {
         return;
     }
     let mut c = Cluster::new().await;
+    c.pool.set_reconnect_window(0.0); // this test is about the 404 after stop, not a restart
     let (r1, t1) = fake_rpc().await;
     let (r2, t2) = fake_rpc().await;
     c.add("a").await;

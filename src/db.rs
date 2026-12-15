@@ -817,10 +817,22 @@ impl Db {
         own: bool,
         person: Option<&str>,
     ) -> R<String> {
-        if own && person.is_some() {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "an own machine belongs to the owner: leave out the member name".into(),
-            ));
+        // an own machine belongs to the owner: naming the owner's own person is the same as naming no one
+        let mut person = person;
+        if own && let Some(name) = person {
+            let is_owner = self
+                .c()
+                .query_row("SELECT owner FROM people WHERE name=?", [name], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .optional()?
+                == Some(1);
+            if !is_owner {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "an own machine belongs to the owner: leave out the member name".into(),
+                ));
+            }
+            person = None;
         }
         let secret = new_secret("bri_");
         let now = now_ts();
@@ -1063,7 +1075,22 @@ impl Db {
     }
 
     /// A fresh key called `name`: any earlier key of that name is revoked and renamed out of the way.
+    ///
+    /// The owner's own key (`app`) gets a new secret on the same row instead: only a hash is stored
+    /// and the app needs the secret in memory, so it rotates at every start, and a renamed row per
+    /// restart would pile up (E2E 12-15).
     pub fn reset_key(&self, name: &str, k: NewKey) -> R<String> {
+        if name == "app" {
+            let secret = new_secret("br-");
+            let n = self.c().execute(
+                "UPDATE keys SET hash=?, daily_tokens=?, daily_requests=?, max_concurrent=?, keep_local=?, \
+                 revoked=0, owner=1 WHERE name='app' AND revoked=0",
+                params![sha(&secret), k.daily_tokens, k.daily_requests, k.max_concurrent, k.keep_local as i64],
+            )?;
+            if n > 0 {
+                return Ok(secret);
+            }
+        }
         {
             self.c().execute(
                 "UPDATE keys SET revoked=1, name=name||'-old-'||id WHERE name=?",
@@ -1691,6 +1718,22 @@ mod tests {
     }
 
     #[test]
+    fn an_own_invite_may_name_the_owner_but_no_one_else() {
+        let (_d, db) = db();
+        let owner = db
+            .people()
+            .into_iter()
+            .find(|p| p.owner)
+            .expect("owner person")
+            .name;
+        let code = db.create_invite(1, 1.0, true, Some(&owner)).unwrap();
+        let joined = db.consume_invite(&code).unwrap();
+        assert!(joined.own, "still an own machine");
+        assert!(db.create_invite(1, 1.0, true, Some("ann")).is_err());
+        assert!(db.create_invite(1, 1.0, false, Some(&owner)).is_err());
+    }
+
+    #[test]
     fn invites_are_single_use_and_expire() {
         let (_d, db) = db();
         let s = db.create_invite(1, 1.0, true, None).unwrap();
@@ -1906,6 +1949,26 @@ CREATE TABLE usage(
     }
 
     #[test]
+    fn restarting_reuses_the_owner_key_row() {
+        let (_d, db) = db();
+        let first = db.reset_key("app", NewKey::default()).unwrap();
+        let id = db.key_by_secret(&first).unwrap().id;
+        let second = db.reset_key("app", NewKey::default()).unwrap();
+        assert_ne!(first, second, "a new secret every start");
+        assert!(
+            db.key_by_secret(&first).is_none(),
+            "the old secret stops working"
+        );
+        assert_eq!(
+            db.key_by_secret(&second).unwrap().id,
+            id,
+            "same row, so the same id in the ledger"
+        );
+        let names: Vec<String> = db.keys_with_usage().into_iter().map(|k| k.name).collect();
+        assert_eq!(names, ["app"], "no app-old-N rows");
+    }
+
+    #[test]
     fn reset_key_app_keeps_owner_flag() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("pool.db");
@@ -1924,8 +1987,8 @@ CREATE TABLE usage(
         assert_eq!(
             live,
             [
-                ("friend".into(), false),
                 ("app".into(), true),
+                ("friend".into(), false),
                 ("other".into(), false)
             ]
         );

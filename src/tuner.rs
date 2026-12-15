@@ -23,6 +23,8 @@ const PRELOAD_DEFAULT_S: u32 = 1800;
 const UNLOAD_IDLE_S: f64 = 60.0;
 /// The same keep-alive value is not sent again to a model within this long.
 const KEEP_ALIVE_RESEND_S: f64 = 60.0;
+/// A model whose keep-alive the tuner set this recently is not unloaded (unless swapping).
+const KEPT_PROTECT_S: f64 = 300.0;
 const LIMIT_EVERY_S: f64 = 60.0;
 const UNLOAD_EVERY_S: f64 = 30.0;
 const PRELOAD_EVERY_S: f64 = 60.0;
@@ -789,6 +791,8 @@ impl<P: Ps> Tuner<P> {
             if env.mode == Mode::Auto && !blocked {
                 let why = if d.tight {
                     "memory is short"
+                } else if to < from {
+                    "memory or Ollama's speed fit fewer"
                 } else {
                     "memory and Ollama's speed allow it"
                 };
@@ -826,7 +830,17 @@ impl<P: Ps> Tuner<P> {
             }
         }
         st.kept = kept;
+        // a model the tuner set a keep-alive on a moment ago is not unloaded next (the two would
+        // contradict each other); swapping is the one exception and wins at once
+        let just_kept = |st: &State, m: &str| {
+            !st.swapping
+                && st
+                    .ka_sent
+                    .get(m)
+                    .is_some_and(|(_, at)| now - at < KEPT_PROTECT_S)
+        };
         if let Some(m) = plan.apply.unload.first()
+            && !just_kept(&st, m)
             && now - st.last_unload >= UNLOAD_EVERY_S
         {
             st.last_unload = now;
