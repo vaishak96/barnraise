@@ -458,3 +458,27 @@ async fn a_request_placed_at_once_never_burns_points() {
     }
     c.close().await;
 }
+
+/// Just after a restart the machines have not reconnected: say "try again", not "nobody has it".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_that_just_started_asks_for_a_retry_while_machines_reconnect() {
+    let mut c = Cluster::new().await;
+    c.add("a").await;
+    c.refresh().await;
+    c.pool.with_state("a", |s| s.healthy = false); // known to the pool, not connected yet
+    let (s, h, body) = c.chat().await;
+    assert_eq!(s, 503, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(h.get("retry-after").map(String::as_str), Some("5"));
+    assert!(contains(&body, b"reconnect"));
+    // after the window the real answer comes back
+    c.pool.set_reconnect_window(0.0);
+    let (s, _, body) = c.chat().await;
+    assert!(s == 404 && contains(&body, b"no member shares model"));
+    // a machine that is healthy does not trigger it
+    c.pool.set_reconnect_window(30.0);
+    c.pool.with_state("a", |s| s.healthy = true);
+    let mut nope = chat();
+    nope["model"] = json!("nope");
+    assert_eq!(c.request(&nope, None, &[]).await.0, 404);
+    c.close().await;
+}
